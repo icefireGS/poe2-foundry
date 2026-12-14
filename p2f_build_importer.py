@@ -1693,7 +1693,9 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
 
 
 def _clean_ggg_markup(s: str) -> str:
-    return re.sub(r"\[(?:[^|\]]+\|)?([^\]]+)\]", r"\1", str(s or "")).replace("\n", " ").strip()
+    t = re.sub(r"\[(?:[^|\]]+\|)?([^\]]+)\]", r"\1", str(s or ""))
+    t = re.sub(r"<[^>]+>\{([^}]+)\}", r"\1", t)
+    return t.replace("\n", " ").strip()
 
 
 def _load_raw_variant_choices_index() -> dict[str, Any]:
