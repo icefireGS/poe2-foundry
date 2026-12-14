@@ -122,13 +122,14 @@ def check_pob2_update(apply: bool = False) -> dict[str, Any]:
         sources = {s.attrib.get("id", ""): s.attrib.get("url", "") for s in new_root.findall("Source")}
         default_src = sources.get("default") or f"https://raw.githubusercontent.com/{GITHUB_REPO}/{tag}/src/"
 
-        updated_files = 0
-        failed_files: list[str] = []
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        to_download: list[tuple[str, str, Path]] = []
         for f_el in new_root.findall("File"):
             fname = f_el.attrib.get("name", "")
             part = f_el.attrib.get("part", "")
             want_sha1 = (f_el.attrib.get("sha1") or "").lower()
-            if not fname or part == "runtime" or fname.lower().endswith((".dll", ".exe")):
+            if not fname or part == "runtime" or fname.lower().endswith((".dll", ".exe")) or fname.lower() == "changelog.txt":
                 continue
             target = POB2_DIR / fname
             if target.exists() and want_sha1:
@@ -137,14 +138,30 @@ def check_pob2_update(apply: bool = False) -> dict[str, Any]:
                     continue
             base_url = sources.get(part) or default_src
             file_url = base_url.replace("{branch}", tag).rstrip("/") + "/" + fname.lstrip("/")
+            to_download.append((fname, file_url, target))
+
+        def _dl_one(item: tuple[str, str, Path]) -> tuple[str, str | None]:
+            fname, file_url, target = item
             try:
-                with opener.open(urllib.request.Request(file_url, headers={"User-Agent": "P2F-PoB2-Updater/1.0"}), timeout=20) as fr:
+                with opener.open(urllib.request.Request(file_url, headers={"User-Agent": "P2F-PoB2-Updater/1.0"}), timeout=25) as fr:
                     data = fr.read()
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-                updated_files += 1
+                return fname, None
             except Exception as fe:
-                failed_files.append(f"{fname}: {fe}")
+                return fname, f"{fname}: {fe}"
+
+        updated_files = 0
+        failed_files: list[str] = []
+        if to_download:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [pool.submit(_dl_one, it) for it in to_download]
+                for fut in as_completed(futs):
+                    _, err = fut.result()
+                    if err:
+                        failed_files.append(err)
+                    else:
+                        updated_files += 1
 
         # 顺手同步最新的 HeadlessWrapper.lua 与 _SimpleGraphic.def.lua
         for extra in ("HeadlessWrapper.lua", "_SimpleGraphic.def.lua"):
