@@ -258,11 +258,18 @@ def _parse_mods_res_and_attrs(mods: list[str]) -> dict[str, float]:
     return acc
 
 
-def _load_my_character_full() -> dict[str, Any]:
-    """加载已绑定的国服角色完整状态（等级、当前四抗、三维属性与 16 件在穿装备）。"""
+def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str, Any]:
+    """加载已绑定的国服角色完整状态；若本地缓存超过 max_age_sec(默认2分钟)，自动先实时从 WeGame 刷新最新等级/抗性/装备！"""
     if not MY_CHAR_PATH.exists():
         return {}
     try:
+        age = time.time() - MY_CHAR_PATH.stat().st_mtime
+        if age >= max_age_sec:
+            try:
+                import p2f_wegame_importer as _wgi
+                _wgi.load_saved_my_character(db=db, refresh=True)
+            except Exception:
+                pass
         raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
         ov = raw.get("overview") or {}
         st = raw.get("stats") or {}
@@ -947,7 +954,7 @@ def run_generate_build_shopping_list(
     smap = _load_cn_stats_map()
     items_idx = _load_cn_items_index()
     req_idx = _load_requirements_index()
-    my_char = _load_my_character_full() if compare_my_character else {}
+    my_char = _load_my_character_full(db=db, max_age_sec=120) if compare_my_character else {}
     my_slots = my_char.get("slots") or {}
     char_lvl = int(my_char.get("level") or 0)
 
