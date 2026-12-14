@@ -180,6 +180,7 @@ PLAN_TREE_TOOL_SCHEMA: dict[str, Any] = {
 _INDEX_CACHE: dict[int, dict[str, Any]] = {}
 _LAST_PARSED_BUILD: dict[str, Any] | None = None
 _PASSIVE_GRAPH_CACHE: dict[str, Any] | None = None
+_RAW_VARIANTS_CACHE: dict[str, Any] | None = None
 
 _EXT_LOCK = threading.Lock()
 _EXT_BOOT_ID = uuid.uuid4().hex[:10]
@@ -1660,6 +1661,7 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 "class_name": str(_ov_t.get("class") or ""),
                 "ascendancy": str(_ov_t.get("ascendancy") or ""),
                 "node_ids": _pt_ids,
+                "asc_choices": _extract_asc_choices(_pt_ids, page_text=page_text),
                 "label": f"导入BD: {_ov_t.get('ascendancy') or _ov_t.get('class') or '?'} Lv.{_ov_t.get('level','?')}",
             }
 
@@ -1688,6 +1690,180 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
         "new_chat": bool(payload.get("new_chat", True)),
         "tree_sync": initial_tree_sync,
     }
+
+
+def _clean_ggg_markup(s: str) -> str:
+    return re.sub(r"\[(?:[^|\]]+\|)?([^\]]+)\]", r"\1", str(s or "")).replace("\n", " ").strip()
+
+
+def _load_raw_variant_choices_index() -> dict[str, Any]:
+    """解析 raw_tree_ggg.json 中的 324 个 1.0 多选升华子分支（如 Pit Fighter / Abundance），建立 parent_id <-> choice 映射。"""
+    global _RAW_VARIANTS_CACHE
+    if _RAW_VARIANTS_CACHE is not None:
+        return _RAW_VARIANTS_CACHE
+    out: dict[str, Any] = {"by_choice_name": {}, "by_parent_id": {}}
+    rp = Path(__file__).resolve().parent / "output" / "passive_tree" / "raw_tree_ggg.json"
+    if not rp.exists():
+        _RAW_VARIANTS_CACHE = out
+        return out
+    try:
+        raw = json.loads(rp.read_text(encoding="utf-8"))
+        overrides = raw.get("skillOverrides") or {}
+        nodes_r = raw.get("nodes") or {}
+        for pid, nd in nodes_r.items():
+            if not isinstance(nd, dict):
+                continue
+            ve_list = nd.get("variantEffects") or []
+            if not ve_list:
+                continue
+            p_name = str(nd.get("name") or "").strip()
+            choices_arr: list[dict[str, Any]] = []
+            for ve in ve_list:
+                eff_id = str(ve.get("effect") or "")
+                ov = overrides.get(eff_id) or {}
+                c_name = str(ov.get("name") or "").strip()
+                if not c_name:
+                    continue
+                g_sk = ov.get("grantedSkill") or ve.get("grantedSkill") or {}
+                g_sk_name = str(g_sk.get("baseType") or g_sk.get("typeLine") or "").strip()
+                st_raw = ov.get("stats") or ve.get("stats") or []
+                st_clean = [_clean_ggg_markup(x) for x in st_raw if str(x).strip()]
+                if g_sk_name and not any(g_sk_name.lower() in x.lower() for x in st_clean):
+                    st_clean.insert(0, f"赋予技能: {_EXTRA_SKILL_CN_MAP.get(g_sk_name.lower(), g_sk_name)} ({g_sk_name})")
+                rec = {
+                    "parent_id": str(pid),
+                    "parent_name_en": p_name,
+                    "effect_id": eff_id,
+                    "choice_name": c_name,
+                    "granted_skill": g_sk_name,
+                    "stats": st_clean,
+                }
+                choices_arr.append(rec)
+                out["by_choice_name"][c_name.lower()] = rec
+            if choices_arr:
+                out["by_parent_id"][str(pid)] = choices_arr
+    except Exception:
+        pass
+    _RAW_VARIANTS_CACHE = out
+    return out
+
+
+_ASC_CHOICE_CN_HINTS: dict[str, str] = {
+    "pit fighter": "角斗士 (赋予: 竞技场之血)",
+    "abundance": "丰盈 (生命偷取可溢出最大生命)",
+    "life leech can overflow maximum life": "生命偷取可以溢出最大生命",
+    "80% less amount of life leeched while on full life": "满血时生命偷取量总降 80%",
+}
+
+
+def _extract_asc_choices(
+    allocated_ids: set[str] | list[str],
+    xml_text: str = "",
+    page_text: str = "",
+) -> list[dict[str, Any]]:
+    """提取已点升华节点中的多选分支选择（如 成长岁月→Pit Fighter、防御架势→Abundance、战斗传统→瓦尔神器、多重大师→3套武器专精）。"""
+    alloc_set = {str(x) for x in (allocated_ids or [])}
+    g = _load_local_passive_graph()
+    nodes = g.get("nodes") or {}
+    vidx = _load_raw_variant_choices_index()
+    base_dir = Path(__file__).resolve().parent
+
+    if not xml_text and (base_dir / "last_pob_debug.xml").exists():
+        try:
+            xml_text = (base_dir / "last_pob_debug.xml").read_text(encoding="utf-8")
+        except Exception:
+            pass
+    if not page_text and (base_dir / "last_ext_import.json").exists():
+        try:
+            ext_j = json.loads((base_dir / "last_ext_import.json").read_text(encoding="utf-8"))
+            page_text = str(ext_j.get("page_text") or "")
+        except Exception:
+            pass
+
+    results: list[dict[str, Any]] = []
+    seen_pid: set[str] = set()
+
+    # 1. 匹配 raw_tree_ggg.json 中的 isMultipleChoiceVariant 节点（如 30726 成长岁月、57008 防御架势）
+    asc_block_low = ""
+    if page_text:
+        i_a = page_text.lower().find("ascendancy")
+        asc_block_low = page_text[max(0, i_a) : i_a + 1800].lower() if i_a >= 0 else page_text[:2000].lower()
+
+    for pid, choices_arr in (vidx.get("by_parent_id") or {}).items():
+        if pid not in alloc_set or pid in seen_pid:
+            continue
+        matched_rec = None
+        for rec in choices_arr:
+            cnm = rec["choice_name"].lower()
+            if asc_block_low and re.search(rf"\b{re.escape(cnm)}\b", asc_block_low):
+                matched_rec = rec
+                break
+        if matched_rec:
+            seen_pid.add(pid)
+            p_nd = nodes.get(pid) or {}
+            p_label = str(p_nd.get("n") or matched_rec["parent_name_en"])
+            cn_hint = _ASC_CHOICE_CN_HINTS.get(matched_rec["choice_name"].lower(), "")
+            choice_disp = f"{matched_rec['choice_name']}" + (f" · {cn_hint}" if cn_hint else "")
+            disp_stats: list[str] = []
+            for st in matched_rec.get("stats") or []:
+                st_cn = _ASC_CHOICE_CN_HINTS.get(st.lower())
+                disp_stats.append(f"{st_cn} ({st})" if st_cn else st)
+            results.append({
+                "parent_id": pid,
+                "parent_name": p_label,
+                "choice": choice_disp,
+                "stats": disp_stats or [f"已选分支：{choice_disp}"],
+            })
+
+    # 2. 识别已点子选项节点（如 34566 战斗传统 -> 1718 瓦尔神器）
+    for pid, sub_kw in (("34566", "artefacts("),):
+        if pid in alloc_set and pid not in seen_pid:
+            p_nd = nodes.get(pid) or {}
+            chosen_subs = [
+                nodes[nb] for nb in (g.get("_adj") or {}).get(pid, ())
+                if nb in alloc_set and sub_kw in str((nodes.get(nb) or {}).get("n") or "").lower()
+            ]
+            if chosen_subs:
+                seen_pid.add(pid)
+                sub0 = chosen_subs[0]
+                results.append({
+                    "parent_id": pid,
+                    "parent_name": str(p_nd.get("n") or "战斗传统"),
+                    "choice": str(sub0.get("n") or ""),
+                    "stats": [f"已选文明：{sub0.get('n')}"] + list(sub0.get("s") or [])[:3],
+                })
+
+    # 3. 识别 50042 多重大师 (Manifold Master) 的武器套 1/2/3 武器专精选择
+    if "50042" in alloc_set and "50042" not in seen_pid:
+        ws_lines: list[str] = []
+        if xml_text and "<PathOfBuilding" in xml_text:
+            try:
+                root = ET.fromstring(xml_text)
+                spec = root.find(".//Tree/Spec")
+                if spec is not None:
+                    for ws_no in (1, 2, 3):
+                        ws_el = spec.find(f"WeaponSet{ws_no}")
+                        if ws_el is not None:
+                            for nid in (ws_el.attrib.get("nodes") or "").split(","):
+                                nid = nid.strip()
+                                if nid in nodes and "weapon mastery:" in str(nodes[nid].get("n") or "").lower():
+                                    ws_lines.append(f"武器套{ws_no}: {nodes[nid].get('n')}")
+            except Exception:
+                pass
+        if not ws_lines:
+            for nb in (g.get("_adj") or {}).get("50042", ()):
+                if nb in alloc_set and "weapon mastery:" in str((nodes.get(nb) or {}).get("n") or "").lower():
+                    ws_lines.append(str(nodes[nb].get("n") or ""))
+        if ws_lines:
+            seen_pid.add("50042")
+            results.append({
+                "parent_id": "50042",
+                "parent_name": str((nodes.get("50042") or {}).get("n") or "Manifold Master(多重大师)"),
+                "choice": " / ".join(x.split("(")[-1].rstrip(")") if "(" in x else x for x in ws_lines),
+                "stats": ws_lines,
+            })
+
+    return results
 
 
 def _load_local_passive_graph() -> dict[str, Any]:
@@ -2069,6 +2245,7 @@ def run_plan_passive_tree_for_budget(
         "class_name": chosen_cls,
         "ascendancy": chosen_asc,
         "node_ids": all_plan_ids,
+        "asc_choices": _extract_asc_choices(all_plan_ids),
         "budget_points": budget_points,
         "spent_main": spent_main_final,
         "spent_asc": spent_asc_final,
@@ -2177,6 +2354,10 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
         except Exception:
             pass
 
+    if target is not None and not target.get("asc_choices") and target.get("node_ids"):
+        target["asc_choices"] = _extract_asc_choices(target["node_ids"])
+    if ai_plan is not None and not ai_plan.get("asc_choices") and ai_plan.get("node_ids"):
+        ai_plan["asc_choices"] = _extract_asc_choices(ai_plan["node_ids"])
     return {"ok": True, "ai_plan": ai_plan, "target": target, "mine": mine}
 
 
@@ -2290,6 +2471,27 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       }
 
       // 3. 批量写入主天赋树与升华天赋节点，并自动识别涂油节点
+      // 先恢复之前可能打过补丁的升华多选节点原名/原词条
+      window.__P2F_ORIG_NODE_PROPS = window.__P2F_ORIG_NODE_PROPS || {};
+      for (const [oid, orig] of Object.entries(window.__P2F_ORIG_NODE_PROPS)) {
+        if (TREE.nodes[oid]) {
+          TREE.nodes[oid].n = orig.n;
+          TREE.nodes[oid].s = orig.s;
+        }
+      }
+      const ascChoices = Array.isArray(ts.asc_choices) ? ts.asc_choices : [];
+      for (const ch of ascChoices) {
+        const pid = String(ch.parent_id || "");
+        const pnd = TREE.nodes[pid];
+        if (!pnd) continue;
+        if (!window.__P2F_ORIG_NODE_PROPS[pid]) {
+          window.__P2F_ORIG_NODE_PROPS[pid] = { n: pnd.n, s: Array.isArray(pnd.s) ? [...pnd.s] : [] };
+        }
+        const origN = window.__P2F_ORIG_NODE_PROPS[pid].n;
+        pnd.n = `${origN} → [已选: ${ch.choice}]`;
+        pnd.s = Array.isArray(ch.stats) && ch.stats.length ? [...ch.stats] : [`已选分支：${ch.choice}`];
+      }
+
       let mainAdded = 0, ascAdded = 0;
       const anointCandidates = [];
       for (const id of idSet) {
@@ -2317,6 +2519,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
 
       // 4. 刷新连通性、状态栏、本地缓存并自动聚焦缩放到已点天赋区域！
       if (typeof treeOnBuildChanged === "function") treeOnBuildChanged();
+      renderAscChoicesCard(ascChoices);
       if (typeof treeFocusNodes === "function" && TREE.alloc.size > 1) {
         setTimeout(() => {
           try { treeFocusNodes([...TREE.alloc]); } catch (e) {}
@@ -2324,7 +2527,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       }
       const spentMain = typeof treeSpent === "function" ? treeSpent("main") : mainAdded;
       const spentAsc = typeof treeSpent === "function" ? treeSpent("asc") : ascAdded;
-      const msg = `🌳 已自动同步完整天赋树：${ts.label || matchedAscName || "导入构筑"}（主树 ${spentMain} 点 + 升华 ${spentAsc} 点）`;
+      const msg = `🌳 已自动同步完整天赋树：${ts.label || matchedAscName || "导入构筑"}（主树 ${spentMain} 点 + 升华 ${spentAsc} 节点）`;
       if (typeof treeToast === "function") treeToast(msg);
       showExtToast(msg);
       return true;
@@ -2332,6 +2535,52 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       console.warn("[P2F] syncImportedPassiveTree failed:", err);
       return false;
     }
+  }
+
+  function renderAscChoicesCard(ascChoices) {
+    try {
+      window.__P2F_LAST_ASC_CHOICES = Array.isArray(ascChoices) ? ascChoices : [];
+      if (typeof renderTreeSide === "function" && !renderTreeSide._p2fAscWrapped) {
+        const origRender = renderTreeSide;
+        window.renderTreeSide = function() {
+          const r = origRender.apply(this, arguments);
+          setTimeout(() => renderAscChoicesCard(window.__P2F_LAST_ASC_CHOICES || []), 0);
+          return r;
+        };
+        window.renderTreeSide._p2fAscWrapped = true;
+      }
+      const body = document.querySelector("#tree-side .tree-side-body") || document.querySelector(".tree-side-body");
+      if (!body) return;
+      let box = document.getElementById("p2f-asc-choices-card");
+      if (!ascChoices || !ascChoices.length) {
+        if (box) box.remove();
+        return;
+      }
+      if (!box) {
+        box = document.createElement("div");
+        box.id = "p2f-asc-choices-card";
+        box.style.cssText = "background:#171c26;border:1px solid #d4a64a55;border-radius:8px;padding:8px 10px;margin-bottom:2px;";
+      }
+      // 放到构筑规划顶部（若 renderTreeSide 重绘过则重新置顶）
+      if (box.parentElement !== body || body.firstElementChild !== box) {
+        body.insertBefore(box, body.firstChild);
+      }
+      const esc = (s) => String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+      box.innerHTML = `<div class="tree-sec-title" style="color:#f0bd63;margin-bottom:6px;"><span>👑 升华多选分支与技能选择</span><em>点击定位节点</em></div>`
+        + ascChoices.map(ch => `
+          <div data-pid="${esc(ch.parent_id)}" style="padding:5px 7px;margin-bottom:5px;border-radius:6px;background:#11151d;border:1px solid #262e3e;cursor:pointer;">
+            <div style="font-size:11.5px;color:#9aa4b8;">${esc(ch.parent_name)}</div>
+            <div style="font-size:12.5px;font-weight:700;color:#7ee787;margin-top:2px;">↳ ${esc(ch.choice)}</div>
+            <div style="font-size:11px;color:#8cb4f5;margin-top:2px;line-height:1.45;">${(ch.stats || []).map(esc).join("<br/>")}</div>
+          </div>
+        `).join("");
+      box.querySelectorAll("[data-pid]").forEach(el => {
+        el.onclick = () => {
+          const pid = el.getAttribute("data-pid");
+          if (pid && typeof treeFocusNode === "function") treeFocusNode(pid);
+        };
+      });
+    } catch (e) {}
   }
 
   function injectTreeSyncButtons() {
