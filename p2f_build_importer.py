@@ -1,0 +1,1805 @@
+#!/usr/bin/env python3
+"""
+P2F 零侵入扩展插件：PoB 2 分享码 / pobb.in 链接 / poe.ninja 链接解析工具（零第三方依赖）
+- 联动 P2F 本地 1.0 全量中文图鉴（自动翻译英文暗金名、技能/辅助宝石名、天赋大点/基石/升华节点）
+- 通过运行时挂载注入 agent_demo 与 multi_agent，不修改官方文件，免疫 P2F 在线更新覆盖
+"""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import zlib
+from pathlib import Path
+from typing import Any
+
+TOOL_NAME = "import_build_code"
+CALC_TOOL_NAME = "calc_pob_dps"
+UPD_TOOL_NAME = "check_pob2_update"
+MY_CHAR_TOOL_NAME = "get_my_cn_character"
+
+TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": TOOL_NAME,
+        "description": (
+            "解析《流放之路2》角色构筑代码或链接，支持：(1) poe.ninja 右上角 'Copy PoB code' 复制出来的 PoB 分享码(eNp...)；"
+            "(2) pobb.in 分享链接（自动拉取 /raw 解码）；(3) poe.ninja 角色链接（自动解析网址中的职业/暗金/技能并映射中文图鉴）。"
+            "返回完整的中文翻译后暗金、穿戴装备词缀、技能连线、升华/基石/核心大点天赋与面板数据，供深度拆解 BD 思路。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "PoB 分享码文本（eNp...）、pobb.in 链接或 poe.ninja 角色链接",
+                },
+            },
+            "required": ["source"],
+        },
+    },
+}
+
+CALC_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": CALC_TOOL_NAME,
+        "description": (
+            "调用本地 Path of Building (PoE2) 无头引擎进行真实数值计算（约 3 秒），输出精准的 TotalDPS / CombinedDPS / 点燃或流血 DPS / "
+            "攻速(Speed) / 暴击 / 蓝耗(ManaCost) / 抗性 / 有效血池(TotalEHP) / 各元素最大承伤(MaximumHitTaken)。"
+            "支持传入 custom_mods（英文 PoE2 词缀，多行换行分隔）做「换装/加点/Buff 试穿模拟(What-If)」，一次返回改前与改后的精确增幅百分比！"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "默认传 'latest' 直接计算最近一次导入的 PoB 角色，也可传 PoB 分享码或 pobb.in 链接",
+                },
+                "custom_mods": {
+                    "type": "string",
+                    "description": "可选：用于试穿模拟的英文 PoE2 词缀（如 '+200 to maximum Life\\n20% increased Attack Speed\\nAdds 50 to 100 Fire Damage to Attacks'）",
+                },
+                "main_skill_group": {
+                    "type": "integer",
+                    "description": "可选：切换要计算 DPS 的技能组序号（从 1 开始）",
+                },
+            },
+            "required": ["source"],
+        },
+    },
+}
+
+UPD_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": UPD_TOOL_NAME,
+        "description": "检查本地 Path of Building (PoE2) 计算引擎是否为 GitHub 最新版本；当 apply=true 时执行 SHA-1 增量更新（自动同步 1.0 新武器/新技能公式）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "apply": {
+                    "type": "boolean",
+                    "description": "是否立即执行增量更新（默认 false 仅检查）",
+                },
+            },
+        },
+    },
+}
+
+MY_CHAR_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": MY_CHAR_TOOL_NAME,
+        "description": (
+            "获取用户绑定的《流放之路2》国服当前角色完整状态（来自 WeGame 官方实时分享，含当前等级、职业、抗性、血量、游戏内技能 DPS、"
+            "16 件穿戴装备及符文词缀、全部技能与辅助连线、已点天赋树与升华）。"
+            "当用户询问「我当前角色怎么提升」「对照我的号怎么往这套 BD 转型」「我有什么短板」「刷新我的国服角色」时必须调用此工具！"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "share_url": {
+                    "type": "string",
+                    "description": "可选：新的 WeGame 角色分享链接（https://www.wegame.com.cn/helper/poe2/#/share/...）；不传则读取已绑定的国服角色",
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "是否实时从 WeGame 刷新最新装备与等级（默认 true）",
+                },
+            },
+        },
+    },
+}
+
+_INDEX_CACHE: dict[int, dict[str, Any]] = {}
+_LAST_PARSED_BUILD: dict[str, Any] | None = None
+
+_EXT_LOCK = threading.Lock()
+_EXT_BOOT_ID = uuid.uuid4().hex[:10]
+_EXT_SEQ = 0
+_EXT_LATEST: dict[str, Any] | None = None
+
+# 严格匹配连续 Base64 字符（绝不包含空白字符，避免把后面的空格和 "BD" 等字吞进去导致解码失败！）
+POB_CODE_RE = re.compile(r"(?<![A-Za-z0-9\-_+=/])(e[JNA][A-Za-z0-9\-_+=/]{80,})")
+POB_URL_RE = re.compile(r"https?://[^\s]*(?:pobb\.in/[A-Za-z0-9_\-]+|poe\.ninja/(?:poe2/)?pob/[A-Za-z0-9_\-]+)", re.IGNORECASE)
+
+
+def _norm_en(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _get_db_en_indexes(db: Any) -> dict[str, Any]:
+    key = id(db)
+    if key in _INDEX_CACHE:
+        return _INDEX_CACHE[key]
+
+    uniq_by_en: dict[str, dict[str, Any]] = {}
+    for u in getattr(db, "uniques", []) or []:
+        en = _norm_en(u.get("english_name") or "")
+        if en and en not in uniq_by_en:
+            uniq_by_en[en] = u
+
+    skill_by_en: dict[str, dict[str, Any]] = {}
+    for s in getattr(db, "skills", []) or []:
+        en = _norm_en(s.get("english_name") or "")
+        if en and en not in skill_by_en:
+            skill_by_en[en] = s
+        # 去掉末尾 Support 后缀也建一个别名，兼容 PoB 宝石命名差异
+        if en.endswith(" support"):
+            short_en = en[:-8].strip()
+            if short_en and short_en not in skill_by_en:
+                skill_by_en[short_en] = s
+
+    idx = {"uniques": uniq_by_en, "skills": skill_by_en}
+    _INDEX_CACHE[key] = idx
+    return idx
+
+
+def _translate_unique(db: Any, name: str) -> str:
+    if not name:
+        return ""
+    idx = _get_db_en_indexes(db)["uniques"]
+    hit = idx.get(_norm_en(name))
+    if hit:
+        cn = hit.get("name") or ""
+        return f"{cn} ({name})" if cn else name
+    return name
+
+
+def _translate_skill(db: Any, name: str) -> str:
+    if not name:
+        return ""
+    idx = _get_db_en_indexes(db)["skills"]
+    n = _norm_en(name)
+    hit = idx.get(n) or idx.get(re.sub(r"\s+support$", "", n).strip())
+    if hit:
+        cn = hit.get("name") or ""
+        return f"{cn} ({name})" if cn else name
+    return name
+
+
+def _decode_pob_code(code: str) -> str:
+    cleaned = re.sub(r"\s+", "", code.strip())
+    # 兼容 URL-safe base64 与缺失 padding
+    cleaned = cleaned.replace("-", "+").replace("_", "/")
+    pad = (-len(cleaned)) % 4
+    if pad:
+        cleaned += "=" * pad
+    raw = base64.b64decode(cleaned)
+    xml_bytes = zlib.decompress(raw)
+    return xml_bytes.decode("utf-8", errors="replace")
+
+
+def _fetch_remote_pob_raw(url: str) -> str:
+    u = url.strip().rstrip("/")
+    candidates: list[str] = []
+    if "pobb.in/" in u.lower():
+        m = re.search(r"pobb\.in/([A-Za-z0-9_\-]+)", u, re.IGNORECASE)
+        if not m:
+            raise ValueError("无法识别 pobb.in 分享 ID")
+        candidates.append(f"https://pobb.in/{m.group(1)}/raw")
+    elif "poe.ninja/" in u.lower() and "/pob/" in u.lower():
+        candidates.append(u + "/raw")
+        candidates.append(u)
+    else:
+        candidates.append(u)
+
+    last_err: Exception | None = None
+    for target in candidates:
+        try:
+            req = urllib.request.Request(
+                target,
+                headers={"User-Agent": "Path of Building/2.0 (PoE2-Foundry-Importer)"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                txt = resp.read().decode("utf-8", errors="replace").strip()
+                m_code = POB_CODE_RE.search(txt)
+                if m_code:
+                    return m_code.group(1)
+                if txt.startswith(("eJ", "eN", "eA")):
+                    return txt
+        except Exception as e:
+            last_err = e
+    raise ValueError(f"远程拉取 PoB 代码失败 ({last_err})")
+
+
+def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
+    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    rarity = "Rare"
+    name = ""
+    base_type = ""
+    ilvl = ""
+    corrupted = False
+    selected_variants: set[str] = set()
+    props: list[str] = []
+    mods: list[str] = []
+
+    skip_prefixes = (
+        "Rarity:", "Unique ID:", "Item Level:", "Quality:", "Sockets:", "LevelReq:",
+        "Implicits:", "Variant:", "Selected Variant:", "Selected Alt Variant", "Has Alt Variant",
+        "League:", "Crafted:", "Prefix:", "Suffix:", "Radius:", "Limited to:",
+        "ArmourBasePercentile:", "EvasionBasePercentile:", "EnergyShieldBasePercentile:",
+        "WardBasePercentile:", "Mirrored", "Split", "Item Class:", "Charm Slots:",
+        "Rune Sockets:", "Requirements:", "Requires Level", "Weapon Range:", "Reload Time:",
+        "Catalyst:", "CatalystQuality:", "Unidentified", "Foil Unique",
+    )
+    keep_prop_prefixes = (
+        "Armour:", "Evasion:", "Energy Shield:", "Physical Damage:", "Elemental Damage:",
+        "Chaos Damage:", "Critical Strike Chance:", "Attacks per Second:", "Spirit:",
+        "Block Chance:", "Grants Skill:",
+    )
+
+    body_lines: list[str] = []
+    in_mods = False
+    for ln in lines:
+        if ln.startswith("Rarity:"):
+            rarity = ln.split(":", 1)[1].strip()
+        elif ln.startswith("Item Level:"):
+            ilvl = ln.split(":", 1)[1].strip()
+        elif ln.startswith("Selected Variant:") or ln.startswith("Selected Alt Variant"):
+            v = ln.split(":", 1)[1].strip()
+            if v:
+                selected_variants.add(v)
+        elif ln.startswith("Implicits:"):
+            in_mods = True
+        elif ln == "Corrupted":
+            corrupted = True
+        elif any(ln.startswith(p) for p in keep_prop_prefixes):
+            props.append(ln)
+        elif any(ln.startswith(p) for p in skip_prefixes):
+            continue
+        elif in_mods or (ln.startswith("{") and "}" in ln):
+            in_mods = True
+            # 若装备有 Selected Variant，过滤掉非当前变体的历史/旧版本词缀，防止同件暗金出现自相矛盾词条
+            vm = re.search(r"\{variant:([^}]+)\}", ln, re.IGNORECASE)
+            if vm and selected_variants:
+                mod_vars = {x.strip() for x in vm.group(1).split(",") if x.strip()}
+                if mod_vars and not (mod_vars & selected_variants):
+                    continue
+            # 保留符文/基底/分裂/腐化等重要来源标记，清除 {range:...}/{tags:...} 噪音
+            tag_prefix = ""
+            if "{rune}" in ln.lower() or "{augment}" in ln.lower():
+                tag_prefix = "[符文]"
+            elif "{fractured}" in ln.lower():
+                tag_prefix = "[分裂]"
+            elif "{desecrated}" in ln.lower():
+                tag_prefix = "[渎灵]"
+            elif "{crafted}" in ln.lower():
+                tag_prefix = "[工艺]"
+            clean_mod = re.sub(r"\{[^}]*\}", "", ln).strip()
+            if clean_mod:
+                mods.append(f"{tag_prefix}{clean_mod}")
+        else:
+            body_lines.append(ln)
+
+    rar_u = rarity.upper()
+    if rar_u in ("UNIQUE", "RARE") and len(body_lines) >= 2:
+        name = body_lines[0]
+        base_type = body_lines[1]
+        mods = body_lines[2:] + mods
+    elif len(body_lines) >= 1:
+        name = body_lines[0]
+        base_type = body_lines[0]
+        mods = body_lines[1:] + mods
+
+    display = _translate_unique(db, name) if rar_u == "UNIQUE" else (f"{name} ({base_type})" if base_type and base_type != name else name)
+    return {
+        "rarity": rarity,
+        "name": display,
+        "base_type": base_type,
+        "ilvl": ilvl,
+        "corrupted": corrupted,
+        "props": props,
+        "mods": mods,
+    }
+
+
+def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
+    root = ET.fromstring(xml_text)
+
+    # 1. 角色与核心面板统计
+    build_el = root.find("Build")
+    overview: dict[str, Any] = {}
+    stats_keep = {
+        "Level", "Life", "EnergyShield", "Mana", "Spirit", "TotalDPS", "CombinedDPS",
+        "FullDPS", "TotalDotDPS", "IgniteDPS", "BleedDPS", "PoisonDPS", "AverageDamage",
+        "Speed", "CritChance", "CritMultiplier", "HitChance", "Armour", "Evasion",
+        "FireResist", "ColdResist", "LightningResist", "ChaosResist", "TotalEHP", "EffectiveBlockChance",
+    }
+    stats: dict[str, str] = {}
+    if build_el is not None:
+        overview = {
+            "level": build_el.attrib.get("level", ""),
+            "class": build_el.attrib.get("className", ""),
+            "ascendancy": build_el.attrib.get("ascendClassName", ""),
+            "main_socket_group": build_el.attrib.get("mainSocketGroup", ""),
+        }
+        for ps in build_el.findall("PlayerStat"):
+            sname = ps.attrib.get("stat", "")
+            if sname in stats_keep:
+                stats[sname] = ps.attrib.get("value", "")
+
+    # 2. 穿戴装备
+    items_by_id: dict[str, dict[str, Any]] = {}
+    equipped: dict[str, dict[str, Any]] = {}
+    empty_weapon_slots: list[str] = []
+    items_el = root.find("Items")
+    if items_el is not None:
+        for it_el in items_el.findall("Item"):
+            iid = it_el.attrib.get("id", "")
+            if iid:
+                items_by_id[iid] = _parse_pob_item_text(it_el.text or "", db)
+
+        # 读取激活的 ItemSet 或直接读取 Slot
+        active_set_id = items_el.attrib.get("activeItemSet", "1")
+        slot_container = items_el
+        for iset in items_el.findall("ItemSet"):
+            if iset.attrib.get("id") == active_set_id:
+                slot_container = iset
+                break
+        for sl in slot_container.findall("Slot"):
+            slot_name = sl.attrib.get("name", "")
+            ref_id = sl.attrib.get("itemId", "")
+            if slot_name and ref_id and ref_id in items_by_id:
+                equipped[slot_name] = items_by_id[ref_id]
+            elif slot_name in ("Weapon 1", "Weapon 2") and (not ref_id or ref_id == "0"):
+                empty_weapon_slots.append(slot_name)
+
+    # 3. 技能与辅助连线（完整保留全部 SkillSet 下的技能组，含切武器套/未勾选DPS/装备自带技能，绝不漏技能！）
+    skill_groups: list[dict[str, Any]] = []
+    skills_el = root.find("Skills")
+    if skills_el is not None:
+        active_skill_set = skills_el.attrib.get("activeSkillSet", "1")
+        s_containers = []
+        skill_sets = skills_el.findall("SkillSet")
+        if skill_sets:
+            # 优先激活的 SkillSet，若为空则扫描全部 SkillSet
+            matched_sets = [ss for ss in skill_sets if ss.attrib.get("id") == active_skill_set]
+            s_containers = matched_sets or skill_sets
+        else:
+            s_containers = [skills_el]
+
+        for s_container in s_containers:
+            for sk in s_container.findall("Skill"):
+                sk_enabled = sk.attrib.get("enabled", "true").lower() != "false"
+                source_attr = sk.attrib.get("source", "")
+                gems = []
+                for g in sk.findall("Gem"):
+                    g_enabled = g.attrib.get("enabled", "true").lower() != "false"
+                    gname = (
+                        g.attrib.get("nameSpec")
+                        or g.attrib.get("skillId")
+                        or g.attrib.get("gemId")
+                        or ""
+                    ).strip()
+                    if not gname:
+                        continue
+                    # 清洗部分内部 ID 前缀（如 Metadata/Items/Gems/SkillGem...）
+                    if "/" in gname:
+                        gname = gname.rsplit("/", 1)[-1]
+                    gems.append({
+                        "name": _translate_skill(db, gname),
+                        "level": g.attrib.get("level", ""),
+                        "quality": g.attrib.get("quality", "0"),
+                        "enabled": g_enabled,
+                    })
+                if gems or source_attr or sk.attrib.get("label"):
+                    skill_groups.append({
+                        "slot": sk.attrib.get("slot", ""),
+                        "label": sk.attrib.get("label", ""),
+                        "source": source_attr,
+                        "enabled": sk_enabled,
+                        "gems": gems,
+                    })
+
+    # 4. 天赋树节点映射（直接关联 P2F 中文离线天赋图！）
+    asc_nodes: list[dict[str, Any]] = []
+    keystones: list[dict[str, Any]] = []
+    notables: list[dict[str, Any]] = []
+    total_nodes = 0
+    unmatched_node_count = 0
+
+    tree_el = root.find("Tree")
+    if tree_el is not None:
+        active_spec_idx = int(tree_el.attrib.get("activeSpec", "1") or "1")
+        specs = tree_el.findall("Spec")
+        spec_el = specs[active_spec_idx - 1] if 1 <= active_spec_idx <= len(specs) else (specs[0] if specs else None)
+        if spec_el is not None:
+            node_ids: list[str] = []
+            nodes_str = spec_el.attrib.get("nodes", "")
+            if nodes_str:
+                node_ids.extend([n.strip() for n in nodes_str.split(",") if n.strip()])
+            # 兼容 PoB2 部分导出器的子元素 <node nodeId="..."/> / <passive nodeId="..."/>
+            if not node_ids:
+                for child in spec_el.iter():
+                    nid_attr = child.attrib.get("nodeId") or child.attrib.get("id")
+                    if nid_attr and child.tag.lower() in ("node", "passive") and nid_attr.isdigit():
+                        node_ids.append(nid_attr)
+            total_nodes = len(node_ids)
+            # 补充读取天赋树插槽里的珠宝 (<Tree><Spec><Sockets><Socket nodeId="..." itemId="..."/>)
+            used_item_ids = {
+                sl.attrib.get("itemId", "")
+                for sl in (slot_container.findall("Slot") if items_el is not None else [])
+                if sl.attrib.get("itemId")
+            }
+            sockets_el = spec_el.find("Sockets")
+            if sockets_el is not None:
+                for sock in sockets_el.findall("Socket"):
+                    s_iid = sock.attrib.get("itemId", "")
+                    s_nid = sock.attrib.get("nodeId", "")
+                    if s_iid and s_iid != "0" and s_iid in items_by_id and s_iid not in used_item_ids:
+                        equipped[f"Jewel (天赋孔{s_nid})"] = items_by_id[s_iid]
+                        used_item_ids.add(s_iid)
+            passive_map = getattr(db, "passive_nodes", {}) or {}
+            for nid in node_ids:
+                pnode = passive_map.get(nid)
+                if not pnode:
+                    unmatched_node_count += 1
+                    continue
+                entry = {"id": nid, "name": pnode.get("name", ""), "stats": (pnode.get("stats") or [])[:4]}
+                ntype = pnode.get("node_type", "")
+                if pnode.get("ascendancy") or "升华" in ntype:
+                    asc_nodes.append(entry)
+                elif pnode.get("is_keystone") or ntype == "基石天赋":
+                    keystones.append(entry)
+                elif pnode.get("is_notable") or ntype == "核心天赋":
+                    notables.append(entry)
+
+    # 提取核心暗金清单便于 AI 快速聚焦
+    uniques_used = [
+        {"slot": sl, "name": it["name"], "mods": it["mods"][:6]}
+        for sl, it in equipped.items()
+        if it.get("rarity", "").upper() == "UNIQUE"
+    ]
+
+    # 检测 poe.ninja / PoB2 导出残缺（例如新赛季 1.0 武器/技能尚未被 PoB2 收录而被导出器丢弃）
+    export_warnings: list[str] = []
+    if "Weapon 1" in empty_weapon_slots:
+        export_warnings.append(
+            "原始 PoB XML 中【主手武器 Weapon 1 为空 (itemId=0)】，很可能是 1.0 新暗金/新武器底材尚未被 poe.ninja 的 PoB2 导出器收录而丢失！"
+        )
+    dps_vals = [float(stats.get(k) or 0) for k in ("CombinedDPS", "TotalDPS", "FullDPS") if str(stats.get(k) or "").replace(".", "", 1).isdigit()]
+    if len(skill_groups) <= 5 and (not dps_vals or max(dps_vals) == 0):
+        export_warnings.append(
+            f"原始 PoB XML 中仅有 {len(skill_groups)} 组技能且面板 DPS=0，大概率主输出技能（如 1.0 新职业/新武器技能）在 poe.ninja 导出 PoB 码时被丢弃！切勿将战旗/光环/战吼/反伤误判为 BD 核心输出技能！"
+        )
+
+    return {
+        "ok": True,
+        "source_type": "pob_code",
+        "overview": overview,
+        "stats": stats,
+        "export_warnings": export_warnings,
+        "uniques_used": uniques_used,
+        "equipped_items": equipped,
+        "skill_groups": skill_groups,
+        "passive_tree": {
+            "total_allocated_nodes": total_nodes,
+            "ascendancy_nodes": asc_nodes,
+            "keystones": keystones,
+            "notables": notables,
+            "unmatched_nodes": unmatched_node_count,
+        },
+    }
+
+
+def _parse_poe_ninja_url(url: str, db: Any) -> dict[str, Any]:
+    parsed = urllib.parse.urlparse(url)
+    path_parts = [urllib.parse.unquote(p) for p in parsed.path.strip("/").split("/") if p]
+
+    league = ""
+    account = ""
+    character = ""
+    if "builds" in path_parts:
+        b_idx = path_parts.index("builds")
+        if b_idx + 1 < len(path_parts):
+            league = path_parts[b_idx + 1]
+    if "character" in path_parts:
+        c_idx = path_parts.index("character")
+        if c_idx + 1 < len(path_parts):
+            account = path_parts[c_idx + 1]
+        if c_idx + 2 < len(path_parts):
+            character = path_parts[c_idx + 2]
+
+    # 解析 URL fragment 里的筛选条件 (#i=10&search=class%3DMaster%2Bat%2BArms%26items%3DOro%2527s%2BSacrifice...)
+    frag_qs = urllib.parse.parse_qs(parsed.fragment)
+    search_raw = frag_qs.get("search", [""])[0]
+    search_params = urllib.parse.parse_qs(urllib.parse.unquote(search_raw)) if search_raw else {}
+
+    asc_classes = search_params.get("class", [])
+    items_en = []
+    for raw_i in search_params.get("items", []):
+        items_en.extend([x.strip() for x in raw_i.split(",") if x.strip()])
+    skills_en = []
+    for raw_s in search_params.get("skills", []):
+        skills_en.extend([x.strip() for x in raw_s.split(",") if x.strip()])
+
+    matched_uniques = []
+    idx_u = _get_db_en_indexes(db)["uniques"]
+    for item_name in items_en:
+        hit = idx_u.get(_norm_en(item_name))
+        if hit:
+            matched_uniques.append({
+                "english_name": item_name,
+                "cn_name": hit.get("name", ""),
+                "base_type": hit.get("base_type", ""),
+                "explicit_mods": (hit.get("explicit_mods") or [])[:10],
+                "granted_skills": hit.get("granted_skills") or [],
+            })
+        else:
+            matched_uniques.append({"english_name": item_name, "cn_name": "(未精确匹配，可用 search_uniques 模糊查询)"})
+
+    matched_skills = []
+    idx_s = _get_db_en_indexes(db)["skills"]
+    for sk_name in skills_en:
+        hit = idx_s.get(_norm_en(sk_name))
+        if hit:
+            matched_skills.append({
+                "english_name": sk_name,
+                "cn_name": hit.get("name", ""),
+                "category": hit.get("category", ""),
+                "tags": hit.get("tags", []),
+                "description": hit.get("description", ""),
+            })
+        else:
+            matched_skills.append({"english_name": sk_name, "cn_name": "(未精确匹配，可用 search_skills 模糊查询)"})
+
+    return {
+        "ok": True,
+        "source_type": "poe_ninja_url_partial",
+        "league": league,
+        "account": account,
+        "character": character,
+        "ascendancy_filter": asc_classes,
+        "matched_uniques_from_url": matched_uniques,
+        "matched_skills_from_url": matched_skills,
+        "notice": (
+            "poe.ninja 官方关闭了角色详情爬虫接口(返回403)，当前已从链接参数中提取并匹配了上述核心职业/暗金/技能的中文图鉴数据。"
+            "如需拆解该角色的完整 10 件装备词缀、全部宝石连线与天赋树，请提醒用户：在浏览器打开该 poe.ninja 页面，"
+            "点击右上角【Copy PoB code】按钮，把复制出来的代码直接粘贴发过来，本工具即可 100% 完整解析！"
+        ),
+    }
+
+
+def format_build_as_markdown(parsed: dict[str, Any]) -> str:
+    """将完整解码后的 PoB 角色数据压缩为高信息密度的中文 Markdown 档案（约 2000~3500 字，绝不截断且极省 Token）。"""
+    ov = parsed.get("overview") or {}
+    st = parsed.get("stats") or {}
+    lines: list[str] = []
+    lines.append("### 【已由 P2F 后端完整解码的 PoB2 角色构筑档案（100% 未截断）】")
+    lines.append(
+        f"- **职业/升华**：{ov.get('class', '?')} / {ov.get('ascendancy', '?')}（等级 {ov.get('level', '?')}）"
+    )
+    if st:
+        stat_str = " | ".join(f"{k}:{v}" for k, v in st.items() if str(v).strip() not in ("", "0", "0.0"))
+        if stat_str:
+            lines.append(f"- **核心面板**：{stat_str}")
+
+    warns = parsed.get("export_warnings") or []
+    if warns:
+        lines.append("\n> ⚠️ **【PoB 原始导出数据残缺警告（必读）】**")
+        for w in warns:
+            lines.append(f"> - {w}")
+        lines.append("> - **分析要求**：请优先依据用户在同一消息中补充的主武器/主技能文字（若有）进行核心机制拆解；若用户未补充，请明确指出缺失的主武器与主输出技能，绝不要强行把战旗/捷光环/战吼脑补成核心输出技能！")
+
+    # 装备
+    equipped = parsed.get("equipped_items") or {}
+    if equipped:
+        lines.append("\n#### 1. 穿戴装备与完整词缀（含面板与符文）")
+        for slot, it in equipped.items():
+            rar = it.get("rarity", "")
+            nm = it.get("name", "")
+            props = it.get("props") or []
+            mods = it.get("mods") or []
+            prop_str = (" [" + ", ".join(props) + "]") if props else ""
+            mod_summary = " ; ".join(mods)
+            tag = "[暗金]" if rar.upper() == "UNIQUE" else f"[{rar}]"
+            lines.append(f"- **{slot}** {tag} **{nm}**{prop_str}" + (f"：{mod_summary}" if mod_summary else ""))
+
+    # 技能连线
+    sgs = parsed.get("skill_groups") or []
+    if sgs:
+        main_sg = str(ov.get("main_socket_group") or "").strip()
+        has_skill_warn = any("技能" in w for w in (parsed.get("export_warnings") or []))
+        lines.append("\n#### 2. 全部技能组与辅助宝石连线")
+        for idx, sg in enumerate(sgs, 1):
+            slot = sg.get("slot") or sg.get("label") or sg.get("source") or f"技能组{idx}"
+            is_fe = sg.get("source") == "frontend"
+            main_tag = (
+                ("（PoB默认选中，但DPS=0，非主输出）" if (has_skill_warn and not is_fe) else "【主技能】")
+                if (main_sg and str(idx) == main_sg)
+                else ""
+            )
+            status_tag = "" if sg.get("enabled", True) else "[未激活/切换态]"
+            gem_parts = []
+            for g in sg.get("gems") or []:
+                lv = g.get("level")
+                q = g.get("quality")
+                off = "(关)" if not g.get("enabled", True) else ""
+                suffix = f"(Lv{lv}" + (f"/Q{q}" if q and str(q) != "0" else "") + ")" if lv else ""
+                gem_parts.append(f"{g.get('name', '')}{suffix}{off}")
+            if gem_parts:
+                lines.append(f"- **{slot}**{main_tag}{status_tag}：" + " + ".join(gem_parts))
+            else:
+                lines.append(f"- **{slot}**{main_tag}{status_tag}（来源自带技能）")
+
+    # 天赋树（升华与基石附带中文词条，彻底防止 AI 幻觉冲突！）
+    pt = parsed.get("passive_tree") or {}
+    if pt:
+        lines.append(f"\n#### 3. 天赋树与升华节点（共点选 {pt.get('total_allocated_nodes', 0)} 个节点，未匹配 {pt.get('unmatched_nodes', 0)} 个）")
+        asc = pt.get("ascendancy_nodes") or []
+        if asc:
+            lines.append("- **升华节点**：")
+            for n in asc:
+                st_str = "；".join(n.get("stats") or [])
+                lines.append(f"  - {n['name']}" + (f"：{st_str}" if st_str else ""))
+        ks = pt.get("keystones") or []
+        if ks:
+            lines.append("- **基石天赋(Keystone)**：")
+            for n in ks:
+                st_str = "；".join(n.get("stats") or [])
+                lines.append(f"  - {n['name']}" + (f"：{st_str}" if st_str else ""))
+        nots = pt.get("notables") or []
+        if nots:
+            lines.append("- **核心大点(Notable)**：" + "、".join(n["name"] for n in nots))
+
+    return "\n".join(lines)
+
+
+def preprocess_user_messages(
+    db: Any,
+    user_messages: list[dict[str, Any]],
+    on_progress: Any = None,
+) -> list[dict[str, Any]]:
+    """
+    在消息发给 LLM 之前由 Python 后端原地完整解码 PoB 分享码 / pobb.in / poe.ninja pob 短链：
+    1) 避免 LLM 在 tool_call 参数里复述数万字 Base64 码导致截断报错
+    2) 把数万字乱码直接转成 ~2,500 字中文结构化构筑档案，立省 80%+ 输入 Token
+    3) 将解码状态实时写入服务端日志和前端进度条，绝不静默吞错
+    """
+    global _LAST_PARSED_BUILD
+    if not isinstance(user_messages, list):
+        return user_messages
+
+    out_msgs: list[dict[str, Any]] = []
+    for m in user_messages:
+        if not isinstance(m, dict) or m.get("role") != "user" or not isinstance(m.get("content"), str):
+            out_msgs.append(m)
+            continue
+
+        content = m["content"]
+        new_content = content
+
+        # 情况 A: 用户消息包含原始 PoB 分享码（严格连续 Base64，不吞空白）
+        pob_match = POB_CODE_RE.search(content)
+        if pob_match:
+            raw_code = pob_match.group(1)
+            try:
+                xml_text = _decode_pob_code(raw_code)
+                if "<PathOfBuilding" in xml_text:
+                    parsed = _parse_pob_xml(xml_text, db)
+                    _LAST_PARSED_BUILD = parsed
+                    md_profile = format_build_as_markdown(parsed)
+                    # 保存最近一次解码的原始 XML 与中文档案到目录，方便随时核对是否有字段漏解
+                    try:
+                        from pathlib import Path
+                        _dbg_dir = Path(__file__).resolve().parent
+                        (_dbg_dir / "last_pob_debug.xml").write_text(xml_text, encoding="utf-8")
+                        (_dbg_dir / "last_pob_profile.md").write_text(md_profile, encoding="utf-8")
+                    except Exception:
+                        pass
+                    new_content = (
+                        content[: pob_match.start()].rstrip()
+                        + "\n\n"
+                        + md_profile
+                        + "\n\n"
+                        + content[pob_match.end() :].lstrip()
+                    ).strip()
+                    ov = parsed.get("overview") or {}
+                    status_msg = (
+                        f"[PoB导入] 已完整解码: {ov.get('class','?')}/{ov.get('ascendancy','?')} Lv{ov.get('level','?')} | "
+                        f"{len(parsed.get('equipped_items') or {})}件装备 | "
+                        f"{len(parsed.get('skill_groups') or [])}组技能 | "
+                        f"{(parsed.get('passive_tree') or {}).get('total_allocated_nodes',0)}天赋点"
+                    )
+                    try:
+                        print(status_msg, flush=True)
+                    except Exception:
+                        pass
+                    if callable(on_progress):
+                        on_progress(status_msg)
+            except Exception as e:
+                err_msg = f"[PoB导入] 检测到疑似 PoB 码(长{len(raw_code)})但解码失败: {e}"
+                try:
+                    print(err_msg, flush=True)
+                except Exception:
+                    pass
+                if callable(on_progress):
+                    on_progress(err_msg)
+        # 情况 C: 用户消息包含 WeGame 国服角色分享链接（自动拉取完整国服角色并保存为「我的当前角色」）
+        else:
+            wegame_handled = False
+            try:
+                import p2f_wegame_importer as _wgi
+                wg_code, wg_url = _wgi.extract_wegame_share_code(content)
+                if wg_code and wg_url:
+                    wegame_handled = True
+                    wg_res = _wgi.fetch_and_parse_wegame_character(wg_url, db=db, save_as_mine=True)
+                    wg_md = wg_res.get("markdown") or _wgi.format_wegame_character_markdown(wg_res)
+                    new_content = content.replace(wg_url, "\n\n" + wg_md + "\n\n").strip()
+                    ov = wg_res.get("overview") or {}
+                    status_msg = (
+                        f"[WeGame国服导入] 已同步我的角色: {ov.get('name','?')} ({ov.get('class','?')} Lv.{ov.get('level','?')}) | "
+                        f"{len(wg_res.get('equipped_items') or [])}件装备 | {len(wg_res.get('skill_groups') or [])}组技能 | "
+                        f"{(wg_res.get('passive_tree') or {}).get('total_allocated_nodes',0)}天赋点"
+                    )
+                    try:
+                        print(status_msg, flush=True)
+                    except Exception:
+                        pass
+                    if callable(on_progress):
+                        on_progress(status_msg)
+            except Exception as e:
+                if wegame_handled:
+                    err_msg = f"[WeGame国服导入] 拉取分享链接失败: {e}"
+                    try:
+                        print(err_msg, flush=True)
+                    except Exception:
+                        pass
+                    if callable(on_progress):
+                        on_progress(err_msg)
+
+            url_m = None if wegame_handled else POB_URL_RE.search(content)
+            if url_m:
+                try:
+                    pob_code = _fetch_remote_pob_raw(url_m.group(0))
+                    xml_text = _decode_pob_code(pob_code)
+                    if "<PathOfBuilding" in xml_text:
+                        parsed = _parse_pob_xml(xml_text, db)
+                        _LAST_PARSED_BUILD = parsed
+                        md_profile = format_build_as_markdown(parsed)
+                        try:
+                            from pathlib import Path
+                            _dbg_dir = Path(__file__).resolve().parent
+                            (_dbg_dir / "last_pob_debug.xml").write_text(xml_text, encoding="utf-8")
+                            (_dbg_dir / "last_pob_profile.md").write_text(md_profile, encoding="utf-8")
+                        except Exception:
+                            pass
+                        new_content = content + "\n\n" + md_profile
+                        ov = parsed.get("overview") or {}
+                        status_msg = (
+                            f"[PoB导入] 已从分享链接完整解码: {ov.get('class','?')}/{ov.get('ascendancy','?')} Lv{ov.get('level','?')} | "
+                            f"{len(parsed.get('equipped_items') or {})}件装备 | "
+                            f"{len(parsed.get('skill_groups') or [])}组技能"
+                        )
+                        try:
+                            print(status_msg, flush=True)
+                        except Exception:
+                            pass
+                        if callable(on_progress):
+                            on_progress(status_msg)
+                except Exception as e:
+                    err_msg = f"[PoB导入] 远程拉取 PoB 链接失败: {e}"
+                    try:
+                        print(err_msg, flush=True)
+                    except Exception:
+                        pass
+                    if callable(on_progress):
+                        on_progress(err_msg)
+
+        if new_content != content:
+            copied = dict(m)
+            copied["content"] = new_content
+            out_msgs.append(copied)
+        else:
+            out_msgs.append(m)
+
+    return out_msgs
+
+
+def run_import_build_code(db: Any, source: str) -> dict[str, Any]:
+    global _LAST_PARSED_BUILD
+    src = (source or "").strip()
+    if not src:
+        return {"ok": False, "error": "请提供 PoB 分享码、pobb.in 链接或 poe.ninja 链接。"}
+
+    if src.lower() == "latest" and _LAST_PARSED_BUILD is not None:
+        return _LAST_PARSED_BUILD
+
+    try:
+        # 1. pobb.in 或 poe.ninja/.../pob/... 公开分享链接
+        if POB_URL_RE.search(src):
+            url_found = POB_URL_RE.search(src).group(0)
+            pob_code = _fetch_remote_pob_raw(url_found)
+            xml_text = _decode_pob_code(pob_code)
+            res = _parse_pob_xml(xml_text, db)
+            res["source_url"] = url_found
+            _LAST_PARSED_BUILD = res
+            return res
+
+        # 2. poe.ninja 角色展示链接
+        if "poe.ninja/" in src.lower():
+            return _parse_poe_ninja_url(src, db)
+
+        # 3. 原始 PoB 分享码 (eN... / eJ... / eA...)
+        token_match = POB_CODE_RE.search(src)
+        pob_str = token_match.group(1) if token_match else src
+        xml_text = _decode_pob_code(pob_str)
+        res = _parse_pob_xml(xml_text, db)
+        _LAST_PARSED_BUILD = res
+        return res
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": f"构筑解析失败: {e}",
+            "tip": "请确认粘贴的是完整的 PoB 分享码（poe.ninja 右上角点 Copy Path of Building code to clipboard）或有效的 pobb.in 链接。",
+        }
+
+
+def _scan_text_for_db_entities(db: Any, candidates: list[str], raw_text: str) -> tuple[list[str], list[str]]:
+    """从浏览器前端提取的英文词条/图标名/正文里，自动匹配 P2F 1.0 本地中文暗金与技能图鉴。"""
+    idxs = _get_db_en_indexes(db)
+    uniq_idx = idxs["uniques"]
+    skill_idx = idxs["skills"]
+
+    matched_uniques: list[str] = []
+    seen_u: set[str] = set()
+    matched_skills: list[str] = []
+    seen_s: set[str] = set()
+
+    # 1. 先精确匹配前端提取出的独立候选名（装备名、宝石名、图片 alt/title）
+    for raw in candidates:
+        n = _norm_en(raw)
+        if not n or len(n) < 3:
+            continue
+        u = uniq_idx.get(n)
+        if u:
+            cn = u.get("name") or ""
+            en = u.get("english_name") or raw
+            if cn and cn not in seen_u:
+                seen_u.add(cn)
+                matched_uniques.append(f"{cn} ({en})")
+        s = skill_idx.get(n) or skill_idx.get(re.sub(r"\s+support$", "", n).strip())
+        if s:
+            cn = s.get("name") or ""
+            en = s.get("english_name") or raw
+            if cn and cn not in seen_s:
+                seen_s.add(cn)
+                matched_skills.append(f"{cn} ({en})")
+
+    # 2. 对正文逐行补充精确匹配（捕捉纯文本行里的暗金/技能名）
+    for ln in (raw_text or "").splitlines():
+        s_ln = ln.strip()
+        if not s_ln or len(s_ln) > 70:
+            continue
+        n = _norm_en(s_ln)
+        if not n or len(n) < 4:
+            continue
+        if n in uniq_idx:
+            u = uniq_idx[n]
+            cn = u.get("name") or ""
+            en = u.get("english_name") or s_ln
+            if cn and cn not in seen_u:
+                seen_u.add(cn)
+                matched_uniques.append(f"{cn} ({en})")
+        if n in skill_idx:
+            s = skill_idx[n]
+            cn = s.get("name") or ""
+            en = s.get("english_name") or s_ln
+            if cn and cn not in seen_s:
+                seen_s.add(cn)
+                matched_skills.append(f"{cn} ({en})")
+
+    return matched_uniques, matched_skills
+
+
+def _clean_frontend_page_text(raw_text: str, max_chars: int = 5500) -> str:
+    """清洗浏览器前端提取的页面正文，去掉导航栏/广告/页脚噪音，保留核心角色数据。"""
+    noise_exact = {
+        "poe.ninja", "economy", "builds", "streamers", "sign in", "log in", "login",
+        "dark mode", "light mode", "privacy policy", "terms of service", "contact",
+        "patreon", "discord", "twitter", "reddit", "github", "support us", "go ad-free",
+        "view profile", "build planner", "copy path of building code to clipboard",
+        "import code for path of building", "path of exile 2", "path of exile",
+    }
+    cleaned: list[str] = []
+    prev = ""
+    for ln in (raw_text or "").splitlines():
+        s = re.sub(r"\s+", " ", ln).strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low in noise_exact:
+            continue
+        if low.startswith("© ") or low.startswith("this site is fan-made"):
+            continue
+        if s == prev:
+            continue
+        prev = s
+        cleaned.append(s)
+    text = "\n".join(cleaned)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n...(前端其余辅助信息已精简)"
+    return text
+
+
+def _parse_poeninja_skills_text(skills_text: str, page_text: str, db: Any) -> list[dict[str, Any]]:
+    """精准解析 poe.ninja 前端 Skills 区域文本（无重复、完整保留等级/品质/(trigger)与全部辅助宝石）。"""
+    src = (skills_text or "").strip()
+    if not src and page_text:
+        # 从 page_text 中定位独立的 Skills 行之后的内容
+        lines_all = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+        for i, ln in enumerate(lines_all):
+            if ln.lower() == "skills":
+                src = "\n".join(lines_all[i + 1 :])
+                break
+    if not src:
+        return []
+
+    raw_lines = [ln.strip() for ln in src.splitlines() if ln.strip()]
+    if raw_lines and raw_lines[0].lower() == "skills":
+        raw_lines = raw_lines[1:]
+
+    lv_re = re.compile(r"^(\d{1,2})(?:\s*/\s*(\d{1,2}))?$")
+    groups: list[dict[str, Any]] = []
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        ln = raw_lines[i]
+        # 如果下一行是等级/品质（如 "17 / 20" 或 "18"），则当前行是新技能组的主技能！
+        if i + 1 < n and lv_re.match(raw_lines[i + 1]):
+            m_lv = lv_re.match(raw_lines[i + 1])
+            lv = m_lv.group(1) if m_lv else ""
+            q = m_lv.group(2) or "0" if m_lv else "0"
+            is_trigger = "(trigger)" in ln.lower()
+            clean_main = re.sub(r"\s*\(trigger\)\s*", "", ln, flags=re.IGNORECASE).strip()
+            gems = [{
+                "name": _translate_skill(db, clean_main) + (" [触发]" if is_trigger else ""),
+                "raw_name": clean_main,
+                "level": lv,
+                "quality": q,
+                "enabled": True,
+            }]
+            i += 2
+            # 收集后续辅助宝石，直到遇到下一个技能组（其后紧跟等级行）
+            while i < n:
+                if i + 1 < n and lv_re.match(raw_lines[i + 1]):
+                    break
+                sup = raw_lines[i]
+                if not lv_re.match(sup) and len(sup) <= 60:
+                    gems.append({
+                        "name": _translate_skill(db, sup),
+                        "raw_name": sup,
+                        "level": "",
+                        "quality": "0",
+                        "enabled": True,
+                    })
+                i += 1
+            groups.append({
+                "slot": f"技能组{len(groups) + 1}",
+                "label": "",
+                "source": "frontend",
+                "enabled": True,
+                "gems": gems,
+            })
+        else:
+            i += 1
+    return groups
+
+
+def _extract_frontend_asc_notes(page_text: str) -> list[str]:
+    """提取 poe.ninja 前端 ASCENDANCY & KEYSTONES 区块的完整说明（补全如 Redblade 等 1.0 新升华）。"""
+    if not page_text:
+        return []
+    lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+    start = -1
+    for i, ln in enumerate(lines):
+        if "ascendancy & keystones" in ln.lower() or ln.lower() == "ascendancy":
+            start = i + 1
+            break
+    if start < 0:
+        return []
+    out: list[str] = []
+    buf: list[str] = []
+    for ln in lines[start:]:
+        if ln.lower() in ("skills", "equipment", "stats", "passive tree"):
+            break
+        if ln.lower() in ("ascendancy", "keystone"):
+            if buf:
+                out.append(f"{buf[0]}：{'；'.join(buf[1:])}" if len(buf) > 1 else buf[0])
+                buf = []
+        else:
+            buf.append(ln)
+    if buf:
+        out.append(f"{buf[0]}：{'；'.join(buf[1:])}" if len(buf) > 1 else buf[0])
+    return out
+
+
+def _match_unique_by_hints(db: Any, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """从 Trade 链接、物品名、图片文件名（如 OrosSacrifice.png）及 URL 参数精准匹配 1.0 中文暗金。"""
+    uniques = getattr(db, "uniques", []) or []
+    by_norm: dict[str, dict[str, Any]] = {}
+    by_compact: dict[str, dict[str, Any]] = {}
+    for u in uniques:
+        en = u.get("english_name") or ""
+        if en:
+            by_norm[_norm_en(en)] = u
+            comp = re.sub(r"[^a-z0-9]", "", en.lower())
+            if len(comp) >= 5:
+                by_compact[comp] = u
+        slug = u.get("slug") or ""
+        if slug:
+            comp_s = re.sub(r"[^a-z0-9]", "", slug.lower())
+            if len(comp_s) >= 5 and comp_s not in by_compact:
+                by_compact[comp_s] = u
+
+    found: list[dict[str, Any]] = []
+    seen_slug: set[str] = set()
+
+    def try_add(u: dict[str, Any] | None) -> None:
+        if not u:
+            return
+        k = u.get("slug") or u.get("name") or ""
+        if k and k not in seen_slug:
+            seen_slug.add(k)
+            found.append(u)
+
+    # 1. Trade links & explicit items
+    for ti in payload.get("trade_items") or []:
+        if isinstance(ti, dict):
+            nm = str(ti.get("name") or "").strip()
+            if nm:
+                try_add(by_norm.get(_norm_en(nm)))
+    for it in payload.get("items") or []:
+        if isinstance(it, str) and it.strip():
+            try_add(by_norm.get(_norm_en(it)))
+
+    # 2. Image filename hints & GGG CDN /gen/image/<base64>/ art path decoding!
+    all_art_stems: list[str] = []
+    for fn in payload.get("img_src_hints") or []:
+        all_art_stems.append(str(fn))
+    for img_url in payload.get("equip_img_urls") or []:
+        s_url = str(img_url)
+        # 2a. 解码 web.poecdn.com/gen/image/<base64>/... 里的 JSON {"f": "2DItems/.../OrosSacrifice"}
+        m_gen = re.search(r"/gen/image/([A-Za-z0-9\-_=]+)/", s_url)
+        if m_gen:
+            try:
+                b64 = m_gen.group(1).replace("-", "+").replace("_", "/")
+                b64 += "=" * ((-len(b64)) % 4)
+                decoded = base64.b64decode(b64).decode("utf-8", errors="ignore")
+                m_f = re.search(r'"f"\s*:\s*"([^"]+)"', decoded)
+                if m_f:
+                    art_path = m_f.group(1)
+                    all_art_stems.append(art_path.rsplit("/", 1)[-1])
+            except Exception:
+                pass
+        # 2b. 直接路径末段文件名
+        tail = s_url.split("?")[0].rsplit("/", 1)[-1]
+        if tail:
+            all_art_stems.append(tail)
+
+    for fn in all_art_stems:
+        stem = re.sub(r"\.[a-z0-9]+$", "", str(fn), flags=re.IGNORECASE)
+        # 去掉常见 GGG 图标后缀（如 Unique / TwoHand / 2D 等前后缀尝试）
+        comp = re.sub(r"[^a-z0-9]", "", stem.lower())
+        if len(comp) >= 5:
+            if comp in by_compact:
+                try_add(by_compact[comp])
+            else:
+                # 兼容 GGG 美术路径带 Unique 后缀或无 's 的轻微变体（如 OrosSacrificeUnique）
+                for ck, u_obj in by_compact.items():
+                    if len(ck) >= 7 and (ck in comp or comp in ck):
+                        try_add(u_obj)
+                        break
+
+    # 3. URL search=items=... 兜底
+    url = str(payload.get("url") or "")
+    if "poe.ninja/" in url.lower():
+        try:
+            parsed_u = urllib.parse.urlparse(url)
+            frag_qs = urllib.parse.parse_qs(parsed_u.fragment)
+            search_raw = frag_qs.get("search", [""])[0]
+            if search_raw:
+                sp = urllib.parse.parse_qs(urllib.parse.unquote(search_raw))
+                for raw_i in sp.get("items", []):
+                    for one in raw_i.split(","):
+                        if one.strip():
+                            try_add(by_norm.get(_norm_en(one.strip())))
+        except Exception:
+            pass
+
+    return found
+
+
+def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """将浏览器扩展传来的前端页面数据与 PoB 码深度融合为一份无重复、高密度的中文构筑档案。"""
+    global _LAST_PARSED_BUILD
+    url = str(payload.get("url") or "").strip()
+    title = str(payload.get("title") or "").strip()
+    pob_raw = str(payload.get("pob_code") or "").strip()
+    page_text = str(payload.get("page_text") or "").strip()
+    skills_text = str(payload.get("skills_text") or "").strip()
+    user_q = str(payload.get("question") or "").strip() or (
+        "请深度拆解这套 BD 的核心机制、主输出技能与辅助连线逻辑、关键暗金/装备协同、升华与天赋路线，并给出成型优先级与避坑建议。"
+    )
+    compare_my_char = bool(payload.get("compare_my_char", False))
+
+    # 0. 若扩展当前打开的是 WeGame 国服角色分享页，直接调用官方公开只读接口获取 100% 完整装备/技能/天赋并保存为「我的国服角色」！
+    try:
+        import p2f_wegame_importer as _wgi
+        wg_code, wg_url = _wgi.extract_wegame_share_code(url)
+        if wg_code and wg_url:
+            wg_res = _wgi.fetch_and_parse_wegame_character(wg_url, db=db, save_as_mine=True)
+            wg_md = wg_res.get("markdown") or _wgi.format_wegame_character_markdown(wg_res)
+            q_wg = str(payload.get("question") or "").strip() or (
+                "这是我当前的国服角色（已同步为最新状态），请帮我全面体检当前抗性、生存、技能连线、装备与天赋短板，并按性价比给出下一步优化与提升建议。"
+            )
+            final_wg_prompt = f"{q_wg}\n\n{wg_md}"
+            ov = wg_res.get("overview") or {}
+            try:
+                _dbg_dir = Path(__file__).resolve().parent
+                (_dbg_dir / "last_ext_profile.md").write_text(final_wg_prompt, encoding="utf-8")
+            except Exception:
+                pass
+            return {
+                "prompt": final_wg_prompt,
+                "summary": f"国服角色 {ov.get('name','?')} Lv.{ov.get('level','?')}（已绑定）",
+                "has_pob": False,
+                "matched_uniques": sum(1 for it in (wg_res.get("equipped_items") or []) if str(it.get("rarity","")).lower() == "unique"),
+                "matched_skills": len(wg_res.get("skill_groups") or []),
+                "auto_send": bool(payload.get("auto_send", True)),
+                "new_chat": bool(payload.get("new_chat", True)),
+            }
+    except Exception as e:
+        try:
+            print(f"[扩展导入] WeGame 链接直连解析回退前端文本: {e}", flush=True)
+        except Exception:
+            pass
+
+    # 1. 解析前端完整技能组（无重复、含全部 1.0 新技能与辅助宝石）
+    fe_skill_groups = _parse_poeninja_skills_text(skills_text, page_text, db)
+    fe_uniques = _match_unique_by_hints(db, payload)
+    fe_asc_notes = _extract_frontend_asc_notes(page_text)
+
+    # 2. 如果附带了 PoB 码，解码并做「前端 + PoB」单一融合（绝不输出两套冲突的技能列表！）
+    parsed_pob: dict[str, Any] | None = None
+    pob_source = pob_raw
+    if not pob_source:
+        m = POB_CODE_RE.search(page_text)
+        if m:
+            pob_source = m.group(1)
+    if pob_source:
+        try:
+            code_to_decode = pob_source
+            if POB_URL_RE.search(pob_source):
+                code_to_decode = _fetch_remote_pob_raw(POB_URL_RE.search(pob_source).group(0))
+            else:
+                cm = POB_CODE_RE.search(pob_source)
+                if cm:
+                    code_to_decode = cm.group(1)
+            xml_text = _decode_pob_code(code_to_decode)
+            if "<PathOfBuilding" in xml_text:
+                parsed_pob = _parse_pob_xml(xml_text, db)
+                try:
+                    _dbg_dir = Path(__file__).resolve().parent
+                    (_dbg_dir / "last_pob_debug.xml").write_text(xml_text, encoding="utf-8")
+                except Exception:
+                    pass
+        except Exception as e:
+            try:
+                print(f"[扩展导入] 附带 PoB 解码跳过: {e}", flush=True)
+            except Exception:
+                pass
+
+    # 3. 融合 PoB 与前端实时数据
+    if parsed_pob is not None:
+        # 3a. 若前端抓取到的技能组比 PoB 多，直接用前端完整技能组替换残缺的 PoB 技能组！
+        pob_sgs = parsed_pob.get("skill_groups") or []
+        if len(fe_skill_groups) > len(pob_sgs):
+            parsed_pob["skill_groups"] = fe_skill_groups
+            parsed_pob["overview"]["main_socket_group"] = "1"
+            # 清除“技能残缺”告警，保留武器是否补全状态
+            parsed_pob["export_warnings"] = [
+                w for w in (parsed_pob.get("export_warnings") or [])
+                if "技能" not in w
+            ]
+
+        # 3b. 把前端识别到、但 PoB 里缺失的 1.0 暗金（如欧罗的贡品）自动补进穿戴装备顶部并附完整中文词缀！
+        equipped = parsed_pob.get("equipped_items") or {}
+        existing_names = " ".join(str(v.get("name", "")) for v in equipped.values()).lower()
+        patched_items: dict[str, dict[str, Any]] = {}
+        weapon_patched = False
+        for u in fe_uniques:
+            cn = u.get("name") or ""
+            en = u.get("english_name") or ""
+            if (cn and cn.lower() in existing_names) or (en and en.lower() in existing_names):
+                continue
+            item_cls = u.get("item_class") or ""
+            is_weapon = any(k in item_cls for k in ("剑", "斧", "锤", "弓", "弩", "矛", "杖", "爪", "匕", "武器", "权杖", "细剑"))
+            slot_key = "Weapon 1 (前端补全)" if (is_weapon and "Weapon 1" not in equipped and not weapon_patched) else f"前端补全装备 ({item_cls or '暗金'})"
+            if is_weapon:
+                weapon_patched = True
+            mods = list(u.get("explicit_mods") or [])
+            patched_items[slot_key] = {
+                "rarity": "UNIQUE",
+                "name": f"{cn} ({en})" if cn and en else (cn or en),
+                "base_type": u.get("base_type") or "",
+                "ilvl": "",
+                "corrupted": False,
+                "props": [p for p in (u.get("detailed_properties") or [])[:4] if p],
+                "mods": mods,
+            }
+        if patched_items:
+            # 放到 equipped 最前面，醒目展示主武器！
+            merged_eq = dict(patched_items)
+            merged_eq.update(equipped)
+            parsed_pob["equipped_items"] = merged_eq
+            if weapon_patched:
+                parsed_pob["export_warnings"] = [
+                    w for w in (parsed_pob.get("export_warnings") or [])
+                    if "Weapon 1" not in w
+                ]
+
+        _LAST_PARSED_BUILD = parsed_pob
+        unified_md = format_build_as_markdown(parsed_pob)
+        # 补充前端特有的升华详情（如 Redblade: Grants skill: Forge of the Molten One）
+        if fe_asc_notes:
+            unified_md += "\n\n#### 4. 网页前端升华补充说明\n" + "\n".join(f"- {x}" for x in fe_asc_notes)
+
+        header_lines = [user_q, ""]
+        if url:
+            header_lines.append(f"- **来源页面**：{url}")
+        final_prompt = "\n".join(header_lines) + "\n\n" + unified_md
+        ov = parsed_pob.get("overview") or {}
+        short_summary = f"{ov.get('class','?')}/{ov.get('ascendancy','?')} Lv{ov.get('level','?')} ({len(parsed_pob.get('skill_groups') or [])}组技能)"
+        matched_u_cnt = sum(1 for v in (parsed_pob.get("equipped_items") or {}).values() if v.get("rarity", "").upper() == "UNIQUE")
+        matched_s_cnt = sum(len(sg.get("gems") or []) for sg in (parsed_pob.get("skill_groups") or []))
+    else:
+        # 纯前端模式（无 PoB 码时）：清晰输出前端技能组 + 识别的暗金 + 清洗后的文本
+        dom_candidates = [str(x).strip() for x in (payload.get("candidates") or []) if str(x).strip()]
+        matched_uniques, matched_skills = _scan_text_for_db_entities(db, dom_candidates, page_text)
+        cleaned_text = _clean_frontend_page_text(page_text, max_chars=4500)
+        parts: list[str] = [user_q, "\n### 【已由 P2F 浏览器扩展从网页前端提取的构筑数据】"]
+        if title:
+            parts.append(f"- **页面标题**：{title}")
+        if url:
+            parts.append(f"- **来源页面**：{url}")
+        if fe_uniques:
+            parts.append("\n#### 1. 核心暗金（已关联 1.0 中文图鉴）")
+            for u in fe_uniques:
+                parts.append(f"- **{u.get('name')} ({u.get('english_name')})** [{u.get('item_class','')}]：{' ; '.join((u.get('explicit_mods') or [])[:8])}")
+        if fe_skill_groups:
+            parts.append("\n#### 2. 全部技能组与辅助宝石连线")
+            for idx, sg in enumerate(fe_skill_groups, 1):
+                g_strs = []
+                for g in sg["gems"]:
+                    lv = g.get("level")
+                    q = g.get("quality")
+                    suf = f"(Lv{lv}" + (f"/Q{q}" if q and str(q) != "0" else "") + ")" if lv else ""
+                    g_strs.append(f"{g['name']}{suf}")
+                parts.append(f"- **技能组{idx}**：" + " + ".join(g_strs))
+        if fe_asc_notes:
+            parts.append("\n#### 3. 升华与基石")
+            parts.extend(f"- {x}" for x in fe_asc_notes)
+        if cleaned_text:
+            parts.append("\n#### 4. 网页原始面板摘要")
+            parts.append(cleaned_text)
+        final_prompt = "\n".join(parts)
+        short_summary = title or url or "网页构筑"
+        matched_u_cnt = max(len(fe_uniques), len(matched_uniques))
+        matched_s_cnt = max(sum(len(sg["gems"]) for sg in fe_skill_groups), len(matched_skills))
+
+    # 若用户在扩展中勾选了「同时对比我的国服角色」，自动附带实时刷新后的国服角色档案！
+    if compare_my_char:
+        try:
+            import p2f_wegame_importer as _wgi
+            my_c = _wgi.load_saved_my_character(db=db, refresh=True)
+            if my_c.get("ok"):
+                my_md = my_c.get("markdown") or _wgi.format_wegame_character_markdown(my_c)
+                final_prompt += (
+                    "\n\n---\n**【对比优化指令】** 请把上方目标构筑与下方【我的国服当前角色】逐项对比（装备部位、抗性、技能连线、升华与天赋），"
+                    "明确指出当前最大短板，并按预算/性价比列出下一步转型与换装优先级！\n\n"
+                    + my_md
+                )
+        except Exception:
+            pass
+
+    # 落盘方便调试检查
+    try:
+        _dbg_dir = Path(__file__).resolve().parent
+        (_dbg_dir / "last_ext_import.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (_dbg_dir / "last_ext_profile.md").write_text(final_prompt, encoding="utf-8")
+    except Exception:
+        pass
+
+    return {
+        "prompt": final_prompt,
+        "summary": short_summary,
+        "has_pob": parsed_pob is not None,
+        "matched_uniques": matched_u_cnt,
+        "matched_skills": matched_s_cnt,
+        "auto_send": bool(payload.get("auto_send", True)),
+        "new_chat": bool(payload.get("new_chat", True)),
+    }
+
+
+_P2F_EXT_BRIDGE_SCRIPT = r"""
+<script id="p2f-ext-bridge">
+(function(){
+  if (window.__P2F_EXT_BRIDGE_INSTALLED) return;
+  window.__P2F_EXT_BRIDGE_INSTALLED = true;
+  let lastBoot = "";
+  let lastId = 0;
+
+  function loadConsumed(bootId) {
+    try {
+      const savedBoot = localStorage.getItem("p2f_ext_boot_id") || "";
+      if (savedBoot === bootId) {
+        return parseInt(localStorage.getItem("p2f_ext_consumed_id") || "0", 10) || 0;
+      }
+      localStorage.setItem("p2f_ext_boot_id", bootId);
+      localStorage.setItem("p2f_ext_consumed_id", "0");
+      return 0;
+    } catch (e) { return 0; }
+  }
+
+  function saveConsumed(bootId, id) {
+    try {
+      localStorage.setItem("p2f_ext_boot_id", bootId);
+      localStorage.setItem("p2f_ext_consumed_id", String(id));
+    } catch (e) {}
+  }
+
+  function showExtToast(msg) {
+    let el = document.getElementById("p2f-ext-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "p2f-ext-toast";
+      el.style.cssText = "position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99999;"
+        + "background:#1b2822;color:#7ee787;border:1px solid #2ea043;padding:10px 18px;border-radius:8px;"
+        + "font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,0.45);transition:opacity .25s;";
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.opacity = "1";
+    clearTimeout(el._t);
+    el._t = setTimeout(() => { el.style.opacity = "0"; }, 4500);
+  }
+
+  function applyExtItem(item) {
+    const inp = document.getElementById("chat-input");
+    if (!inp) return;
+    try {
+      if (item.new_chat && typeof createNewConversation === "function") {
+        const hasMsgs = (typeof getActiveConv === "function" && getActiveConv() && (getActiveConv().messages || []).length > 0);
+        if (hasMsgs) createNewConversation();
+      }
+    } catch (e) {}
+    inp.value = item.prompt || "";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    inp.focus();
+    const extra = (item.has_pob ? "（前端数据+PoB天赋已融合）" : "（前端实时数据）");
+    showExtToast("已从浏览器扩展导入：" + (item.summary || "构筑") + " " + extra);
+    if (item.auto_send && typeof sendChat === "function") {
+      setTimeout(() => {
+        try {
+          const btn = document.getElementById("send-btn");
+          if (btn && !btn.disabled) sendChat();
+        } catch (e) {}
+      }, 300);
+    }
+  }
+
+  async function pollInbox() {
+    try {
+      const resp = await fetch("/api/ext_inbox?after=" + lastId, { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data || !data.ok) return;
+      if (data.boot_id && data.boot_id !== lastBoot) {
+        lastBoot = data.boot_id;
+        lastId = loadConsumed(lastBoot);
+      }
+      if (data.item && data.item.id > lastId) {
+        lastId = data.item.id;
+        saveConsumed(lastBoot, lastId);
+        applyExtItem(data.item);
+      }
+    } catch (e) {}
+  }
+
+  setTimeout(pollInbox, 350);
+  setInterval(pollInbox, 1200);
+})();
+</script>
+"""
+
+
+def run_calc_pob_dps(
+    source: str = "latest",
+    custom_mods: str = "",
+    main_skill_group: int | None = None,
+) -> dict[str, Any]:
+    """调用本地 PoB2 无头计算引擎计算真实 DPS / EHP / 蓝耗 / 攻速与 What-If 换装对比。"""
+    try:
+        import p2f_pob_calc
+    except Exception as e:
+        return {"ok": False, "error": f"加载本地 PoB2 计算模块失败: {e}"}
+
+    src = (source or "latest").strip()
+    xml_text = ""
+    try:
+        if src.lower() in ("latest", ""):
+            dbg_xml = Path(__file__).resolve().parent / "last_pob_debug.xml"
+            if not dbg_xml.exists():
+                return {"ok": False, "error": "本地尚无已导入的 PoB 角色记录，请先通过扩展或粘贴 PoB 码导入角色。"}
+            xml_text = dbg_xml.read_text(encoding="utf-8")
+        elif POB_URL_RE.search(src):
+            pob_code = _fetch_remote_pob_raw(POB_URL_RE.search(src).group(0))
+            xml_text = _decode_pob_code(pob_code)
+        else:
+            m = POB_CODE_RE.search(src)
+            xml_text = _decode_pob_code(m.group(1) if m else src)
+    except Exception as e:
+        return {"ok": False, "error": f"解析待计算 PoB 数据失败: {e}"}
+
+    if "<PathOfBuilding" not in xml_text:
+        return {"ok": False, "error": "未检测到有效的 PoB XML 内容"}
+
+    sg_idx = None
+    if main_skill_group is not None:
+        try:
+            sg_idx = int(main_skill_group)
+        except Exception:
+            sg_idx = None
+    return p2f_pob_calc.calculate_pob_xml_isolated(
+        xml_text,
+        custom_mods=str(custom_mods or ""),
+        main_skill_group=sg_idx,
+    )
+
+
+def run_check_pob2_update(apply: bool = False) -> dict[str, Any]:
+    try:
+        import p2f_pob_calc
+        return p2f_pob_calc.check_pob2_update(apply=bool(apply))
+    except Exception as e:
+        return {"ok": False, "error": f"PoB2 更新检查失败: {e}"}
+
+
+def run_get_my_cn_character(db: Any, share_url: str = "", refresh: bool = True) -> dict[str, Any]:
+    try:
+        import p2f_wegame_importer as _wgi
+        su = (share_url or "").strip()
+        if su:
+            res = _wgi.fetch_and_parse_wegame_character(su, db=db, save_as_mine=True)
+        else:
+            res = _wgi.load_saved_my_character(db=db, refresh=bool(refresh))
+        # 返回精简结构 + 完整中文 Markdown（省 token 且信息 100% 完整）
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "overview": res.get("overview"),
+                "stats": res.get("stats"),
+                "ingame_dps": res.get("ingame_dps"),
+                "markdown": res.get("markdown") or _wgi.format_wegame_character_markdown(res),
+                "refresh_warning": res.get("refresh_warning", ""),
+            }
+        return res
+    except Exception as e:
+        return {"ok": False, "error": f"读取国服角色失败: {e}"}
+
+
+_POB2_AUTO_UPDATE_STARTED = False
+
+
+def _start_pob2_auto_update_bg() -> None:
+    """P2F 启动时后台静默检查 PoB2 官方 GitHub 新版，若发现新版自动执行 SHA-1 增量升级。"""
+    global _POB2_AUTO_UPDATE_STARTED
+    if _POB2_AUTO_UPDATE_STARTED:
+        return
+    _POB2_AUTO_UPDATE_STARTED = True
+
+    def _job() -> None:
+        time.sleep(3.0)
+        try:
+            import p2f_pob_calc
+            chk = p2f_pob_calc.check_pob2_update(apply=False)
+            if not chk.get("ok"):
+                print(f"[PoB2引擎] 启动检查跳过: {chk.get('error')}", flush=True)
+                return
+            if chk.get("has_update"):
+                print(
+                    f"[PoB2引擎] 检测到新版本 v{chk.get('latest_version')}（当前 v{chk.get('local_version')}），正在后台自动增量更新…",
+                    flush=True,
+                )
+                upd = p2f_pob_calc.check_pob2_update(apply=True)
+                print(f"[PoB2引擎] {upd.get('message') or upd.get('error')}", flush=True)
+            else:
+                print(f"[PoB2引擎] 本地 v{chk.get('local_version')} 已是最新版（无头 DPS 引擎就绪）", flush=True)
+        except Exception as e:
+            try:
+                print(f"[PoB2引擎] 后台更新检查异常: {e}", flush=True)
+            except Exception:
+                pass
+
+    threading.Thread(target=_job, daemon=True).start()
+
+
+def install_into_p2f() -> None:
+    """将 import_build_code / calc_pob_dps / check_pob2_update 零侵入挂载到 P2F 的单 Agent 与 4 位多专家中。"""
+    import agent_demo
+    import multi_agent
+    import web_ui
+
+    # 1. 注入 agent_demo.TOOLS
+    for t_name, t_schema in (
+        (TOOL_NAME, TOOL_SCHEMA),
+        (CALC_TOOL_NAME, CALC_TOOL_SCHEMA),
+        (UPD_TOOL_NAME, UPD_TOOL_SCHEMA),
+        (MY_CHAR_TOOL_NAME, MY_CHAR_TOOL_SCHEMA),
+    ):
+        if not any(t.get("function", {}).get("name") == t_name for t in agent_demo.TOOLS):
+            agent_demo.TOOLS.append(t_schema)
+
+    # 2. 注入 multi_agent.TOOLS_BY_NAME 和所有专家工具集
+    for t_name, t_schema in (
+        (TOOL_NAME, TOOL_SCHEMA),
+        (CALC_TOOL_NAME, CALC_TOOL_SCHEMA),
+        (UPD_TOOL_NAME, UPD_TOOL_SCHEMA),
+        (MY_CHAR_TOOL_NAME, MY_CHAR_TOOL_SCHEMA),
+    ):
+        multi_agent.TOOLS_BY_NAME[t_name] = t_schema
+        for ek, meta in multi_agent.EXPERT_META.items():
+            if t_name not in meta["tools"]:
+                meta["tools"].append(t_name)
+
+    # 3. 包装 dispatch_tool（兼容 agent_demo / multi_agent / web_ui 三处引用）
+    if not getattr(agent_demo.dispatch_tool, "_p2f_pob_wrapped", False):
+        orig_dispatch = agent_demo.dispatch_tool
+
+        def wrapped_dispatch(db: Any, name: str, args: dict) -> str:
+            a = args or {}
+            if name == TOOL_NAME:
+                res = run_import_build_code(db, str(a.get("source", "")))
+                return json.dumps(res, ensure_ascii=False)
+            if name == CALC_TOOL_NAME:
+                res = run_calc_pob_dps(
+                    source=str(a.get("source", "latest")),
+                    custom_mods=str(a.get("custom_mods", "")),
+                    main_skill_group=a.get("main_skill_group"),
+                )
+                return json.dumps(res, ensure_ascii=False)
+            if name == UPD_TOOL_NAME:
+                res = run_check_pob2_update(apply=bool(a.get("apply", False)))
+                return json.dumps(res, ensure_ascii=False)
+            if name == MY_CHAR_TOOL_NAME:
+                res = run_get_my_cn_character(
+                    db,
+                    share_url=str(a.get("share_url", "")),
+                    refresh=bool(a.get("refresh", True)),
+                )
+                return json.dumps(res, ensure_ascii=False)
+            return orig_dispatch(db, name, args)
+
+        wrapped_dispatch._p2f_pob_wrapped = True  # type: ignore[attr-defined]
+        agent_demo.dispatch_tool = wrapped_dispatch
+        multi_agent.dispatch_tool = wrapped_dispatch
+        if hasattr(web_ui, "dispatch_tool"):
+            web_ui.dispatch_tool = wrapped_dispatch
+
+    # 4. 拦截单 Agent 与多专家的入口消息，在发给大模型前原地完整解码 PoB 分享码，彻底避免截断！
+    if not getattr(web_ui.run_chat, "_p2f_pob_wrapped", False):
+        orig_run_chat = web_ui.run_chat
+
+        def wrapped_run_chat(user_messages: Any, *args: Any, **kwargs: Any):
+            processed = preprocess_user_messages(web_ui.DB, user_messages)
+            return orig_run_chat(processed, *args, **kwargs)
+
+        wrapped_run_chat._p2f_pob_wrapped = True  # type: ignore[attr-defined]
+        web_ui.run_chat = wrapped_run_chat
+
+    if not getattr(multi_agent.run_multi_agent, "_p2f_pob_wrapped", False):
+        orig_run_multi = multi_agent.run_multi_agent
+
+        def wrapped_run_multi(db: Any, user_messages: Any, *args: Any, **kwargs: Any):
+            cb = kwargs.get("on_progress")
+            processed = preprocess_user_messages(db, user_messages, on_progress=cb)
+            return orig_run_multi(db, processed, *args, **kwargs)
+
+        wrapped_run_multi._p2f_pob_wrapped = True  # type: ignore[attr-defined]
+        multi_agent.run_multi_agent = wrapped_run_multi
+        web_ui.run_multi_agent = wrapped_run_multi
+
+    # 5. 在系统提示词末尾自动追加 PoB/忍者网导入使用指引
+    if not getattr(agent_demo.build_system_prompt, "_p2f_pob_wrapped", False):
+        orig_build_prompt = agent_demo.build_system_prompt
+
+        def wrapped_build_prompt(*args: Any, **kwargs: Any) -> str:
+            base = orig_build_prompt(*args, **kwargs)
+            addon = (
+                "\n\n【构筑导入、国服当前角色档案与本地 PoB2 无头算 DPS 工具】\n"
+                "- **国服当前角色读取 (`get_my_cn_character`)**：系统已绑定用户的 WeGame 国服实时角色档案。当用户说「看看我当前角色」「我的号怎么提升」「对照我的号怎么往这套 BD 转型」「刷新我的国服角色」时，直接调用 `get_my_cn_character(refresh=true)` 拉取最新装备、技能连线、抗性与已点天赋，给出贴合当前进度与预算的精准优化建议！\n"
+                "- 如果用户消息中已经包含「已由 P2F 后端完整解码的 PoB2 角色构筑档案」或「我的国服当前角色档案」，说明完整装备、技能连线和中文天赋已 100% 解码完毕，直接基于档案与本地中文图鉴深度拆解即可。\n"
+                "- **本地 PoB2 数值与换装试算 (`calc_pob_dps`)**：当用户询问真实 DPS / 攻速 / 蓝耗 / 抗性 / 有效血池(EHP) / 最大承伤，或询问「换这件装备/加这几条词缀能提升多少」时，调用 `calc_pob_dps(source='latest', custom_mods='...')` 由本地 Path of Building (PoE2) 引擎实算精确前后对比数值！\n"
+                "- **PoB2 版本检查与更新 (`check_pob2_update`)**：当用户询问 PoB2 版本或要求更新 PoB2 数据时调用。\n"
+                "- 如果用户只发来了 poe.ninja 网址，先调用 import_build_code 解析网址中的核心组件，并提示使用浏览器扩展「P2F 构筑一键助手」一键提取全量前端+PoB数据。\n"
+            )
+            return base + addon
+
+        wrapped_build_prompt._p2f_pob_wrapped = True  # type: ignore[attr-defined]
+        agent_demo.build_system_prompt = wrapped_build_prompt
+        if hasattr(web_ui, "build_system_prompt"):
+            web_ui.build_system_prompt = wrapped_build_prompt
+
+    # 6. 为 P2F Web 服务零侵入挂载浏览器扩展本地接收接口（/api/ext_ping, /api/ext_import, /api/ext_inbox）及前端自动填入桥接
+    Handler = web_ui.Handler
+    if not getattr(Handler, "_p2f_ext_wrapped", False):
+        orig_do_get = Handler.do_GET
+        orig_do_post = Handler.do_POST
+        orig_do_options = getattr(Handler, "do_OPTIONS", None)
+
+        def _send_cors_json(handler_self: Any, obj: dict, status: int = 200) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            handler_self.send_response(status)
+            handler_self.send_header("Content-Type", "application/json; charset=utf-8")
+            handler_self.send_header("Cache-Control", "no-store")
+            handler_self.send_header("Access-Control-Allow-Origin", "*")
+            handler_self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            handler_self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            handler_self.send_header("Access-Control-Allow-Private-Network", "true")
+            handler_self.send_header("Content-Length", str(len(body)))
+            handler_self.end_headers()
+            handler_self.wfile.write(body)
+
+        def wrapped_do_options(handler_self: Any) -> None:
+            if handler_self.path.startswith("/api/ext_"):
+                handler_self.send_response(204)
+                handler_self.send_header("Access-Control-Allow-Origin", "*")
+                handler_self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                handler_self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                handler_self.send_header("Access-Control-Allow-Private-Network", "true")
+                handler_self.send_header("Content-Length", "0")
+                handler_self.end_headers()
+                return
+            if callable(orig_do_options):
+                orig_do_options(handler_self)
+            else:
+                handler_self.send_error(405)
+
+        def wrapped_do_get(handler_self: Any) -> None:
+            global _EXT_LATEST, _EXT_SEQ
+            path_only = handler_self.path.split("?", 1)[0]
+            if path_only == "/api/ext_ping":
+                _send_cors_json(handler_self, {"ok": True, "service": "poe2-foundry", "boot_id": _EXT_BOOT_ID})
+                return
+            if path_only == "/api/ext_inbox":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler_self.path).query)
+                try:
+                    after_id = int((qs.get("after", ["0"])[0] or "0").strip())
+                except ValueError:
+                    after_id = 0
+                with _EXT_LOCK:
+                    item = _EXT_LATEST if (_EXT_LATEST and _EXT_LATEST.get("id", 0) > after_id) else None
+                    latest_id = _EXT_SEQ
+                _send_cors_json(handler_self, {"ok": True, "boot_id": _EXT_BOOT_ID, "latest_id": latest_id, "item": item})
+                return
+            if path_only in ("/", "/index.html"):
+                try:
+                    html_txt = web_ui.HTML_PATH.read_text(encoding="utf-8")
+                    if "</body>" in html_txt:
+                        html_txt = html_txt.replace("</body>", _P2F_EXT_BRIDGE_SCRIPT + "\n</body>", 1)
+                    else:
+                        html_txt = html_txt + _P2F_EXT_BRIDGE_SCRIPT
+                    handler_self._send_body(html_txt.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                except Exception:
+                    pass
+            return orig_do_get(handler_self)
+
+        def wrapped_do_post(handler_self: Any) -> None:
+            global _EXT_LATEST, _EXT_SEQ
+            path_only = handler_self.path.split("?", 1)[0]
+            if path_only == "/api/ext_import":
+                try:
+                    payload = handler_self._read_json()
+                    res = build_prompt_from_ext_payload(web_ui.DB, payload or {})
+                    with _EXT_LOCK:
+                        _EXT_SEQ += 1
+                        item = {"id": _EXT_SEQ, "ts": time.time(), **res}
+                        _EXT_LATEST = item
+                    try:
+                        print(
+                            f"[扩展导入] #{item['id']} {item['summary']} | 暗金:{item['matched_uniques']} 技能:{item['matched_skills']} PoB:{item['has_pob']}",
+                            flush=True,
+                        )
+                    except Exception:
+                        pass
+                    _send_cors_json(handler_self, {
+                        "ok": True,
+                        "id": item["id"],
+                        "summary": item["summary"],
+                        "has_pob": item["has_pob"],
+                        "matched_uniques": item["matched_uniques"],
+                        "matched_skills": item["matched_skills"],
+                    })
+                except Exception as e:
+                    _send_cors_json(handler_self, {"ok": False, "error": str(e)}, 500)
+                return
+            return orig_do_post(handler_self)
+
+        orig_log_msg = Handler.log_message
+
+        def wrapped_log_message(handler_self: Any, fmt: str, *args: Any) -> None:
+            try:
+                msg = fmt % args
+                if "/api/ext_inbox" in msg:
+                    return
+            except Exception:
+                pass
+            return orig_log_msg(handler_self, fmt, *args)
+
+        Handler.log_message = wrapped_log_message
+        Handler.do_OPTIONS = wrapped_do_options
+        Handler.do_GET = wrapped_do_get
+        Handler.do_POST = wrapped_do_post
+        Handler._p2f_ext_wrapped = True
+
+    # 7. 接管热重启目标为 p2f_run_with_plugins.py，确保网页内点「一键在线更新并重启」后插件依然自动生效
+    if hasattr(web_ui, "_schedule_self_restart") and not getattr(web_ui._schedule_self_restart, "_p2f_pob_wrapped", False):
+        import os
+        import subprocess
+        import sys
+        import threading
+        import time
+        from pathlib import Path
+
+        def wrapped_restart(delay: float = 1.2):
+            def _do_restart():
+                time.sleep(delay)
+                entry = Path(__file__).resolve().parent / "p2f_run_with_plugins.py"
+                py_exe = Path(sys.executable).with_name("python.exe")
+                if not py_exe.exists():
+                    py_exe = Path(sys.executable)
+                args = [str(py_exe), "-u", str(entry), "--no-browser"]
+                if os.name == "nt":
+                    subprocess.Popen(args, cwd=str(entry.parent), creationflags=0x08000000)
+                    os._exit(0)
+                else:
+                    os.execv(str(py_exe), args)
+            threading.Thread(target=_do_restart, daemon=True).start()
+
+        wrapped_restart._p2f_pob_wrapped = True  # type: ignore[attr-defined]
+        web_ui._schedule_self_restart = wrapped_restart
+
+    # 8. 后台静默检查并自动增量更新本地 PoB2 引擎
+    _start_pob2_auto_update_bg()

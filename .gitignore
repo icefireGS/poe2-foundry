@@ -1,28 +1,14 @@
-# Environment & Secrets (NEVER commit real API keys)
+# Personal secrets & runtime state (never commit!)
 .env
-.env.local
-.env.*.local
-
-# Python
+*.log
+p2f_server.log
+my_cn_character.json
+my_cn_character.md
+last_pob_debug.xml
+last_pob_profile.md
+last_ext_import.json
+last_ext_profile.md
+output/runtime_settings.json
 __pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-
-# macOS / OS
+*.pyc
 .DS_Store
-Thumbs.db
-
-# Local scraper HTML cache & release archives
-cache/
-dist/
-
-# Local IDE / Editor
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# Local user-tuned runtime overrides (optional: uncomment to keep local only)
-# output/runtime_settings.json
