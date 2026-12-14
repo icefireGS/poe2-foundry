@@ -1561,6 +1561,14 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
 
         _LAST_PARSED_BUILD = parsed_pob
         unified_md = format_build_as_markdown(parsed_pob)
+        # 注入已解码的 1.0 升华多选分支与武器组 1/2/3 专精分配明细（让专家精准知道每组武器套分配与子分支真实词条）
+        _pt_ids_for_md = list((parsed_pob.get("passive_tree") or {}).get("node_ids") or [])
+        _asc_ch_md = _extract_asc_choices(_pt_ids_for_md, page_text=page_text) if _pt_ids_for_md else []
+        if _asc_ch_md:
+            unified_md += "\n\n#### 3.5 升华多选分支与武器组 1/2/3 专精分配（官方 PoB/前端精确解码）\n" + "\n".join(
+                f"- **{c['parent_name']}** → 已选 **{c['choice']}**：{' ; '.join(c.get('stats') or [])}"
+                for c in _asc_ch_md
+            )
         if pob_calc_md:
             unified_md += "\n" + pob_calc_md
         # 补充前端特有的升华详情（如 Redblade: Grants skill: Forge of the Molten One）
