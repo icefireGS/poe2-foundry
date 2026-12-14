@@ -2782,7 +2782,56 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     } catch (e) {}
   }
 
-  setTimeout(() => { injectTreeSyncButtons(); pollInbox(); }, 350);
+  async function applyClassSwitchableOverridesForCurrentTree() {
+    try {
+      if (typeof TREE === "undefined" || !TREE.nodes || !TREE.classKey) return;
+      const clsKey = String(TREE.classKey || TREE.ascKey || "");
+      if (!clsKey) return;
+      const rOv = await fetch("/api/ext_class_overrides?class=" + encodeURIComponent(clsKey), { cache: "no-store" }).then(x => x.json());
+      if (!rOv || !rOv.ok || !rOv.overrides) return;
+      window.__P2F_ORIG_NODE_PROPS = window.__P2F_ORIG_NODE_PROPS || {};
+      for (const [oid, orig] of Object.entries(window.__P2F_ORIG_NODE_PROPS)) {
+        if (TREE.nodes[oid] && !(rOv.overrides[oid])) {
+          TREE.nodes[oid].n = orig.n;
+          TREE.nodes[oid].s = orig.s;
+        }
+      }
+      for (const [cid, cv] of Object.entries(rOv.overrides)) {
+        const cnd = TREE.nodes[cid];
+        if (!cnd || !cv || !cv.name) continue;
+        if (!window.__P2F_ORIG_NODE_PROPS[cid]) {
+          window.__P2F_ORIG_NODE_PROPS[cid] = { n: cnd.n, s: Array.isArray(cnd.s) ? [...cnd.s] : [] };
+        }
+        cnd.n = cv.name;
+        if (Array.isArray(cv.stats) && cv.stats.length) cnd.s = [...cv.stats];
+      }
+      if (typeof renderTreeSide === "function") renderTreeSide();
+      if (typeof requestTreeRender === "function") requestTreeRender();
+    } catch (e) {}
+  }
+
+  function hookClassSwitchableAutoApply() {
+    if (typeof setTreeClass === "function" && !setTreeClass._p2fSwWrapped) {
+      const origSet = setTreeClass;
+      window.setTreeClass = function() {
+        const r = origSet.apply(this, arguments);
+        setTimeout(applyClassSwitchableOverridesForCurrentTree, 40);
+        return r;
+      };
+      window.setTreeClass._p2fSwWrapped = true;
+    }
+    if (typeof ensureTreeLoaded === "function" && !ensureTreeLoaded._p2fSwWrapped) {
+      const origEnsure = ensureTreeLoaded;
+      window.ensureTreeLoaded = async function() {
+        const r = await origEnsure.apply(this, arguments);
+        setTimeout(applyClassSwitchableOverridesForCurrentTree, 40);
+        return r;
+      };
+      window.ensureTreeLoaded._p2fSwWrapped = true;
+    }
+  }
+
+  setTimeout(() => { injectTreeSyncButtons(); hookClassSwitchableAutoApply(); applyClassSwitchableOverridesForCurrentTree(); pollInbox(); }, 350);
   setInterval(pollInbox, 1200);
 })();
 </script>
