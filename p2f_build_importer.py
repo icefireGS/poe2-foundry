@@ -2359,6 +2359,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
                     "class_name": str(ov.get("class") or ""),
                     "ascendancy": str(ov.get("class") or ""),
                     "node_ids": m_ids,
+                    "asc_choices": list(pt.get("asc_choices") or []),
                     "label": f"我的国服号: {ov.get('name','?')} Lv.{ov.get('level','?')}",
                 }
         except Exception:

@@ -80,11 +80,12 @@ CLASS_CN_MAP = {
 
 
 def strip_poe_markup(text: str) -> str:
-    """将 PoE2 国服接口中的 [Keyword|中文] 标记清洗为纯中文。"""
+    """将 PoE2 国服接口中的 [Keyword|中文] 与 <underline>{...} 标记清洗为纯中文。"""
     if not text:
         return ""
     s = re.sub(r"\[[^|\]]+\|([^\]]+)\]", r"\1", str(text))
     s = re.sub(r"\[([^\]]+)\]", r"\1", s)
+    s = re.sub(r"<[^>]+>\{([^}]+)\}", r"\1", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -299,19 +300,70 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
             "supports": supports,
         })
 
-    # 4. 天赋树节点映射（直接查 P2F 1.0 本地中文天赋图鉴！）
-    hashes = [str(h) for h in (talent_raw.get("hashes") or [])]
+    # 4. 天赋树节点映射（直接查 P2F 1.0 本地中文天赋图鉴 + 解析 WeGame specialisations 武器套专精 + skill_overrides 多选升华分支！）
+    base_hashes = [str(h) for h in (talent_raw.get("hashes") or [])]
+    specialisations = talent_raw.get("specialisations") if isinstance(talent_raw.get("specialisations"), dict) else {}
+    skill_overrides = talent_raw.get("skill_overrides") if isinstance(talent_raw.get("skill_overrides"), dict) else {}
+
+    weapon_set_nodes: dict[str, list[str]] = {}
+    spec_extra_ids: list[str] = []
+    for ws_key in ("set1", "set2", "set3"):
+        arr = specialisations.get(ws_key) or []
+        if isinstance(arr, list) and arr:
+            ws_ids = [str(x) for x in arr if str(x).strip()]
+            weapon_set_nodes[ws_key] = ws_ids
+            for x in ws_ids:
+                if x not in base_hashes and x not in spec_extra_ids:
+                    spec_extra_ids.append(x)
+
+    hashes = base_hashes + spec_extra_ids
     passive_map = getattr(db, "passive_nodes", {}) or {} if db is not None else {}
+    # 若 db 未传入 passive_nodes，则回退直接读本地 poe2_passive_graph.json 确保 100% 不丢升华节点
+    if not passive_map:
+        gp = ROOT_DIR / "output" / "passive_tree" / "poe2_passive_graph.json"
+        if gp.exists():
+            try:
+                passive_map = (json.loads(gp.read_text(encoding="utf-8")).get("nodes") or {})
+            except Exception:
+                passive_map = {}
+
     asc_nodes: list[dict[str, Any]] = []
     keystones: list[dict[str, Any]] = []
     notables: list[dict[str, Any]] = []
+    asc_choices: list[dict[str, Any]] = []
     unmatched = 0
+
     for nid in hashes:
         pnode = passive_map.get(nid)
+        ov = skill_overrides.get(nid) if isinstance(skill_overrides.get(nid), dict) else None
+        is_attr_ov = bool(ov and "generic_attribute" in str(ov.get("id") or ""))
         if not pnode:
             unmatched += 1
             continue
-        entry = {"id": nid, "name": pnode.get("name", ""), "stats": (pnode.get("stats") or [])[:4]}
+        p_name = str(pnode.get("name") or "")
+        p_stats = list((pnode.get("stats") or [])[:4])
+        # 若 WeGame skill_overrides 返回了官方多选分支（如 30726 成长岁月→角斗士、57008 防御架势→丰饶），直接还原真实名称与词条！
+        if ov and not is_attr_ov and ov.get("name"):
+            ov_nm = strip_poe_markup(ov.get("name") or "")
+            ov_stats = [strip_poe_markup(x) for x in (ov.get("stats") or []) if str(x).strip()]
+            asc_choices.append({
+                "parent_id": nid,
+                "parent_name": p_name,
+                "choice": ov_nm,
+                "stats": ov_stats or [f"已选分支：{ov_nm}"],
+            })
+            p_name = f"{p_name} → [已选: {ov_nm}]"
+            if ov_stats:
+                p_stats = ov_stats
+
+        # 标注武器套专精归属（set1/set2/set3）
+        ws_tag = ""
+        for ws_k, ws_ids in weapon_set_nodes.items():
+            if nid in ws_ids:
+                ws_tag = f" [武器组{ws_k[-1]}]"
+                break
+
+        entry = {"id": nid, "name": p_name + ws_tag, "stats": p_stats}
         ntype = pnode.get("node_type", "")
         if pnode.get("ascendancy") or "升华" in ntype:
             asc_nodes.append(entry)
@@ -319,6 +371,36 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
             keystones.append(entry)
         elif pnode.get("is_notable") or ntype == "核心天赋":
             notables.append(entry)
+
+    # 补充 34566 战斗传统 -> 瓦尔神器 & 50042 多重大师 -> 武器组 1/2/3 专精汇总到 asc_choices
+    hash_set = set(hashes)
+    if "34566" in hash_set and "1718" in hash_set:
+        n1718 = passive_map.get("1718") or {}
+        asc_choices.append({
+            "parent_id": "34566",
+            "parent_name": str((passive_map.get("34566") or {}).get("name") or "Traditions of Combat(战斗传统)"),
+            "choice": str(n1718.get("name") or "Vaal Artefacts(瓦尔神器)"),
+            "stats": [f"已选文明：{n1718.get('name', '瓦尔神器')}"] + list((n1718.get("stats") or [])[:3]),
+        })
+    if "50042" in hash_set and weapon_set_nodes:
+        ws_lines: list[str] = []
+        for ws_k in ("set1", "set2", "set3"):
+            for nid in weapon_set_nodes.get(ws_k) or []:
+                nm = str((passive_map.get(nid) or {}).get("name") or nid)
+                ws_lines.append(f"武器套{ws_k[-1]}: {nm}")
+        if ws_lines:
+            asc_choices.append({
+                "parent_id": "50042",
+                "parent_name": str((passive_map.get("50042") or {}).get("name") or "Manifold Master(多重大师)"),
+                "choice": " / ".join(x.split("(")[-1].rstrip(")") if "(" in x else x for x in ws_lines),
+                "stats": ws_lines,
+            })
+
+    # 统计真实升华点数（扣除 0 点免费子选项：Artefacts / Weapon Mastery / Warband）
+    real_asc_points = sum(
+        1 for a in asc_nodes
+        if not any(k in a["name"].lower() for k in ("artefacts(", "weapon mastery:", "warband:"))
+    )
 
     # 珠宝补充（如有）
     jewel_data_raw = jewels_raw.get("jewel_data") if isinstance(jewels_raw, dict) else None
@@ -347,7 +429,10 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         "passive_tree": {
             "total_allocated_nodes": len(hashes),
             "node_ids": hashes,
+            "real_ascendancy_points": real_asc_points,
             "ascendancy_nodes": asc_nodes,
+            "asc_choices": asc_choices,
+            "weapon_set_nodes": weapon_set_nodes,
             "keystones": keystones,
             "notables": notables,
             "unmatched_nodes": unmatched,
@@ -411,13 +496,20 @@ def format_wegame_character_markdown(parsed: dict[str, Any]) -> str:
 
     pt = parsed.get("passive_tree") or {}
     if pt:
-        lines.append(f"\n#### 3. 当前已点天赋树（共 {pt.get('total_allocated_nodes', 0)} 点，未匹配 {pt.get('unmatched_nodes', 0)} 点）")
+        real_asc = pt.get("real_ascendancy_points")
+        asc_hdr = f"（已点 {real_asc}/8 真实升华点）" if real_asc else ""
+        lines.append(f"\n#### 3. 当前已点天赋树（共 {pt.get('total_allocated_nodes', 0)} 节点{asc_hdr}，未匹配 {pt.get('unmatched_nodes', 0)} 节点）")
         asc = pt.get("ascendancy_nodes") or []
         if asc:
-            lines.append("- **升华节点**：")
+            lines.append(f"- **已点升华节点（共 {len(asc)} 节点 / {real_asc or len(asc)} 真实升华点）**：")
             for n in asc:
                 st_s = "；".join(n.get("stats") or [])
                 lines.append(f"  - {n['name']}" + (f"：{st_s}" if st_s else ""))
+        ach = pt.get("asc_choices") or []
+        if ach:
+            lines.append("- **已选升华多选分支与武器组专精（来自 WeGame 官方实时记录）**：")
+            for c in ach:
+                lines.append(f"  - {c['parent_name']} → **{c['choice']}**：{'；'.join(c.get('stats') or [])}")
         ks = pt.get("keystones") or []
         if ks:
             lines.append("- **基石天赋**：")
