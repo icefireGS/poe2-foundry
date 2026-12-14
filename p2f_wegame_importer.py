@@ -333,6 +333,13 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
     asc_choices: list[dict[str, Any]] = []
     unmatched = 0
 
+    cls_sw_map: dict[str, dict[str, Any]] = {}
+    try:
+        import p2f_build_importer as _bi_sw
+        cls_sw_map = _bi_sw.get_class_switchable_overrides(cls_raw or overview.get("class") or "")
+    except Exception:
+        pass
+
     for nid in hashes:
         pnode = passive_map.get(nid)
         ov = skill_overrides.get(nid) if isinstance(skill_overrides.get(nid), dict) else None
@@ -340,8 +347,9 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         if not pnode:
             unmatched += 1
             continue
-        p_name = str(pnode.get("name") or "")
-        p_stats = list((pnode.get("stats") or [])[:4])
+        sw_hit = cls_sw_map.get(nid)
+        p_name = str(sw_hit["name"]) if sw_hit else str(pnode.get("name") or "")
+        p_stats = list(sw_hit["stats"])[:4] if (sw_hit and sw_hit.get("stats")) else list((pnode.get("stats") or [])[:4])
         # 若 WeGame skill_overrides 返回了官方多选分支（如 30726 成长岁月→角斗士、57008 防御架势→丰饶），直接还原真实名称与词条！
         if ov and not is_attr_ov and ov.get("name"):
             ov_nm = strip_poe_markup(ov.get("name") or "")

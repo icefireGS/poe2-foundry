@@ -181,6 +181,7 @@ _INDEX_CACHE: dict[int, dict[str, Any]] = {}
 _LAST_PARSED_BUILD: dict[str, Any] | None = None
 _PASSIVE_GRAPH_CACHE: dict[str, Any] | None = None
 _RAW_VARIANTS_CACHE: dict[str, Any] | None = None
+_POB2_CLASS_SWITCHABLE_CACHE: dict[str, dict[str, dict[str, Any]]] | None = None
 
 _EXT_LOCK = threading.Lock()
 _EXT_BOOT_ID = uuid.uuid4().hex[:10]
@@ -532,12 +533,16 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
                         equipped[f"Jewel (天赋孔{s_nid})"] = items_by_id[s_iid]
                         used_item_ids.add(s_iid)
             passive_map = getattr(db, "passive_nodes", {}) or {}
+            cls_sw_map = get_class_switchable_overrides(overview.get("class") or overview.get("ascendancy") or "")
             for nid in node_ids:
                 pnode = passive_map.get(nid)
                 if not pnode:
                     unmatched_node_count += 1
                     continue
-                entry = {"id": nid, "name": pnode.get("name", ""), "stats": (pnode.get("stats") or [])[:4]}
+                sw_hit = cls_sw_map.get(nid)
+                disp_nm = sw_hit["name"] if sw_hit else pnode.get("name", "")
+                disp_st = list(sw_hit["stats"])[:4] if (sw_hit and sw_hit.get("stats")) else (pnode.get("stats") or [])[:4]
+                entry = {"id": nid, "name": disp_nm, "stats": disp_st}
                 ntype = pnode.get("node_type", "")
                 if pnode.get("ascendancy") or "升华" in ntype:
                     asc_nodes.append(entry)
@@ -1700,6 +1705,83 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
     }
 
 
+_POB2_CLASS_ALIASES: list[tuple[tuple[str, ...], str]] = [
+    (("duelist", "决斗者", "master at arms", "万兵之主", "knight", "断罪骁骑", "骑士"), "Duelist"),
+    (("mercenary", "佣兵", "witchhunter", "猎巫人", "gemling", "古灵军团", "tactician", "智勇军师"), "Mercenary"),
+    (("warrior", "战士", "marauder", "野蛮人", "titan", "泰坦", "warbringer", "战争使者", "smith of kitava", "奇塔弗工匠"), "Warrior"),
+    (("huntress", "女猎手", "amazon", "亚马逊", "ritualist", "仪式行者"), "Huntress"),
+    (("witch", "女巫", "infernalist", "狱火师", "blood mage", "血法师", "lich", "巫妖"), "Witch"),
+    (("monk", "武僧", "invoker", "祈求者", "acolyte of chayula", "夏乌拉侍僧"), "Monk"),
+    (("shadow", "暗影", "assassin", "刺客", "infiltrator", "潜伏者"), "Shadow"),
+    (("druid", "德鲁伊", "oracle", "神谕者", "shaman", "萨满"), "Druid"),
+]
+
+_DUELIST_NOTABLE_CN: dict[str, str] = {
+    "Armed to the Teeth": "全副武装 (Armed to the Teeth)",
+    "Guts and Glory": "胆识与荣耀 (Guts and Glory)",
+    "Effortless Grace": "从容优雅 (Effortless Grace)",
+    "Combatant": "战斗专家 (Combatant)",
+    "Exposed Wounds": "暴露伤口 (Exposed Wounds)",
+    "Hard to Kill": "顽强不屈 (Hard to Kill)",
+    "Untouchable": "难以触及 (Untouchable)",
+    "Melee Damage": "近战伤害 (Melee Damage)",
+    "Attack Damage": "攻击伤害 (Attack Damage)",
+    "Armour and Evasion": "护甲与闪避 (Armour and Evasion)",
+}
+
+
+def _load_pob2_class_switchable_nodes() -> dict[str, dict[str, dict[str, Any]]]:
+    """从本地 PoB2 v0.26.0 TreeData/1_0/tree.lua 提取全部 8 职业共享起点区的 isSwitchable 专属替换节点（如决斗者 vs 佣兵的 30 个专属节点）。"""
+    global _POB2_CLASS_SWITCHABLE_CACHE
+    if _POB2_CLASS_SWITCHABLE_CACHE is not None:
+        return _POB2_CLASS_SWITCHABLE_CACHE
+    by_class: dict[str, dict[str, dict[str, Any]]] = {}
+    pob_tree_lua = Path(r"C:\Users\11969\.gemini\antigravity\scratch\pob2\TreeData\1_0\tree.lua")
+    if not pob_tree_lua.exists():
+        _POB2_CLASS_SWITCHABLE_CACHE = by_class
+        return by_class
+    try:
+        txt = pob_tree_lua.read_text(encoding="utf-8", errors="ignore")
+        nodes_pos = txt.find("\tnodes={")
+        sub = txt[nodes_pos:] if nodes_pos >= 0 else txt
+        for m in re.finditer(r"\n\t\t\[(\d+)\]=\{\r?\n", sub):
+            nid = m.group(1)
+            end = sub.find("\n\t\t},", m.start())
+            if end < 0:
+                continue
+            chunk = sub[m.start() : end]
+            if "isSwitchable=true" not in chunk or "\t\t\tskill=" not in chunk:
+                continue
+            opt_start = chunk.find("\t\t\toptions={")
+            if opt_start < 0:
+                continue
+            opt_chunk = chunk[opt_start:]
+            for cm in re.finditer(r"\t\t\t\t([A-Za-z]+)=\{(.*?)\n\t\t\t\t\}", opt_chunk, re.S):
+                cname, body = cm.group(1), cm.group(2)
+                onm = re.search(r'name="([^"]*)"', body)
+                sts_pos = body.find("stats={")
+                osts = re.findall(r'\[\d+\]="([^"]+)"', body[sts_pos:]) if sts_pos >= 0 else []
+                if onm:
+                    en_nm = onm.group(1).strip()
+                    disp = _DUELIST_NOTABLE_CN.get(en_nm, en_nm) if cname == "Duelist" else en_nm
+                    by_class.setdefault(cname, {})[nid] = {"name": disp, "name_en": en_nm, "stats": osts}
+    except Exception:
+        pass
+    _POB2_CLASS_SWITCHABLE_CACHE = by_class
+    return by_class
+
+
+def get_class_switchable_overrides(class_or_asc: str) -> dict[str, dict[str, Any]]:
+    s = str(class_or_asc or "").strip().lower()
+    if not s:
+        return {}
+    all_sw = _load_pob2_class_switchable_nodes()
+    for kws, canon in _POB2_CLASS_ALIASES:
+        if any(k in s for k in kws):
+            return all_sw.get(canon, {})
+    return {}
+
+
 def _clean_ggg_markup(s: str) -> str:
     t = re.sub(r"\[(?:[^|\]]+\|)?([^\]]+)\]", r"\1", str(s or ""))
     t = re.sub(r"<[^>]+>\{([^}]+)\}", r"\1", t)
@@ -2369,6 +2451,12 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
         target["asc_choices"] = _extract_asc_choices(target["node_ids"])
     if ai_plan is not None and not ai_plan.get("asc_choices") and ai_plan.get("node_ids"):
         ai_plan["asc_choices"] = _extract_asc_choices(ai_plan["node_ids"])
+    for obj in (ai_plan, target, mine):
+        if isinstance(obj, dict):
+            cls_hint = obj.get("class_name") or obj.get("ascendancy") or ""
+            ov = get_class_switchable_overrides(cls_hint)
+            if ov:
+                obj["class_overrides"] = ov
     return {"ok": True, "ai_plan": ai_plan, "target": target, "mine": mine}
 
 
@@ -2481,8 +2569,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
         setTreeAsc(matchedAscName, true);
       }
 
-      // 3. 批量写入主天赋树与升华天赋节点，并自动识别涂油节点
-      // 先恢复之前可能打过补丁的升华多选节点原名/原词条
+      // 3. 批量写入主天赋树与升华天赋节点，并自动应用 PoB2 1.0 职业专属切换节点（如决斗者 vs 佣兵的 30 个共享起点节点）+ 升华多选分支
       window.__P2F_ORIG_NODE_PROPS = window.__P2F_ORIG_NODE_PROPS || {};
       for (const [oid, orig] of Object.entries(window.__P2F_ORIG_NODE_PROPS)) {
         if (TREE.nodes[oid]) {
@@ -2490,6 +2577,26 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
           TREE.nodes[oid].s = orig.s;
         }
       }
+      // 3a. 职业专属切换节点（修复 poe2db 把决斗者起点区显示成佣兵「弹射/残酷无情/不痛不痒/投射物伤害」的问题！）
+      let clsOverrides = (ts.class_overrides && typeof ts.class_overrides === "object") ? ts.class_overrides : null;
+      if (!clsOverrides && (wantCls || wantAsc)) {
+        try {
+          const rOv = await fetch("/api/ext_class_overrides?class=" + encodeURIComponent(wantCls || wantAsc), { cache: "no-store" }).then(x => x.json());
+          if (rOv && rOv.ok && rOv.overrides) clsOverrides = rOv.overrides;
+        } catch (e) {}
+      }
+      if (clsOverrides) {
+        for (const [cid, cv] of Object.entries(clsOverrides)) {
+          const cnd = TREE.nodes[cid];
+          if (!cnd || !cv || !cv.name) continue;
+          if (!window.__P2F_ORIG_NODE_PROPS[cid]) {
+            window.__P2F_ORIG_NODE_PROPS[cid] = { n: cnd.n, s: Array.isArray(cnd.s) ? [...cnd.s] : [] };
+          }
+          cnd.n = cv.name;
+          if (Array.isArray(cv.stats) && cv.stats.length) cnd.s = [...cv.stats];
+        }
+      }
+      // 3b. 升华多选分支覆盖（如 成长岁月→角斗士、防御架势→丰饶）
       const ascChoices = Array.isArray(ts.asc_choices) ? ts.asc_choices : [];
       for (const ch of ascChoices) {
         const pid = String(ch.parent_id || "");
@@ -2981,6 +3088,11 @@ def install_into_p2f() -> None:
                 return
             if path_only == "/api/ext_tree_sync":
                 _send_cors_json(handler_self, get_saved_tree_sync_payload())
+                return
+            if path_only == "/api/ext_class_overrides":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler_self.path).query)
+                cls_q = (qs.get("class", [""])[0] or "").strip()
+                _send_cors_json(handler_self, {"ok": True, "class": cls_q, "overrides": get_class_switchable_overrides(cls_q)})
                 return
             if path_only == "/api/ext_inbox":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler_self.path).query)
