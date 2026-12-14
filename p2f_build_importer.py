@@ -611,6 +611,11 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append("### 【已由 P2F 后端完整解码的 PoB2 角色构筑档案（100% 未截断）】")
     lines.append(
+        "> **数据权威说明**：下方穿戴装备的完整词缀直接解码自官方/poe.ninja 角色导出的 PoB2 数据（为 1.0 游戏内真实数值）。"
+        "若个别 1.0 新暗金（如 `Molten Tenet`）尚未录入本地图鉴，请直接依据本档案给出的真实词缀分析，不要将其判为“不可核对/不可参考”；"
+        "技能机制请严格依据下方附带的官方机制原文与查库结果，严禁凭字面脑补。"
+    )
+    lines.append(
         f"- **职业/升华**：{ov.get('class', '?')} / {ov.get('ascendancy', '?')}（等级 {ov.get('level', '?')}）"
     )
     if st:
@@ -1258,14 +1263,36 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
         patched_items: dict[str, dict[str, Any]] = {}
         weapon_patched = False
         granted_skill_owner: dict[str, str] = {}
+        # 收集前端各技能实际等级，避免图鉴模板的最低等级（如 Lv13 地狱步伐）与角色实际等级（Lv20）打架
+        fe_skill_lv_by_cn_or_en: dict[str, str] = {}
+        for fsg in (parsed_pob.get("skill_groups") or []):
+            g0 = (fsg.get("gems") or [{}])[0]
+            lv0 = str(g0.get("level") or "").strip()
+            if lv0:
+                nm0 = str(g0.get("name") or "").lower()
+                raw0 = str(g0.get("raw_name") or "").lower()
+                if raw0:
+                    fe_skill_lv_by_cn_or_en[raw0] = lv0
+                for tok in re.split(r"[\s()（）]+", nm0):
+                    if len(tok) >= 2:
+                        fe_skill_lv_by_cn_or_en[tok] = lv0
+
         for u in fe_uniques:
             cn = u.get("name") or ""
             en = u.get("english_name") or ""
-            for gm in (u.get("explicit_mods") or []):
-                m_gs = re.search(r"获得技能[:：]\s*(?:等级\s*\d+\s*)?(.+)", str(gm))
+            raw_mods = list(u.get("explicit_mods") or [])
+            clean_mods: list[str] = []
+            for gm in raw_mods:
+                gm_s = str(gm)
+                m_gs = re.search(r"获得技能[:：]\s*等级\s*(\d+)\s*(.+)", gm_s)
                 if m_gs:
-                    g_cn = m_gs.group(1).strip()
+                    g_lv_db = m_gs.group(1).strip()
+                    g_cn = m_gs.group(2).strip()
                     granted_skill_owner[g_cn.lower()] = f"{cn or en}武器自带"
+                    actual_lv = fe_skill_lv_by_cn_or_en.get(g_cn.lower(), "")
+                    if actual_lv and actual_lv != g_lv_db:
+                        gm_s = f"获得技能: 等级 {actual_lv} {g_cn}（高物等版本，图鉴基础下限为 Lv{g_lv_db}）"
+                clean_mods.append(gm_s)
             if (cn and cn.lower() in existing_names) or (en and en.lower() in existing_names):
                 continue
             item_cls = u.get("item_class") or ""
@@ -1273,15 +1300,19 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
             slot_key = "Weapon 1 (前端补全)" if (is_weapon and "Weapon 1" not in equipped and not weapon_patched) else f"前端补全装备 ({item_cls or '暗金'})"
             if is_weapon:
                 weapon_patched = True
-            mods = list(u.get("explicit_mods") or [])
+            has_no_phys = any("没有物理伤害" in m for m in clean_mods)
+            props_clean = [
+                p for p in (u.get("detailed_properties") or [])[:4]
+                if p and not (has_no_phys and "物理伤害" in str(p))
+            ]
             patched_items[slot_key] = {
                 "rarity": "UNIQUE",
                 "name": f"{cn} ({en})" if cn and en else (cn or en),
                 "base_type": u.get("base_type") or "",
                 "ilvl": "",
                 "corrupted": False,
-                "props": [p for p in (u.get("detailed_properties") or [])[:4] if p],
-                "mods": mods,
+                "props": props_clean,
+                "mods": clean_mods,
             }
         if patched_items:
             # 放到 equipped 最前面，醒目展示主武器！
@@ -1368,7 +1399,23 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                         if owner:
                             sg["role_tag"] = f"【{owner}】"
 
-                # 生成 PoB2 实算面板 + 未入中文库的 1.0 技能机制补全（防 LLM 瞎编地狱步伐等自带技能机制）
+                # 用修补后的 PoB2 实算主面板同步覆盖顶部旧 <PlayerStat>，彻底消除“两套护甲/EHP/攻速打架”！
+                if calc_res.get("ok") and isinstance(calc_res.get("stats"), dict):
+                    st_sync = calc_res["stats"]
+                    synced_top: dict[str, Any] = {}
+                    for k_s in (
+                        "TotalDPS", "CombinedDPS", "Speed", "CritChance", "CritMultiplier", "HitChance",
+                        "ManaCost", "ManaRegenRecovery", "Life", "EnergyShield", "Mana",
+                        "Armour", "Evasion", "EffectiveBlockChance",
+                        "FireResist", "ColdResist", "LightningResist", "ChaosResist", "TotalEHP",
+                    ):
+                        v_s = st_sync.get(k_s)
+                        if v_s is not None and v_s != 0:
+                            synced_top[k_s] = round(v_s, 2) if isinstance(v_s, float) else v_s
+                    if synced_top:
+                        parsed_pob["stats"] = synced_top
+
+                # 生成 PoB2 实算面板 + 本套 BD 关键技能/辅助官方机制速览（防 LLM 凭字面脑补如“回响打击专职产球”）
                 calc_lines: list[str] = []
                 if calc_res.get("ok") and all_dps:
                     calc_lines.append(f"\n#### 2.5 本地 PoB2 v{calc_res.get('pob_version','?')} 实算各主力技能组 DPS（已自动补全 1.0 主武器与技能）")
@@ -1402,26 +1449,41 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                     st_b = calc_res.get("stats") or {}
                     if st_b:
                         calc_lines.append(
-                            f"- **PoB2 生存与回蓝实算**：有效血池 EHP `{float(st_b.get('TotalEHP') or 0):,.0f}` | "
+                            f"- **PoB2 生存与回蓝实算**：护甲 `{float(st_b.get('Armour') or 0):,.0f}` | 有效血池 EHP `{float(st_b.get('TotalEHP') or 0):,.0f}` | "
                             f"物理/火/冰/电/混最大承伤 `{float(st_b.get('PhysicalMaximumHitTaken') or 0):,.0f}` / "
                             f"`{float(st_b.get('FireMaximumHitTaken') or 0):,.0f}` / `{float(st_b.get('ColdMaximumHitTaken') or 0):,.0f}` / "
                             f"`{float(st_b.get('LightningMaximumHitTaken') or 0):,.0f}` / `{float(st_b.get('ChaosMaximumHitTaken') or 0):,.0f}` | "
                             f"魔力回复 `{float(st_b.get('ManaRegenRecovery') or 0):.1f}/s`"
                         )
-                # 补全 PoB2 官方技能描述（针对 poe2_skills.jsonl 缺失的武器/升华自带技能如 Infernal Step）
+                # 补全本套 BD 关键主动技能 + 关键能量球/触发类辅助的官方机制原文（合并本地中文库 + PoB2 Lua 原文，杜绝望文生义）
                 pob_sk_idx = _pc.get_pob2_gem_and_skill_index().get("skills") or {}
                 db_sk_idx = _get_db_en_indexes(db)["skills"]
                 mech_notes: list[str] = []
+                seen_mech: set[str] = set()
+                key_sup_kws = ("charge", "profusion", "immolate", "exposure", "culling")
                 for sg in sgs_now:
-                    g0 = (sg.get("gems") or [{}])[0]
-                    raw_en = str(g0.get("raw_name") or "").strip()
-                    if raw_en and _norm_en(raw_en) not in db_sk_idx:
-                        p_rec = pob_sk_idx.get(raw_en.lower())
-                        if p_rec and p_rec.get("description"):
-                            mech_notes.append(f"- **{_translate_skill(db, raw_en)}**：{p_rec['description']}")
+                    gems_sg = sg.get("gems") or []
+                    for g_pos, g_obj in enumerate(gems_sg):
+                        raw_en = str(g_obj.get("raw_name") or "").strip()
+                        if not raw_en:
+                            continue
+                        low_en = raw_en.lower()
+                        if low_en in seen_mech or low_en in ("raise shield", "war banner"):
+                            continue
+                        # 主技能（g_pos == 0）或关键球/点燃/曝露辅助全部附上官方一句话原文
+                        if g_pos > 0 and not any(k in low_en for k in key_sup_kws):
+                            continue
+                        db_rec = db_sk_idx.get(_norm_en(raw_en)) or db_sk_idx.get(re.sub(r"\s+support$", "", _norm_en(raw_en)).strip())
+                        desc_txt = str((db_rec or {}).get("description") or "").strip()
+                        if not desc_txt:
+                            p_rec = pob_sk_idx.get(low_en)
+                            desc_txt = str((p_rec or {}).get("description") or "").strip()
+                        if desc_txt:
+                            seen_mech.add(low_en)
+                            mech_notes.append(f"- **{_translate_skill(db, raw_en)}**：{desc_txt[:220]}")
                 if mech_notes:
-                    calc_lines.append("\n- **PoB2 1.0 自带技能官方机制原文（严格依此分析，禁止脑补）**：")
-                    calc_lines.extend(mech_notes[:5])
+                    calc_lines.append("\n- **本套构筑关键技能与能量球辅助官方机制原文（严格依此分析，禁止望文生义）**：")
+                    calc_lines.extend(mech_notes[:12])
                 if calc_lines:
                     pob_calc_md = "\n".join(calc_lines)
         except Exception as _pe:
