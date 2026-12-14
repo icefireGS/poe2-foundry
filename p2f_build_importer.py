@@ -23,6 +23,7 @@ TOOL_NAME = "import_build_code"
 CALC_TOOL_NAME = "calc_pob_dps"
 UPD_TOOL_NAME = "check_pob2_update"
 MY_CHAR_TOOL_NAME = "get_my_cn_character"
+PLAN_TREE_TOOL_NAME = "plan_passive_tree_for_budget"
 
 TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
@@ -123,13 +124,69 @@ MY_CHAR_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 
+PLAN_TREE_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": PLAN_TREE_TOOL_NAME,
+        "description": (
+            "按用户当前实际可用的天赋点数预算（如 Lv.62 只有 81~97 点，严禁直接照搬满级 128 点树），在本地 5,157 节点真实天赋图上规划一条"
+            "严格 ≤ budget_points、100% 连通、0 孤立点的【现阶段可执行加点方案】，同时精确计算与用户国服当前天赋树的洗点差异（保留/洗掉/新增点数），"
+            "并自动将该现阶段加点方案同步绘制到右侧天赋树视图！"
+            "凡涉及「按我当前等级/点数怎么加点」「现阶段转型天赋怎么点」「给我一套 XX 点天赋方案」时，天赋树专家必须调用此工具！"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "budget_points": {
+                    "type": "integer",
+                    "description": "当前主天赋树可用点数上限（如 81 或 97；留空/传 0 则自动读取用户当前国服角色的实际主树点数）",
+                },
+                "priority_targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "按优先级从高到低排列的必点/核心基石与大点名称列表（中/英文均可，如 ['巨人之血', '炽焰武臂', '剧烈爆发', '烈焰看守者', '宏伟巨剑', '残酷无情']）",
+                },
+                "ascendancy_targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：按优先级排列的升华大点名称（如 ['Vaal Artefacts', 'Manifold Master']）",
+                },
+                "asc_budget": {
+                    "type": "integer",
+                    "description": "可选：当前阶段升华点数上限（如 4 / 6 / 8，默认 6）",
+                },
+                "class_name": {
+                    "type": "string",
+                    "description": "可选：基础职业或升华名（默认自动继承当前角色/导入BD）",
+                },
+                "ascendancy": {
+                    "type": "string",
+                    "description": "可选：升华名（如 'Master at Arms' 或 '万兵之主'）",
+                },
+                "fill_from_target_pob": {
+                    "type": "boolean",
+                    "description": "当 priority_targets 点完后仍有剩余预算时，是否从目标满级 BD 的其余核心大点中按最省点顺路补满至 budget_points（默认 true）",
+                },
+                "plan_title": {
+                    "type": "string",
+                    "description": "可选：该现阶段方案简短标题（如 'Lv.62 转型期 81点过渡方案'）",
+                },
+            },
+            "required": ["priority_targets"],
+        },
+    },
+}
+
 _INDEX_CACHE: dict[int, dict[str, Any]] = {}
 _LAST_PARSED_BUILD: dict[str, Any] | None = None
+_PASSIVE_GRAPH_CACHE: dict[str, Any] | None = None
 
 _EXT_LOCK = threading.Lock()
 _EXT_BOOT_ID = uuid.uuid4().hex[:10]
 _EXT_SEQ = 0
 _EXT_LATEST: dict[str, Any] | None = None
+_EXT_TREE_PLAN_SEQ = 0
+_EXT_TREE_PLAN_LATEST: dict[str, Any] | None = None
 
 # 严格匹配连续 Base64 字符（绝不包含空白字符，避免把后面的空格和 "BD" 等字吞进去导致解码失败！）
 POB_CODE_RE = re.compile(r"(?<![A-Za-z0-9\-_+=/])(e[JNA][A-Za-z0-9\-_+=/]{80,})")
@@ -1553,21 +1610,46 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
         matched_s_cnt = max(sum(len(sg["gems"]) for sg in fe_skill_groups), len(matched_skills))
 
     # 若用户在扩展中勾选了「同时对比我的国服角色」，自动附带实时刷新后的国服角色档案！
+    my_char_tree_sync: dict[str, Any] | None = None
     if compare_my_char:
         try:
             import p2f_wegame_importer as _wgi
             my_c = _wgi.load_saved_my_character(db=db, refresh=True)
             if my_c.get("ok"):
                 my_md = my_c.get("markdown") or _wgi.format_wegame_character_markdown(my_c)
+                my_ov = my_c.get("overview") or {}
+                my_pt = my_c.get("passive_tree") or {}
+                my_ids = [str(x) for x in (my_pt.get("node_ids") or []) if str(x).strip()]
+                my_lvl = my_ov.get("level", "?")
+                my_tot = my_pt.get("total_allocated_nodes") or len(my_ids)
+                # 统计主树已匹配点数，供天赋树专家严格限预算规划
+                g_tmp = _load_local_passive_graph()
+                g_nodes = (g_tmp or {}).get("nodes") or {}
+                my_main_cnt = sum(1 for i in my_ids if i in g_nodes and not g_nodes[i].get("asc") and g_nodes[i].get("t") != "职业起点")
+                eff_budget = my_main_cnt if my_main_cnt >= 20 else (my_tot if isinstance(my_tot, int) and my_tot > 0 else 81)
+                if my_ids:
+                    my_char_tree_sync = {
+                        "kind": "mine",
+                        "class_name": str(my_ov.get("class") or ""),
+                        "ascendancy": str(my_ov.get("class") or ""),
+                        "node_ids": my_ids,
+                        "label": f"我的国服号 {my_ov.get('name','?')} Lv.{my_lvl}（等待AI规划现阶段方案）",
+                    }
                 final_prompt += (
                     "\n\n---\n**【对比优化指令】** 请把上方目标构筑与下方【我的国服当前角色】逐项对比（装备部位、抗性、技能连线、升华与天赋），"
-                    "明确指出当前最大短板，并按预算/性价比列出下一步转型与换装优先级！\n\n"
+                    "明确指出当前最大短板，并按预算/性价比列出下一步转型与换装优先级！\n"
+                    f"**【现阶段天赋规划铁律（必做）】** 用户当前仅为 **Lv.{my_lvl}**（总已点约 **{my_tot}** 节点，主天赋树可用预算约 **{eff_budget}** 点），"
+                    "**严禁直接照搬满级目标的 128 点树**！请天赋树专家务必调用 `plan_passive_tree_for_budget("
+                    f"budget_points={eff_budget}, priority_targets=[按当前转型优先级排序的核心基石/大点], ascendancy_targets=[优先升华大点])`，"
+                    "生成一套严格 ≤ 当前点数的现阶段可执行加点与洗点差异清单——调用后系统会自动将该现阶段方案同步绘制到右侧天赋树视图！\n\n"
                     + my_md
                 )
         except Exception:
             pass
 
-    # 构造自动同步天赋树数据（用于导入后自动清空旧加点并完整绘制目标 BD 128 点天赋树）
+    # 构造自动同步天赋树数据：
+    # - 若仅分析目标 BD（未勾选对比我的角色），直接同步目标 BD 满级树；
+    # - 若勾选了对比我的角色，先显示我的当前国服树（绝不盲目照搬 128 点满级树），等天赋树专家调用 plan_passive_tree_for_budget 后再自动切到 AI 现阶段方案！
     tree_sync_obj: dict[str, Any] | None = None
     if parsed_pob is not None:
         _ov_t = parsed_pob.get("overview") or {}
@@ -1595,6 +1677,7 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
     except Exception:
         pass
 
+    initial_tree_sync = my_char_tree_sync if (compare_my_char and my_char_tree_sync) else tree_sync_obj
     return {
         "prompt": final_prompt,
         "summary": short_summary,
@@ -1603,15 +1686,417 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
         "matched_skills": matched_s_cnt,
         "auto_send": bool(payload.get("auto_send", True)),
         "new_chat": bool(payload.get("new_chat", True)),
-        "tree_sync": tree_sync_obj,
+        "tree_sync": initial_tree_sync,
+    }
+
+
+def _load_local_passive_graph() -> dict[str, Any]:
+    global _PASSIVE_GRAPH_CACHE
+    if _PASSIVE_GRAPH_CACHE is not None:
+        return _PASSIVE_GRAPH_CACHE
+    gp = Path(__file__).resolve().parent / "output" / "passive_tree" / "poe2_passive_graph.json"
+    if not gp.exists():
+        return {}
+    try:
+        data = json.loads(gp.read_text(encoding="utf-8"))
+        raw_nodes = data.get("nodes") or {}
+        norm_nodes: dict[str, dict[str, Any]] = {}
+        adj: dict[str, list[str]] = {}
+        for nid, nd in raw_nodes.items():
+            sid = str(nid)
+            if not isinstance(nd, dict):
+                continue
+            item = dict(nd)
+            item.setdefault("n", item.get("name") or "")
+            item.setdefault("t", item.get("node_type") or "")
+            item.setdefault("asc", item.get("ascendancy") or "")
+            item.setdefault("s", item.get("stats") or [])
+            item.setdefault("sp", bool(item.get("is_blighted") or item.get("is_dnt")))
+            norm_nodes[sid] = item
+            for nb in (item.get("neighbors") or []):
+                sb = str(nb).strip()
+                if sb:
+                    adj.setdefault(sid, []).append(sb)
+        for e in data.get("edges") or []:
+            if isinstance(e, dict):
+                sa = str(e.get("source") or "").strip()
+                sb = str(e.get("target") or "").strip()
+            elif isinstance(e, (list, tuple)) and len(e) >= 2:
+                sa, sb = str(e[0]).strip(), str(e[1]).strip()
+            else:
+                continue
+            if sa and sb:
+                if sb not in adj.get(sa, ()):
+                    adj.setdefault(sa, []).append(sb)
+                if sa not in adj.get(sb, ()):
+                    adj.setdefault(sb, []).append(sa)
+        data["nodes"] = norm_nodes
+        data["_adj"] = adj
+        _PASSIVE_GRAPH_CACHE = data
+        return data
+    except Exception:
+        return {}
+
+
+def run_plan_passive_tree_for_budget(
+    priority_targets: list[str],
+    budget_points: int = 0,
+    ascendancy_targets: list[str] | None = None,
+    asc_budget: int = 6,
+    class_name: str = "",
+    ascendancy: str = "",
+    fill_from_target_pob: bool = True,
+    plan_title: str = "",
+) -> dict[str, Any]:
+    """
+    基于本地 5,157 节点真实天赋图，严格按 budget_points 规划现阶段可执行天赋树：
+    - 100% 连通、0 孤立点、绝不超预算
+    - 同等点数路径优先沿用目标满级 PoB 走线（避免绕远路）
+    - 自动对比我的国服当前角色计算洗点成本（保留/洗掉/新增点数）
+    - 自动落盘并推送到前端天赋树画布（✨ AI 现阶段方案）
+    """
+    global _EXT_TREE_PLAN_SEQ, _EXT_TREE_PLAN_LATEST
+    import heapq
+
+    g = _load_local_passive_graph()
+    nodes: dict[str, dict[str, Any]] = g.get("nodes") or {}
+    adj: dict[str, list[str]] = g.get("_adj") or {}
+    if not nodes:
+        return {"ok": False, "error": "本地天赋图文件 output/passive_tree/poe2_passive_graph.json 缺失"}
+
+    base_dir = Path(__file__).resolve().parent
+
+    # 1. 读取我的国服角色与目标满级 PoB 节点集合（用于自动预算、路径偏好、洗点对比）
+    my_ids: set[str] = set()
+    my_lvl = 0
+    my_cls_hint = ""
+    my_file = base_dir / "my_cn_character.json"
+    if my_file.exists():
+        try:
+            mc = json.loads(my_file.read_text(encoding="utf-8"))
+            my_ov = mc.get("overview") or {}
+            my_lvl = int(my_ov.get("level") or 0)
+            my_cls_hint = str(my_ov.get("class") or "")
+            my_ids = {str(x) for x in ((mc.get("passive_tree") or {}).get("node_ids") or []) if str(x) in nodes}
+        except Exception:
+            pass
+    my_main_ids = {i for i in my_ids if not nodes[i].get("asc") and nodes[i].get("t") != "职业起点"}
+
+    target_pob_ids: set[str] = set()
+    target_cls_hint = ""
+    target_asc_hint = ""
+    target_has_avatar_gear = False
+    dbg_xml = base_dir / "last_pob_debug.xml"
+    if dbg_xml.exists():
+        try:
+            raw_x = dbg_xml.read_text(encoding="utf-8")
+            target_has_avatar_gear = ("avatar of fire" in raw_x.lower() or "xoph's blood" in raw_x.lower())
+            root = ET.fromstring(raw_x)
+            b_el = root.find("Build")
+            if b_el is not None:
+                target_cls_hint = str(b_el.attrib.get("className") or "")
+                target_asc_hint = str(b_el.attrib.get("ascendClassName") or "")
+            spec = root.find(".//Tree/Spec")
+            if spec is not None:
+                target_pob_ids = {x.strip() for x in (spec.attrib.get("nodes") or "").split(",") if x.strip() in nodes}
+        except Exception:
+            pass
+
+    if not budget_points or budget_points <= 0:
+        budget_points = len(my_main_ids) if len(my_main_ids) >= 20 else (max(40, my_lvl + 18) if my_lvl else 85)
+    budget_points = max(10, min(123, int(budget_points)))
+    asc_budget = max(0, min(8, int(asc_budget if asc_budget is not None else 6)))
+
+    # 2. 解析起点职业与升华起点
+    want_asc = (ascendancy or target_asc_hint or my_cls_hint or "").strip()
+    want_cls = (class_name or target_cls_hint or my_cls_hint or "").strip()
+
+    def _m(hay: str, ndl: str) -> bool:
+        h, n = (hay or "").lower(), (ndl or "").strip().lower()
+        return bool(h and n and (h == n or n in h or h in n))
+
+    start_main = ""
+    chosen_cls = ""
+    chosen_asc = ""
+    start_asc = ""
+    for cg in g.get("class_groups") or []:
+        for a in cg.get("ascendancies") or []:
+            if want_asc and _m(a.get("name", ""), want_asc):
+                start_main = str(cg.get("start") or "")
+                chosen_cls = str((cg.get("names") or [""])[0])
+                chosen_asc = str(a.get("name") or "")
+                start_asc = str(a.get("start") or "")
+                break
+        if start_main:
+            break
+    if not start_main:
+        for cg in g.get("class_groups") or []:
+            if any(_m(nm, want_cls) for nm in (cg.get("names") or [])):
+                start_main = str(cg.get("start") or "")
+                chosen_cls = str((cg.get("names") or [""])[0])
+                break
+    if not start_main:
+        cg0 = (g.get("class_groups") or [{}])[0]
+        start_main = str(cg0.get("start") or "")
+        chosen_cls = str((cg0.get("names") or ["?"])[0])
+
+    # 3. 节点名称解析器（中/英文精准匹配，优先大点/基石）
+    def _resolve_node(q: str, want_asc_pool: bool) -> str | None:
+        s = str(q or "").strip().lower()
+        if not s:
+            return None
+        if s in nodes:
+            nd = nodes[s]
+            if bool(nd.get("asc")) == want_asc_pool:
+                return s
+        best_id: str | None = None
+        best_score = -1
+        for nid, nd in nodes.items():
+            is_a = bool(nd.get("asc"))
+            if is_a != want_asc_pool:
+                continue
+            if want_asc_pool and chosen_asc and nd.get("asc") != chosen_asc:
+                continue
+            nm = str(nd.get("n") or "").lower()
+            if not nm:
+                continue
+            sc = -1
+            if nm == s:
+                sc = 100
+            elif f"({s})" in nm or nm.startswith(s + "("):
+                sc = 95
+            elif s in nm:
+                sc = 75
+            if sc < 0:
+                continue
+            t = str(nd.get("t") or "")
+            if t in ("基石天赋", "核心天赋", "升华天赋"):
+                sc += 15
+            if nid in target_pob_ids:
+                sc += 8
+            if sc > best_score:
+                best_score = sc
+                best_id = nid
+        return best_id
+
+    # 4. 加权最短路（同点数优先走目标满级 PoB 已验证路径，绝不跨过职业起点）
+    def _shortest_path(alloc_set: set[str], target_id: str, pool: str) -> list[str] | None:
+        if target_id in alloc_set:
+            return []
+        t_nd = nodes.get(target_id)
+        if not t_nd or t_nd.get("sp"):
+            return None
+        if pool == "main" and t_nd.get("asc"):
+            return None
+        if pool == "asc" and t_nd.get("asc") != chosen_asc:
+            return None
+
+        dist: dict[str, float] = {}
+        prev: dict[str, str | None] = {}
+        pq: list[tuple[float, str]] = []
+        for s_id in alloc_set:
+            dist[s_id] = 0.0
+            prev[s_id] = None
+            heapq.heappush(pq, (0.0, s_id))
+
+        while pq:
+            d, cur = heapq.heappop(pq)
+            if d > dist.get(cur, 1e18):
+                continue
+            if cur == target_id:
+                path: list[str] = []
+                x: str | None = cur
+                while x is not None and x not in alloc_set:
+                    path.append(x)
+                    x = prev.get(x)
+                path.reverse()
+                return path
+            for nb in adj.get(cur, ()):
+                nd = nodes.get(nb)
+                if not nd or nd.get("sp"):
+                    continue
+                if nd.get("t") in ("职业起点", "升华起点"):
+                    continue
+                if pool == "main" and nd.get("asc"):
+                    continue
+                if pool == "asc" and nd.get("asc") != chosen_asc:
+                    continue
+                # 点数永远为 1；优先走目标 PoB 节点（+0.000）和已点节点（+0.0003），其余 +0.001
+                step_w = 1.0 + (0.0 if nb in target_pob_ids else (0.0003 if nb in my_main_ids else 0.001))
+                ndist = d + step_w
+                if ndist < dist.get(nb, 1e18):
+                    dist[nb] = ndist
+                    prev[nb] = cur
+                    heapq.heappush(pq, (ndist, nb))
+        return None
+
+    # 5. 按优先级增量构筑主树（严格 ≤ budget_points）
+    alloc_main: set[str] = {start_main}
+    included: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    unresolved: list[str] = []
+
+    for raw_t in (priority_targets or []):
+        tid = _resolve_node(raw_t, want_asc_pool=False)
+        if not tid:
+            unresolved.append(str(raw_t))
+            continue
+        nd = nodes[tid]
+        # 若装备已自带火之化身且专家误把火之化身放进来，跳过避免浪费 13 点
+        if target_has_avatar_gear and "avatar of fire" in str(nd.get("n") or "").lower():
+            deferred.append({"name": nd.get("n"), "needed_points": 0, "reason": "目标项链索伏之血已自带火之化身，自动跳过省 13 点"})
+            continue
+        path = _shortest_path(alloc_main, tid, "main")
+        if path is None:
+            unresolved.append(str(raw_t))
+            continue
+        spent = len(alloc_main) - 1
+        cost = len(path)
+        if spent + cost <= budget_points:
+            alloc_main.update(path)
+            included.append({"name": nd.get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "专家核心指定"})
+        else:
+            deferred.append({
+                "name": nd.get("n"),
+                "needed_points": cost,
+                "remaining_budget": budget_points - spent,
+                "reason": f"需额外 {cost} 点，超出当前剩余 {budget_points - spent} 点，留待后续升级再点",
+            })
+
+    # 6. 若仍有剩余预算且开启 fill_from_target_pob，按最省点顺路吸收目标满级树中的高价值大点/珠宝槽
+    if fill_from_target_pob and target_pob_ids:
+        cand_targets = [
+            nid for nid in target_pob_ids
+            if nid not in alloc_main
+            and not nodes[nid].get("asc")
+            and not nodes[nid].get("sp")
+            and nodes[nid].get("t") in ("核心天赋", "基石天赋", "珠宝插槽")
+            and not (target_has_avatar_gear and "avatar of fire" in str(nodes[nid].get("n") or "").lower())
+        ]
+        while (len(alloc_main) - 1) < budget_points and cand_targets:
+            rem = budget_points - (len(alloc_main) - 1)
+            best_pick: tuple[int, str, list[str]] | None = None
+            for cid in cand_targets:
+                if cid in alloc_main:
+                    continue
+                p = _shortest_path(alloc_main, cid, "main")
+                if p and 0 < len(p) <= rem:
+                    # 优先选离我当前已点树更近/点数更少的顺路大点
+                    if best_pick is None or len(p) < best_pick[0]:
+                        best_pick = (len(p), cid, p)
+            if best_pick is None:
+                break
+            cost, cid, path = best_pick
+            alloc_main.update(path)
+            cand_targets = [x for x in cand_targets if x not in alloc_main]
+            included.append({"name": nodes[cid].get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "顺路补强(目标树)"})
+
+    # 7. 规划升华树（严格 ≤ asc_budget）
+    alloc_asc: set[str] = {start_asc} if start_asc else set()
+    asc_included: list[dict[str, Any]] = []
+    asc_deferred: list[dict[str, Any]] = []
+    if start_asc and asc_budget > 0:
+        asc_list = list(ascendancy_targets or [])
+        if not asc_list and target_pob_ids:
+            # 默认优先补上目标升华大点
+            asc_list = [
+                str(nodes[nid].get("n") or "")
+                for nid in target_pob_ids
+                if nodes[nid].get("asc") == chosen_asc and nodes[nid].get("t") == "升华天赋" and nodes[nid].get("s")
+            ][:4]
+        for raw_a in asc_list:
+            aid = _resolve_node(raw_a, want_asc_pool=True)
+            if not aid:
+                continue
+            p_a = _shortest_path(alloc_asc, aid, "asc")
+            if p_a is None:
+                continue
+            spent_a = len(alloc_asc) - 1
+            if spent_a + len(p_a) <= asc_budget:
+                alloc_asc.update(p_a)
+                asc_included.append({"name": nodes[aid].get("n"), "added_points": len(p_a), "cum_asc_points": len(alloc_asc) - 1})
+            else:
+                asc_deferred.append({"name": nodes[aid].get("n"), "needed_asc_points": len(p_a), "reason": "留待后续升华试炼"})
+
+    # 8. 计算与用户国服当前角色的洗点差异
+    planned_main_no_start = alloc_main - {start_main}
+    kept = planned_main_no_start & my_main_ids
+    to_refund = my_main_ids - planned_main_no_start
+    to_add = planned_main_no_start - my_main_ids
+
+    refund_notables = [nodes[i].get("n") for i in to_refund if nodes[i].get("t") in ("核心天赋", "基石天赋")]
+    add_notables = [nodes[i].get("n") for i in to_add if nodes[i].get("t") in ("核心天赋", "基石天赋")]
+    kept_notables = [nodes[i].get("n") for i in kept if nodes[i].get("t") in ("核心天赋", "基石天赋")]
+
+    # 9. 落盘并推送到前端天赋树视图（✨ AI 现阶段方案）
+    all_plan_ids = sorted(planned_main_no_start) + sorted(alloc_asc - ({start_asc} if start_asc else set()))
+    spent_main_final = len(planned_main_no_start)
+    spent_asc_final = max(0, len(alloc_asc) - (1 if start_asc else 0))
+    label = (plan_title or "").strip() or f"AI现阶段方案 ({chosen_asc or chosen_cls} · {spent_main_final}/{budget_points}点)"
+    plan_payload = {
+        "kind": "ai_plan",
+        "class_name": chosen_cls,
+        "ascendancy": chosen_asc,
+        "node_ids": all_plan_ids,
+        "budget_points": budget_points,
+        "spent_main": spent_main_final,
+        "spent_asc": spent_asc_final,
+        "refund_count": len(to_refund),
+        "add_count": len(to_add),
+        "label": label,
+    }
+    try:
+        (base_dir / "last_ai_tree_plan.json").write_text(json.dumps(plan_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    with _EXT_LOCK:
+        _EXT_TREE_PLAN_SEQ += 1
+        _EXT_TREE_PLAN_LATEST = {"seq": _EXT_TREE_PLAN_SEQ, "ts": time.time(), **plan_payload}
+
+    return {
+        "ok": True,
+        "synced_to_tree_ui": True,
+        "plan_title": label,
+        "class": chosen_cls,
+        "ascendancy": chosen_asc,
+        "budget_points": budget_points,
+        "spent_main_points": spent_main_final,
+        "remaining_main_points": budget_points - spent_main_final,
+        "spent_asc_points": spent_asc_final,
+        "asc_budget": asc_budget,
+        "included_targets": included,
+        "deferred_targets": deferred,
+        "asc_included": asc_included,
+        "asc_deferred": asc_deferred,
+        "unresolved_names": unresolved,
+        "respec_diff_vs_my_character": {
+            "my_current_main_nodes": len(my_main_ids),
+            "kept_nodes_count": len(kept),
+            "refund_nodes_count": len(to_refund),
+            "add_nodes_count": len(to_add),
+            "kept_notables": kept_notables[:15],
+            "refund_notables": refund_notables[:15],
+            "add_notables": add_notables[:15],
+        } if my_main_ids else None,
+        "notice": f"已按严格预算 {spent_main_final}/{budget_points} 点生成连通方案（升华 {spent_asc_final}/{asc_budget} 点），并已自动同步绘制到右侧天赋树画布！",
     }
 
 
 def get_saved_tree_sync_payload() -> dict[str, Any]:
-    """返回本地最近导入的目标 BD 天赋树（target）与我的国服角色天赋树（mine），供前端一键同步/切换。"""
+    """返回本地 AI 现阶段方案（ai_plan）、目标满级树（target）与我的国服角色树（mine），供前端一键同步/切换。"""
     base_dir = Path(__file__).resolve().parent
+    ai_plan: dict[str, Any] | None = None
     target: dict[str, Any] | None = None
     mine: dict[str, Any] | None = None
+
+    ap_file = base_dir / "last_ai_tree_plan.json"
+    if ap_file.exists():
+        try:
+            d = json.loads(ap_file.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("node_ids"):
+                ai_plan = d
+        except Exception:
+            pass
 
     ts_file = base_dir / "last_tree_sync.json"
     if ts_file.exists():
@@ -1661,7 +2146,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
         except Exception:
             pass
 
-    return {"ok": True, "target": target, "mine": mine}
+    return {"ok": True, "ai_plan": ai_plan, "target": target, "mine": mine}
 
 
 _P2F_EXT_BRIDGE_SCRIPT = r"""
@@ -1671,6 +2156,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
   window.__P2F_EXT_BRIDGE_INSTALLED = true;
   let lastBoot = "";
   let lastId = 0;
+  let lastPlanSeq = 0;
 
   function loadConsumed(bootId) {
     try {
@@ -1819,20 +2305,23 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
 
   function injectTreeSyncButtons() {
     const tb = document.querySelector(".tree-toolbar");
-    if (!tb || document.getElementById("p2f-btn-sync-target")) return;
-    const mkBtn = (id, text, title, kind) => {
+    if (!tb || document.getElementById("p2f-btn-sync-aiplan")) return;
+    const mkBtn = (id, text, title, kind, accent) => {
       const b = document.createElement("button");
       b.id = id;
       b.className = "btn";
       b.textContent = text;
       b.title = title;
-      b.style.cssText = "border-color:#d4a64a66;color:#f0bd63;";
+      b.style.cssText = accent || "border-color:#d4a64a66;color:#f0bd63;";
       b.onclick = async () => {
         try {
           const r = await fetch("/api/ext_tree_sync", { cache: "no-store" }).then(x => x.json());
           const ts = r && r[kind];
           if (!ts || !ts.node_ids || !ts.node_ids.length) {
-            if (typeof treeToast === "function") treeToast(kind === "target" ? "暂无已导入的目标 BD 天赋树" : "暂无已同步的国服角色天赋节点（刷新一次国服角色即可）", true);
+            const emptyMsg = kind === "ai_plan"
+              ? "AI 尚未生成现阶段限预算天赋方案（让 P2F 对比分析我的角色后会自动生成）"
+              : (kind === "target" ? "暂无已导入的目标 BD 天赋树" : "暂无已同步的国服角色天赋节点");
+            if (typeof treeToast === "function") treeToast(emptyMsg, true);
             return;
           }
           await syncImportedPassiveTree(ts, true);
@@ -1840,8 +2329,9 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       };
       return b;
     };
-    tb.appendChild(mkBtn("p2f-btn-sync-target", "🎯 导入BD树", "一键清空旧加点并完整绘制最近导入的目标 BD 天赋树", "target"));
-    tb.appendChild(mkBtn("p2f-btn-sync-mine", "👤 我的国服树", "一键清空旧加点并完整绘制我的国服角色当前天赋树", "mine"));
+    tb.appendChild(mkBtn("p2f-btn-sync-aiplan", "✨ AI现阶段方案", "一键绘制专家按你当前等级/点数预算规划的现阶段可执行天赋树", "ai_plan", "border-color:#2ea04388;color:#7ee787;"));
+    tb.appendChild(mkBtn("p2f-btn-sync-mine", "👤 我的国服树", "一键查看我的国服角色当前已点天赋树", "mine", "border-color:#38bdf866;color:#7dd3fc;"));
+    tb.appendChild(mkBtn("p2f-btn-sync-target", "🎯 目标满级树", "一键参考导入的目标满级 BD 完整天赋树", "target", "border-color:#d4a64a66;color:#f0bd63;"));
   }
 
   function applyExtItem(item) {
@@ -1873,18 +2363,23 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
 
   async function pollInbox() {
     try {
-      const resp = await fetch("/api/ext_inbox?after=" + lastId, { cache: "no-store" });
+      const resp = await fetch("/api/ext_inbox?after=" + lastId + "&after_plan=" + lastPlanSeq, { cache: "no-store" });
       if (!resp.ok) return;
       const data = await resp.json();
       if (!data || !data.ok) return;
       if (data.boot_id && data.boot_id !== lastBoot) {
         lastBoot = data.boot_id;
         lastId = loadConsumed(lastBoot);
+        lastPlanSeq = parseInt(data.latest_plan_seq || "0", 10) || 0;
       }
       if (data.item && data.item.id > lastId) {
         lastId = data.item.id;
         saveConsumed(lastBoot, lastId);
         applyExtItem(data.item);
+      }
+      if (data.tree_plan && data.tree_plan.seq > lastPlanSeq) {
+        lastPlanSeq = data.tree_plan.seq;
+        syncImportedPassiveTree(data.tree_plan, false);
       }
     } catch (e) {}
   }
@@ -2040,6 +2535,7 @@ def install_into_p2f() -> None:
         (CALC_TOOL_NAME, CALC_TOOL_SCHEMA),
         (UPD_TOOL_NAME, UPD_TOOL_SCHEMA),
         (MY_CHAR_TOOL_NAME, MY_CHAR_TOOL_SCHEMA),
+        (PLAN_TREE_TOOL_NAME, PLAN_TREE_TOOL_SCHEMA),
     ):
         if not any(t.get("function", {}).get("name") == t_name for t in agent_demo.TOOLS):
             agent_demo.TOOLS.append(t_schema)
@@ -2050,9 +2546,12 @@ def install_into_p2f() -> None:
         (CALC_TOOL_NAME, CALC_TOOL_SCHEMA),
         (UPD_TOOL_NAME, UPD_TOOL_SCHEMA),
         (MY_CHAR_TOOL_NAME, MY_CHAR_TOOL_SCHEMA),
+        (PLAN_TREE_TOOL_NAME, PLAN_TREE_TOOL_SCHEMA),
     ):
         multi_agent.TOOLS_BY_NAME[t_name] = t_schema
         for ek, meta in multi_agent.EXPERT_META.items():
+            if t_name == PLAN_TREE_TOOL_NAME and ek != "passive":
+                continue
             if t_name not in meta["tools"]:
                 meta["tools"].append(t_name)
 
@@ -2082,6 +2581,18 @@ def install_into_p2f() -> None:
                     db,
                     share_url=str(a.get("share_url", "")),
                     refresh=bool(a.get("refresh", True)),
+                )
+                return json.dumps(res, ensure_ascii=False)
+            if name == PLAN_TREE_TOOL_NAME:
+                res = run_plan_passive_tree_for_budget(
+                    priority_targets=list(a.get("priority_targets") or []),
+                    budget_points=int(a.get("budget_points") or 0),
+                    ascendancy_targets=a.get("ascendancy_targets"),
+                    asc_budget=int(a.get("asc_budget") if a.get("asc_budget") is not None else 6),
+                    class_name=str(a.get("class_name") or ""),
+                    ascendancy=str(a.get("ascendancy") or ""),
+                    fill_from_target_pob=bool(a.get("fill_from_target_pob", True)),
+                    plan_title=str(a.get("plan_title") or ""),
                 )
                 return json.dumps(res, ensure_ascii=False)
             return orig_dispatch(db, name, args)
@@ -2186,10 +2697,23 @@ def install_into_p2f() -> None:
                     after_id = int((qs.get("after", ["0"])[0] or "0").strip())
                 except ValueError:
                     after_id = 0
+                try:
+                    after_plan = int((qs.get("after_plan", ["0"])[0] or "0").strip())
+                except ValueError:
+                    after_plan = 0
                 with _EXT_LOCK:
                     item = _EXT_LATEST if (_EXT_LATEST and _EXT_LATEST.get("id", 0) > after_id) else None
                     latest_id = _EXT_SEQ
-                _send_cors_json(handler_self, {"ok": True, "boot_id": _EXT_BOOT_ID, "latest_id": latest_id, "item": item})
+                    tree_plan = _EXT_TREE_PLAN_LATEST if (_EXT_TREE_PLAN_LATEST and _EXT_TREE_PLAN_LATEST.get("seq", 0) > after_plan) else None
+                    latest_plan_seq = _EXT_TREE_PLAN_SEQ
+                _send_cors_json(handler_self, {
+                    "ok": True,
+                    "boot_id": _EXT_BOOT_ID,
+                    "latest_id": latest_id,
+                    "item": item,
+                    "latest_plan_seq": latest_plan_seq,
+                    "tree_plan": tree_plan,
+                })
                 return
             if path_only in ("/", "/index.html"):
                 try:
