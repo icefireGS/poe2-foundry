@@ -1,6 +1,9 @@
 const P2F_BASE = "http://127.0.0.1:8765";
+const P2V_BASE = "http://127.0.0.1:8766";
+const CN_TRADE_URL = "https://poe.game.qq.com/trade2/search/poe2";
 
 const elStatus = document.getElementById("p2f-status");
+const elP2VStatus = document.getElementById("p2v-status");
 const elPageTitle = document.getElementById("page-title");
 const elQuestion = document.getElementById("question");
 const elPobOpt = document.getElementById("pob-opt");
@@ -8,6 +11,7 @@ const elNewChat = document.getElementById("opt-newchat");
 const elAutoSend = document.getElementById("opt-autosend");
 const elCompareMyChar = document.getElementById("opt-compare-mychar");
 const elBtn = document.getElementById("btn-send");
+const elBtnCookie = document.getElementById("btn-sync-cookie");
 const elMsg = document.getElementById("msg-box");
 
 let activeTab = null;
@@ -57,23 +61,47 @@ async function checkP2F() {
   return false;
 }
 
+async function checkP2V() {
+  try {
+    const resp = await fetch(`${P2V_BASE}/api/ping`, { cache: "no-store" });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && data.ok) {
+        elP2VStatus.textContent = "● P2V 已连接";
+        elP2VStatus.className = "status ok";
+        return true;
+      }
+    }
+  } catch (e) {}
+  elP2VStatus.textContent = "○ P2V 未启动";
+  elP2VStatus.className = "status err";
+  return false;
+}
+
 async function initPopup() {
   loadPrefs();
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   activeTab = tab || null;
   if (activeTab) {
-    const isWeGame = /wegame\.com\.cn\/helper\/poe2\/.*#\/share\//i.test(activeTab.url || "");
+    const u = activeTab.url || "";
+    const isWeGame = /wegame\.com\.cn\/helper\/poe2\/.*#\/share\//i.test(u);
+    const isCnTrade = /poe\.game\.qq\.com/i.test(u);
     elPageTitle.textContent = isWeGame
       ? "WeGame 国服角色页（将自动同步为我的角色）"
-      : (activeTab.title || activeTab.url || "当前页面");
-    elPageTitle.title = activeTab.url || "";
+      : isCnTrade
+        ? "国服 PoE2 官网市集（可直接点下方绿色按钮同步 Cookie）"
+        : (activeTab.title || u || "当前页面");
+    elPageTitle.title = u;
     if (isWeGame) {
       elBtn.textContent = "⚡ 同步我的国服角色到 P2F 并体检优化";
+    }
+    if (isCnTrade && elBtnCookie) {
+      elBtnCookie.classList.add("highlight");
     }
   } else {
     elPageTitle.textContent = "未找到活动标签页";
   }
-  await checkP2F();
+  await Promise.all([checkP2F(), checkP2V()]);
 }
 
 /**
@@ -298,5 +326,94 @@ elBtn.addEventListener("click", async () => {
     elBtn.disabled = false;
   }
 });
+
+async function readCnTradeCookieHeader() {
+  if (!chrome.cookies || !chrome.cookies.getAll) {
+    throw new Error("当前扩展缺少 cookies 权限，请先在浏览器扩展管理页点一次「重新加载(刷新)」按钮。");
+  }
+  const [urlCookies, hostCookies] = await Promise.all([
+    chrome.cookies.getAll({ url: CN_TRADE_URL }),
+    chrome.cookies.getAll({ domain: "poe.game.qq.com" }),
+  ]);
+  const byName = new Map();
+  // 先放泛域 cookie，再用精确主机 cookie 覆盖同名项，避免取到旧值
+  for (const c of [...urlCookies, ...hostCookies]) {
+    if (!c || !c.name || !c.value) continue;
+    const isExact = (c.domain || "").replace(/^\./, "").toLowerCase() === "poe.game.qq.com";
+    const prev = byName.get(c.name);
+    if (!prev || isExact) {
+      byName.set(c.name, c.value);
+    }
+  }
+  const names = Array.from(byName.keys());
+  const hasSess = byName.has("POESESSID");
+  const header = names.map((k) => `${k}=${byName.get(k)}`).join("; ");
+  return { header, count: names.length, hasSess };
+}
+
+if (elBtnCookie) {
+  elBtnCookie.addEventListener("click", async () => {
+    elBtnCookie.disabled = true;
+    showMsg("info", "正在读取浏览器中的国服官网市集 Cookie…");
+    try {
+      const { header, count, hasSess } = await readCnTradeCookieHeader();
+      if (!header || !hasSess) {
+        showMsg(
+          "err",
+          "未检测到国服市集登录态（缺少 POESESSID）。已为你打开国服官网市集页，请用 QQ/微信扫码登录成功后再点一次此按钮！"
+        );
+        await chrome.tabs.create({ url: CN_TRADE_URL });
+        elBtnCookie.disabled = false;
+        return;
+      }
+
+      const p2vUp = await checkP2V();
+      if (!p2vUp) {
+        showMsg(
+          "err",
+          "已读到有效 Cookie（含 POESESSID），但本地 P2V (127.0.0.1:8766) 未启动。请先双击桌面「PoE2 Vault 鉴宝阁」后再点此按钮。"
+        );
+        elBtnCookie.disabled = false;
+        return;
+      }
+
+      showMsg("info", `已读取 ${count} 项 Cookie（含 POESESSID），正在同步到 P2V & P2F…`);
+      const saveResp = await fetch(`${P2V_BASE}/api/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ poe_cn: { cookie: header } }),
+      });
+      const saveData = await saveResp.json();
+      if (!saveResp.ok || !saveData.ok) {
+        throw new Error((saveData && saveData.error) || `保存失败 HTTP ${saveResp.status}`);
+      }
+
+      showMsg("info", "Cookie 已写入，正在实测国服市集登录态是否有效…");
+      const testResp = await fetch(`${P2V_BASE}/api/test_trade`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const testData = await testResp.json();
+      if (testData && testData.ok && testData.auth_ok) {
+        showMsg(
+          "ok",
+          `✅ 同步并校验通过！（${count} 项 Cookie 已写入 P2V & P2F）${testData.message || ""}`
+        );
+      } else if (testData && testData.ok && testData.auth_ok === false) {
+        showMsg(
+          "err",
+          `⚠️ Cookie 已同步，但国服返回登录态已失效：${testData.message || ""} 请在官网市集重新扫码登录后再同步一次。`
+        );
+      } else {
+        showMsg("ok", `✅ Cookie 已写入 P2V & P2F（${count} 项）。${(testData && testData.message) || ""}`);
+      }
+    } catch (err) {
+      showMsg("err", "同步失败：" + (err && err.message ? err.message : String(err)));
+    } finally {
+      elBtnCookie.disabled = false;
+    }
+  });
+}
 
 initPopup();

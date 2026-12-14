@@ -1,19 +1,24 @@
 {
   "manifest_version": 3,
-  "name": "P2F 构筑一键助手 (PoE2 Foundry)",
-  "version": "1.0.0",
-  "description": "将当前浏览的 poe.ninja 等 PoE2 构筑网页前端数据一键发送到本地 PoE2 Foundry 进行中文深度拆解",
+  "name": "P2F & P2V 构筑/市集一键助手",
+  "version": "1.1.0",
+  "description": "一键发送 poe.ninja / WeGame 角色数据到 PoE2 Foundry，并支持一键自动同步国服市集 Cookie 到 P2V / P2F",
   "permissions": [
     "activeTab",
     "scripting",
-    "tabs"
+    "tabs",
+    "cookies"
   ],
   "host_permissions": [
     "http://127.0.0.1:8765/*",
-    "http://localhost:8765/*"
+    "http://localhost:8765/*",
+    "http://127.0.0.1:8766/*",
+    "http://localhost:8766/*",
+    "https://poe.game.qq.com/*",
+    "https://*.game.qq.com/*"
   ],
   "action": {
-    "default_title": "一键发送当前 BD 到 PoE2 Foundry",
+    "default_title": "一键发送 BD 到 P2F / 同步国服市集 Cookie",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
