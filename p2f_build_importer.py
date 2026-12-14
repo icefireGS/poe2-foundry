@@ -153,7 +153,7 @@ PLAN_TREE_TOOL_SCHEMA: dict[str, Any] = {
                 },
                 "asc_budget": {
                     "type": "integer",
-                    "description": "可选：当前阶段升华点数上限（如 4 / 6 / 8，默认 6）",
+                    "description": "可选：当前阶段真实升华点数上限（如 4 / 6 / 8，默认 8）",
                 },
                 "class_name": {
                     "type": "string",
@@ -1742,7 +1742,7 @@ def run_plan_passive_tree_for_budget(
     priority_targets: list[str],
     budget_points: int = 0,
     ascendancy_targets: list[str] | None = None,
-    asc_budget: int = 6,
+    asc_budget: int = 8,
     class_name: str = "",
     ascendancy: str = "",
     fill_from_target_pob: bool = True,
@@ -2619,7 +2619,7 @@ def install_into_p2f() -> None:
                     priority_targets=list(a.get("priority_targets") or []),
                     budget_points=int(a.get("budget_points") or 0),
                     ascendancy_targets=a.get("ascendancy_targets"),
-                    asc_budget=int(a.get("asc_budget") if a.get("asc_budget") is not None else 6),
+                    asc_budget=int(a.get("asc_budget") if a.get("asc_budget") is not None else 8),
                     class_name=str(a.get("class_name") or ""),
                     ascendancy=str(a.get("ascendancy") or ""),
                     fill_from_target_pob=bool(a.get("fill_from_target_pob", True)),
