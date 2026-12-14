@@ -30,6 +30,10 @@ POB2_DIR = Path(r"C:\Users\11969\.gemini\antigravity\scratch\pob2")
 P2F_DIR = Path(__file__).resolve().parent
 GITHUB_REPO = "PathOfBuildingCommunity/PathOfBuilding-PoE2"
 
+_POB2_INDEX_CACHE: dict[str, Any] | None = None
+_BASE_CN_TO_EN_CACHE: dict[str, str] | None = None
+_SKILL_CN_TO_EN_CACHE: dict[str, str] | None = None
+
 STAT_KEYS = [
     "TotalDPS", "CombinedDPS", "FullDPS", "TotalDotDPS", "IgniteDPS", "BleedDPS", "PoisonDPS",
     "AverageDamage", "Speed", "CritChance", "CritMultiplier", "HitChance",
@@ -186,6 +190,397 @@ def check_pob2_update(apply: bool = False) -> dict[str, Any]:
         return result
 
 
+def get_pob2_gem_and_skill_index() -> dict[str, Any]:
+    """解析本地 PoB2 Data/Gems.lua 与 Data/Skills/*.lua，建立 1.0 技能/宝石精确映射与官方机制描述缓存。"""
+    global _POB2_INDEX_CACHE
+    if _POB2_INDEX_CACHE is not None:
+        return _POB2_INDEX_CACHE
+
+    gems_by_name: dict[str, dict[str, str]] = {}
+    skills_by_name: dict[str, dict[str, Any]] = {}
+
+    gems_lua = POB2_DIR / "Data" / "Gems.lua"
+    if gems_lua.exists():
+        try:
+            txt = gems_lua.read_text(encoding="utf-8", errors="ignore")
+            for m in re.finditer(r'\["([^"]+)"\]\s*=\s*\{([^}]+(?:\{[^}]*\}[^}]*)*)\}', txt):
+                gid, body = m.group(1), m.group(2)
+                nm = re.search(r'name\s*=\s*"([^"]+)"', body)
+                ge = re.search(r'grantedEffectId\s*=\s*"([^"]+)"', body)
+                vid = re.search(r'variantId\s*=\s*"([^"]+)"', body)
+                if nm and ge:
+                    rec = {
+                        "name": nm.group(1),
+                        "gemId": gid,
+                        "skillId": ge.group(1),
+                        "variantId": vid.group(1) if vid else "",
+                    }
+                    k = nm.group(1).strip().lower()
+                    gems_by_name.setdefault(k, rec)
+                    if k.endswith(" support"):
+                        gems_by_name.setdefault(k[:-8].strip(), rec)
+        except Exception:
+            pass
+
+    skills_dir = POB2_DIR / "Data" / "Skills"
+    if skills_dir.exists():
+        for lua_f in skills_dir.glob("*.lua"):
+            if lua_f.name.lower() in ("skillassets.lua", "sup_int.lua", "sup_str.lua", "sup_dex.lua"):
+                continue
+            try:
+                txt = lua_f.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'skills\["([^"]+)"\]\s*=\s*\{', txt):
+                    sid = m.group(1)
+                    chunk = txt[m.start() : m.start() + 900]
+                    nm = re.search(r'name\s*=\s*"([^"]+)"', chunk)
+                    desc = re.search(r'description\s*=\s*"([^"]*)"', chunk)
+                    if not nm:
+                        continue
+                    sname = nm.group(1).strip()
+                    wtypes = re.findall(r'\["([^"]+)"\]\s*=\s*true', chunk[chunk.find("weaponTypes"):] if "weaponTypes" in chunk else "")
+                    rec = {
+                        "skillId": sid,
+                        "name": sname,
+                        "description": (desc.group(1).strip() if desc else ""),
+                        "is_attack": "SkillType.Attack" in chunk,
+                        "is_spell": "SkillType.Spell" in chunk,
+                        "is_damage": ("SkillType.Damage" in chunk or "SkillType.Hit" in chunk or "SkillType.Attack" in chunk),
+                        "weapon_types": wtypes[:6],
+                    }
+                    k = sname.lower()
+                    if k not in skills_by_name or sid.endswith("Player"):
+                        skills_by_name[k] = rec
+            except Exception:
+                pass
+
+    _POB2_INDEX_CACHE = {"gems": gems_by_name, "skills": skills_by_name}
+    return _POB2_INDEX_CACHE
+
+
+def _load_base_cn_to_en() -> dict[str, str]:
+    global _BASE_CN_TO_EN_CACHE
+    if _BASE_CN_TO_EN_CACHE is not None:
+        return _BASE_CN_TO_EN_CACHE
+    mp: dict[str, str] = {}
+    bp = P2F_DIR / "output" / "bases" / "poe2_bases.jsonl"
+    if bp.exists():
+        try:
+            for ln in bp.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                b = json.loads(ln)
+                cn = str(b.get("name") or "").strip()
+                en = str(b.get("name_en") or "").strip()
+                if cn and en:
+                    mp[cn] = en
+        except Exception:
+            pass
+    _BASE_CN_TO_EN_CACHE = mp
+    return mp
+
+
+def _load_skill_cn_to_en() -> dict[str, str]:
+    global _SKILL_CN_TO_EN_CACHE
+    if _SKILL_CN_TO_EN_CACHE is not None:
+        return _SKILL_CN_TO_EN_CACHE
+    mp: dict[str, str] = {
+        "地狱步伐": "Infernal Step",
+        "炼狱步": "Infernal Step",
+        "剔骨": "Eviscerate",
+        "回响打击": "Echoing Strikes",
+        "闪现打击": "Flicker Strike",
+        "熔炉之铸": "Forge of the Molten One",
+        "竞技场之血": "Blood of the Arena",
+    }
+    sp = P2F_DIR / "output" / "skills" / "poe2_skills.jsonl"
+    if sp.exists():
+        try:
+            for ln in sp.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                s = json.loads(ln)
+                cn = str(s.get("name") or "").strip()
+                en = str(s.get("english_name") or "").strip()
+                if cn and en:
+                    mp[cn] = en
+        except Exception:
+            pass
+    _SKILL_CN_TO_EN_CACHE = mp
+    return mp
+
+
+def _cn_mod_to_pob_en(mod_text: str) -> str | None:
+    """将 P2F 1.0 图鉴里的中文暗金词缀转换为 PoB2 可直接计算的英文标准词缀。"""
+    s = str(mod_text or "").strip()
+    if not s:
+        return None
+    # 已经是英文则直接保留
+    if re.search(r"[A-Za-z]{4,}", s) and not re.search(r"[\u4e00-\u9fff]", s):
+        return s
+
+    # 取区间均值，如 (20—30) -> 25
+    def _mid(txt: str) -> str:
+        return re.sub(
+            r"\((\d+(?:\.\d+)?)\s*[—\-~]\s*(\d+(?:\.\d+)?)\)",
+            lambda m: str(int(round((float(m.group(1)) + float(m.group(2))) / 2.0))),
+            txt,
+        )
+
+    s = _mid(s)
+    if "没有物理伤害" in s:
+        return "Deals no Physical Damage"
+    if "总是点燃满生命" in s:
+        return "Always Ignite Full Life Enemies on Hit"
+
+    # 附加 X - Y 基础火焰/冰霜/闪电/物理/混沌伤害
+    m = re.search(r"附加\s*(\d+)\s*[-—~到至]\s*(\d+)\s*(?:点)?(?:基础)?(火焰|冰霜|闪电|物理|混沌)伤害", s)
+    if m:
+        em = {"火焰": "Fire", "冰霜": "Cold", "闪电": "Lightning", "物理": "Physical", "混沌": "Chaos"}[m.group(3)]
+        return f"Adds {m.group(1)} to {m.group(2)} {em} Damage"
+
+    m = re.search(r"攻击速度提高\s*(\d+(?:\.\d+)?)%", s)
+    if m:
+        return f"{m.group(1)}% increased Attack Speed"
+
+    m = re.search(r"物理伤害提高\s*(\d+(?:\.\d+)?)%", s)
+    if m:
+        return f"{m.group(1)}% increased Physical Damage"
+
+    m = re.search(r"元素伤害提高\s*(\d+(?:\.\d+)?)%", s)
+    if m:
+        return f"{m.group(1)}% increased Elemental Damage"
+
+    m = re.search(r"火焰伤害提高\s*(\d+(?:\.\d+)?)%", s)
+    if m:
+        return f"{m.group(1)}% increased Fire Damage"
+
+    m = re.search(r"暴击率提高\s*(\d+(?:\.\d+)?)%", s)
+    if m:
+        return f"{m.group(1)}% increased Critical Hit Chance"
+
+    m = re.search(r"\+?(\d+)\s*生命上限|生命上限\s*\+(\d+)", s)
+    if m:
+        v = m.group(1) or m.group(2)
+        return f"+{v} to maximum Life"
+
+    m = re.search(r"(火焰|冰霜|闪电|混沌)抗性\s*\+(\d+)%", s)
+    if m:
+        em = {"火焰": "Fire", "冰霜": "Cold", "闪电": "Lightning", "混沌": "Chaos"}[m.group(1)]
+        return f"+{m.group(2)}% to {em} Resistance"
+
+    m = re.search(r"(?:所有|全)元素抗性\s*\+(\d+)%", s)
+    if m:
+        return f"+{m.group(1)}% to all Elemental Resistances"
+
+    m = re.search(r"获得技能[:：]\s*等级\s*(\d+)\s*(.+)", s)
+    if m:
+        sk_cn = m.group(2).strip()
+        sk_en = _load_skill_cn_to_en().get(sk_cn, sk_cn)
+        return f"Grants Skill: Level {m.group(1)} {sk_en}"
+
+    return None
+
+
+def patch_pob_xml_with_frontend(
+    xml_text: str,
+    fe_skill_groups: list[dict[str, Any]] | None = None,
+    fe_uniques: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[str]]:
+    """
+    自动修补 poe.ninja 导出的残缺 1.0 PoB XML：
+    1) 若 Weapon 1 缺失且前端识别到了暗金武器（如欧罗的贡品 Oro's Sacrifice），自动用 PoB2 英文基底与词缀注入 <Item> 并装备到 Weapon 1；
+    2) 若前端提取的技能组比 PoB XML 完整（补回了 1.0 新技能如 Eviscerate/Infernal Step），按 1-to-1 顺序同步到 <Skills>/<SkillSet>，
+       确保 Markdown 的「技能组 N」与 PoB2 的 mainSocketGroup=N 严格一一对应！
+    """
+    notes: list[str] = []
+    if not xml_text or "<PathOfBuilding" not in xml_text:
+        return xml_text, notes
+
+    root = ET.fromstring(xml_text)
+    idx = get_pob2_gem_and_skill_index()
+    gems_idx = idx["gems"]
+    base_cn_en = _load_base_cn_to_en()
+
+    # 1. 补全缺失的主武器暗金（如 Weapon 1 itemId=0）
+    items_el = root.find("Items")
+    if items_el is not None and fe_uniques:
+        existing_txt = "\n".join((it.text or "") for it in items_el.findall("Item")).lower()
+        item_sets = items_el.findall("ItemSet") or [items_el]
+        w1_filled = False
+        for iset in item_sets:
+            for sl in iset.findall("Slot"):
+                if sl.attrib.get("name") == "Weapon 1" and sl.attrib.get("itemId", "0") != "0":
+                    w1_filled = True
+                    break
+
+        if not w1_filled:
+            max_id = max((int(it.attrib.get("id", "0")) for it in items_el.findall("Item") if str(it.attrib.get("id", "")).isdigit()), default=0)
+            for u in fe_uniques:
+                item_cls = str(u.get("item_class") or "")
+                is_weapon = any(k in item_cls for k in ("剑", "斧", "锤", "弓", "弩", "矛", "杖", "爪", "匕", "武器", "权杖", "细剑"))
+                if not is_weapon:
+                    continue
+                en_name = str(u.get("english_name") or "").strip()
+                cn_name = str(u.get("name") or "").strip()
+                if en_name and en_name.lower() in existing_txt:
+                    continue
+                cn_base = str(u.get("base_type") or "").strip()
+                en_base = base_cn_en.get(cn_base, "")
+                if not en_base:
+                    # 针对双手剑等给出安全兜底基底
+                    if "双手剑" in item_cls:
+                        en_base = "Twilight Longsword"
+                    elif "单手剑" in item_cls:
+                        en_base = "Shortsword"
+                    else:
+                        continue
+                en_mods: list[str] = []
+                for m in (u.get("explicit_mods") or []):
+                    conv = _cn_mod_to_pob_en(m)
+                    if conv:
+                        en_mods.append(conv)
+                if not en_mods:
+                    continue
+                max_id += 1
+                new_id = str(max_id)
+                is_2h = "双手" in item_cls
+                item_lines = [
+                    "",
+                    "Rarity: UNIQUE",
+                    en_name or cn_name,
+                    en_base,
+                    "Quality: 20",
+                    "Sockets: S S" if is_2h else "Sockets: S",
+                    "Implicits: 0",
+                    *en_mods,
+                    "",
+                ]
+                new_el = ET.SubElement(items_el, "Item", {"id": new_id})
+                new_el.text = "\n".join(item_lines)
+                for iset in item_sets:
+                    w1_el = None
+                    for sl in iset.findall("Slot"):
+                        if sl.attrib.get("name") == "Weapon 1":
+                            w1_el = sl
+                            break
+                    if w1_el is None:
+                        ET.SubElement(iset, "Slot", {"name": "Weapon 1", "itemId": new_id})
+                    else:
+                        w1_el.set("itemId", new_id)
+                notes.append(f"已自动向 PoB2 XML 补全主武器 Weapon 1: {en_name or cn_name} ({en_base})")
+                break
+
+    # 2. 用前端完整技能组同步补全 PoB2 <Skills>/<SkillSet>（保持组序号 1-to-1 对齐）
+    skills_el = root.find("Skills")
+    if skills_el is not None and fe_skill_groups:
+        sset = skills_el.find("SkillSet")
+        container = sset if sset is not None else skills_el
+        old_skills = list(container.findall("Skill"))
+        if len(fe_skill_groups) > len(old_skills):
+            # 备份旧组用于保留找不到 Gems.lua 条目的特殊宝石
+            old_by_first: dict[str, ET.Element] = {}
+            for osg in old_skills:
+                og = osg.find("Gem")
+                if og is not None:
+                    nm0 = (og.attrib.get("nameSpec") or "").strip().lower()
+                    if nm0:
+                        old_by_first[nm0] = osg
+                container.remove(osg)
+
+            patched_cnt = 0
+            for fsg in fe_skill_groups:
+                gems_in = fsg.get("gems") or []
+                first_raw = str((gems_in[0].get("raw_name") if gems_in else "") or "").strip().lower()
+                sg_el = ET.SubElement(
+                    container,
+                    "Skill",
+                    {
+                        "enabled": "true" if fsg.get("enabled", True) else "false",
+                        "mainActiveSkill": "1",
+                        "mainActiveSkillCalcs": "1",
+                        "includeInFullDPS": "nil",
+                    },
+                )
+                added_any = False
+                for g in gems_in:
+                    raw_nm = str(g.get("raw_name") or "").strip()
+                    if not raw_nm:
+                        # 从 "剔骨 (Eviscerate)" 括号提取英文名
+                        m_en = re.search(r"\(([A-Za-z0-9'\- ]+)\)", str(g.get("name") or ""))
+                        raw_nm = m_en.group(1).strip() if m_en else str(g.get("name") or "").strip()
+                    raw_nm = re.sub(r"\s*\(trigger\)\s*", "", raw_nm, flags=re.IGNORECASE).strip()
+                    hit = gems_idx.get(raw_nm.lower())
+                    if not hit and raw_nm.lower().endswith(" support"):
+                        hit = gems_idx.get(raw_nm.lower()[:-8].strip())
+                    if hit:
+                        lv = str(g.get("level") or "").strip()
+                        if not lv.isdigit():
+                            lv = "20" if added_any is False else "1"
+                        q = str(g.get("quality") or "0").strip()
+                        if not q.isdigit():
+                            q = "0"
+                        ET.SubElement(
+                            sg_el,
+                            "Gem",
+                            {
+                                "nameSpec": hit["name"],
+                                "gemId": hit["gemId"],
+                                "skillId": hit["skillId"],
+                                "variantId": hit["variantId"],
+                                "level": lv,
+                                "quality": q,
+                                "enabled": "true" if g.get("enabled", True) else "false",
+                                "enableGlobal1": "true",
+                                "enableGlobal2": "true",
+                                "count": "1",
+                            },
+                        )
+                        added_any = True
+                # 若整个组都没在 Gems.lua 命中且旧 PoB 里有对应组，回退保留旧宝石
+                if not added_any and first_raw in old_by_first:
+                    for og in old_by_first[first_raw].findall("Gem"):
+                        sg_el.append(og)
+                        added_any = True
+                if added_any:
+                    patched_cnt += 1
+            notes.append(f"已同步补全 {patched_cnt}/{len(fe_skill_groups)} 组前端 1.0 技能到 PoB2 计算引擎（组号与档案 1-to-1 对齐）")
+
+    return ET.tostring(root, encoding="unicode"), notes
+
+
+def resolve_skill_group_index(xml_text: str, skill_name: str) -> int | None:
+    """根据中/英文技能名在 PoB XML 的 SkillSet 中精准定位对应的 mainSocketGroup（1-based）。"""
+    q = str(skill_name or "").strip()
+    if not q or "<PathOfBuilding" not in xml_text:
+        return None
+    cn_map = _load_skill_cn_to_en()
+    targets = {q.lower()}
+    if q in cn_map:
+        targets.add(cn_map[q].lower())
+    for k_cn, v_en in cn_map.items():
+        if k_cn and k_cn in q:
+            targets.add(v_en.lower())
+    try:
+        root = ET.fromstring(xml_text)
+        skills_el = root.find("Skills")
+        if skills_el is None:
+            return None
+        container = skills_el.find("SkillSet")
+        if container is None:
+            container = skills_el
+        for idx, sg in enumerate(container.findall("Skill"), 1):
+            g0 = sg.find("Gem")
+            if g0 is None:
+                continue
+            ns = (g0.attrib.get("nameSpec") or "").strip().lower()
+            sid = (g0.attrib.get("skillId") or "").strip().lower()
+            if ns in targets or any(t in ns or (len(t) >= 4 and t in sid) for t in targets):
+                return idx
+    except Exception:
+        return None
+    return None
+
+
 def _inject_xml_tweaks(xml_text: str, custom_mods: str = "", main_skill_group: int | None = None) -> str:
     """在 PoB XML 中安全注入自定义词条 (<CustomModifierBlock>) 或切换主技能组，用于 What-If 模拟计算。"""
     root = ET.fromstring(xml_text)
@@ -216,6 +611,7 @@ def _inject_xml_tweaks(xml_text: str, custom_mods: str = "", main_skill_group: i
 def _run_lua_calc_in_process(
     xml_base_path: str,
     xml_mod_path: str | None = None,
+    pin_group: bool = False,
 ) -> dict[str, Any]:
     """在当前子进程中加载 PoB2 的 x64 lua51.dll 执行无头计算（隔离在独立子进程中，绝不影响 P2F 主服务）。"""
     t0 = time.time()
@@ -243,6 +639,7 @@ def _run_lua_calc_in_process(
 
     keys_lua = ", ".join(f'"{k}"' for k in STAT_KEYS)
     mod_path_lua = json.dumps(xml_mod_path) if xml_mod_path else "nil"
+    pin_lua = "true" if pin_group else "false"
     lua_code = f"""
 arg = {{}}
 package.path = "./lua/?.lua;./lua/?/init.lua;./?.lua;" .. package.path
@@ -268,6 +665,7 @@ if __mainObject__.promptMsg then
 end
 
 local STAT_KEYS = {{{keys_lua}}}
+local PIN_GROUP = {pin_lua}
 local function read_xml(p)
     local f = assert(io.open(p, "rb"))
     local s = f:read("*a")
@@ -281,12 +679,7 @@ local function json_escape(s)
     return '"' .. s .. '"'
 end
 
-local function calc_file(p)
-    local xml = read_xml(p)
-    __mainObject__.main:SetMode("BUILD", false, "P2FCalc", xml)
-    runCallback("OnFrame")
-    runCallback("OnFrame")
-    local build = __mainObject__.main.modes["BUILD"]
+local function extract_snapshot(build)
     local out = (build and build.calcsTab and build.calcsTab.mainOutput) or {{}}
     local parts = {{}}
     for _, k in ipairs(STAT_KEYS) do
@@ -302,13 +695,76 @@ local function calc_file(p)
             mainName = ms.activeEffect.grantedEffect.name or ""
         end
     end
-    return '{{"main_skill": ' .. json_escape(mainName) .. ', "stats": {{' .. table.concat(parts, ", ") .. '}}}}'
+    local tdps = (type(out.TotalDPS) == "number" and out.TotalDPS == out.TotalDPS) and out.TotalDPS or 0
+    local cdps = (type(out.CombinedDPS) == "number" and out.CombinedDPS == out.CombinedDPS) and out.CombinedDPS or 0
+    local idps = (type(out.IgniteDPS) == "number" and out.IgniteDPS == out.IgniteDPS) and out.IgniteDPS or 0
+    local ddps = (type(out.TotalDotDPS) == "number" and out.TotalDotDPS == out.TotalDotDPS) and out.TotalDotDPS or 0
+    local avg = (type(out.AverageDamage) == "number" and out.AverageDamage == out.AverageDamage) and out.AverageDamage or 0
+    local spd = (type(out.Speed) == "number" and out.Speed == out.Speed) and out.Speed or 0
+    local mcost = (type(out.ManaCost) == "number" and out.ManaCost == out.ManaCost) and out.ManaCost or 0
+    return mainName, '{{' .. table.concat(parts, ", ") .. '}}', tdps, cdps, idps, ddps, avg, spd, mcost
 end
 
-local base_json = calc_file({json.dumps(xml_base_path)})
+local function calc_file(p, sweep_all)
+    local xml = read_xml(p)
+    __mainObject__.main:SetMode("BUILD", false, "P2FCalc", xml)
+    runCallback("OnFrame")
+    runCallback("OnFrame")
+    local build = __mainObject__.main.modes["BUILD"]
+    local initGrp = (build and build.mainSocketGroup) or 1
+    local mainName, statsJson, tdps0, cdps0 = extract_snapshot(build)
+    local chosenGrp = initGrp
+
+    local allParts = {{}}
+    local bestGrp = initGrp
+    local bestScore = math.max(tdps0, cdps0)
+    local bestName = mainName
+    local bestStats = statsJson
+
+    if sweep_all and build and build.skillsTab and build.skillsTab.socketGroupList then
+        local sgList = build.skillsTab.socketGroupList
+        local maxSweep = math.min(#sgList, 14)
+        for idx = 1, maxSweep do
+            local sg = sgList[idx]
+            if sg and sg.enabled and sg.gemList and #sg.gemList > 0 then
+                build.mainSocketGroup = idx
+                build.buildFlag = true
+                runCallback("OnFrame")
+                local gn, gs, td, cd, ig, dd, av, sp, mc = extract_snapshot(build)
+                local sc = math.max(td, cd, dd)
+                if sc > 1 or #sg.gemList >= 4 then
+                    table.insert(allParts, string.format(
+                        '{{"group": %d, "name": %s, "gems_count": %d, "TotalDPS": %.6g, "CombinedDPS": %.6g, "IgniteDPS": %.6g, "TotalDotDPS": %.6g, "AverageDamage": %.6g, "Speed": %.4g, "ManaCost": %.4g}}',
+                        idx, json_escape(gn), #sg.gemList, td, cd, ig, dd, av, sp, mc
+                    ))
+                end
+                if (not PIN_GROUP) and sc > bestScore then
+                    bestScore = sc
+                    bestGrp = idx
+                    bestName = gn
+                    bestStats = gs
+                end
+            end
+        end
+        -- 若未固定技能组且默认组 DPS=0，自动切到最高 DPS 技能组
+        if (not PIN_GROUP) and math.max(tdps0, cdps0) < 1 and bestScore > 1 then
+            chosenGrp = bestGrp
+            mainName = bestName
+            statsJson = bestStats
+        elseif initGrp ~= build.mainSocketGroup then
+            build.mainSocketGroup = initGrp
+            build.buildFlag = true
+            runCallback("OnFrame")
+        end
+    end
+
+    return '{{"main_skill": ' .. json_escape(mainName) .. ', "main_skill_group": ' .. tostring(chosenGrp) .. ', "stats": ' .. statsJson .. ', "all_skills_dps": [' .. table.concat(allParts, ", ") .. ']}}'
+end
+
+local base_json = calc_file({json.dumps(xml_base_path)}, true)
 local mod_path = {mod_path_lua}
 if mod_path then
-    local mod_json = calc_file(mod_path)
+    local mod_json = calc_file(mod_path, false)
     return '{{"base": ' .. base_json .. ', "modified": ' .. mod_json .. '}}'
 else
     return '{{"base": ' .. base_json .. '}}'
@@ -339,7 +795,9 @@ end
         "pob_version": get_local_pob2_version(),
         "elapsed_sec": round(time.time() - t0, 2),
         "main_skill": parsed["base"].get("main_skill", ""),
+        "main_skill_group": parsed["base"].get("main_skill_group"),
         "stats": parsed["base"].get("stats", {}),
+        "all_skills_dps": parsed["base"].get("all_skills_dps", []),
     }
     if "modified" in parsed:
         b_st = out["stats"]
@@ -363,21 +821,29 @@ def calculate_pob_xml_isolated(
     xml_text: str,
     custom_mods: str = "",
     main_skill_group: int | None = None,
+    skill_name: str = "",
     timeout_sec: int = 30,
 ) -> dict[str, Any]:
     """通过隔离的 Python 子进程运行 PoB2 无头计算，确保绝对不崩溃且不阻塞主服务。"""
     if not (POB2_DIR / "lua51.dll").exists():
         return {"ok": False, "error": f"本地 PoB2 未安装: {POB2_DIR}"}
 
+    resolved_group = main_skill_group
+    if resolved_group is None and skill_name and skill_name.strip():
+        resolved_group = resolve_skill_group_index(xml_text, skill_name.strip())
+    pin_group = resolved_group is not None
+
     with tempfile.TemporaryDirectory(prefix="p2f_pob_") as td:
         td_p = Path(td)
-        base_xml = _inject_xml_tweaks(xml_text, custom_mods="", main_skill_group=main_skill_group)
+        base_xml = _inject_xml_tweaks(xml_text, custom_mods="", main_skill_group=resolved_group)
         base_file = td_p / "base.xml"
         base_file.write_text(base_xml, encoding="utf-8")
 
         args = [sys.executable, str(Path(__file__).resolve()), "--worker", "--xml", str(base_file)]
+        if pin_group:
+            args.append("--pin-group")
         if custom_mods and custom_mods.strip():
-            mod_xml = _inject_xml_tweaks(xml_text, custom_mods=custom_mods, main_skill_group=main_skill_group)
+            mod_xml = _inject_xml_tweaks(xml_text, custom_mods=custom_mods, main_skill_group=resolved_group)
             mod_file = td_p / "mod.xml"
             mod_file.write_text(mod_xml, encoding="utf-8")
             args.extend(["--mod-xml", str(mod_file)])
@@ -419,6 +885,7 @@ def main() -> None:
     parser.add_argument("--worker", action="store_true", help="Internal worker mode")
     parser.add_argument("--xml", help="Path to base PoB XML")
     parser.add_argument("--mod-xml", help="Optional path to modified What-If PoB XML")
+    parser.add_argument("--pin-group", action="store_true", help="Keep specified mainSocketGroup pinned")
     parser.add_argument("--check-update", action="store_true", help="Check GitHub for PoB2 updates")
     parser.add_argument("--update", action="store_true", help="Apply incremental PoB2 update")
     args = parser.parse_args()
@@ -429,7 +896,7 @@ def main() -> None:
         return
 
     if args.worker and args.xml:
-        res = _run_lua_calc_in_process(args.xml, args.mod_xml)
+        res = _run_lua_calc_in_process(args.xml, args.mod_xml, pin_group=bool(args.pin_group))
         # 单独一行 JSON 结尾供父进程精准读取
         print("\n" + json.dumps(res, ensure_ascii=False), flush=True)
         return

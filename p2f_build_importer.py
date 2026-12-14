@@ -51,9 +51,10 @@ CALC_TOOL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": CALC_TOOL_NAME,
         "description": (
-            "调用本地 Path of Building (PoE2) 无头引擎进行真实数值计算（约 3 秒），输出精准的 TotalDPS / CombinedDPS / 点燃或流血 DPS / "
-            "攻速(Speed) / 暴击 / 蓝耗(ManaCost) / 抗性 / 有效血池(TotalEHP) / 各元素最大承伤(MaximumHitTaken)。"
-            "支持传入 custom_mods（英文 PoE2 词缀，多行换行分隔）做「换装/加点/Buff 试穿模拟(What-If)」，一次返回改前与改后的精确增幅百分比！"
+            "调用本地 Path of Building (PoE2) 无头引擎进行真实数值计算（约 2.5 秒），自动补全 1.0 缺失武器与技能，输出精准的 "
+            "TotalDPS / CombinedDPS / 点燃或流血 DPS / 攻速(Speed) / 暴击 / 蓝耗(ManaCost) / 抗性 / 有效血池(TotalEHP) / 各元素最大承伤，"
+            "并一次性附带全部主力技能组的 all_skills_dps 对比表。"
+            "支持传 skill_name（中/英文技能名如 '剔骨' 或 'Eviscerate'）直接定位指定技能，也支持传 custom_mods 做换装/加点试穿模拟(What-If)！"
         ),
         "parameters": {
             "type": "object",
@@ -62,13 +63,17 @@ CALC_TOOL_SCHEMA: dict[str, Any] = {
                     "type": "string",
                     "description": "默认传 'latest' 直接计算最近一次导入的 PoB 角色，也可传 PoB 分享码或 pobb.in 链接",
                 },
+                "skill_name": {
+                    "type": "string",
+                    "description": "可选：按中/英文技能名精准指定要计算的主技能（如 '剔骨'、'Eviscerate'、'地狱步伐'、'Infernal Step'），优先级高于猜组号",
+                },
                 "custom_mods": {
                     "type": "string",
                     "description": "可选：用于试穿模拟的英文 PoE2 词缀（如 '+200 to maximum Life\\n20% increased Attack Speed\\nAdds 50 to 100 Fire Damage to Attacks'）",
                 },
                 "main_skill_group": {
                     "type": "integer",
-                    "description": "可选：切换要计算 DPS 的技能组序号（从 1 开始）",
+                    "description": "可选：切换要计算 DPS 的技能组序号（从 1 开始，与档案中的「技能组N」严格一致）",
                 },
             },
             "required": ["source"],
@@ -173,6 +178,14 @@ def _translate_unique(db: Any, name: str) -> str:
     return name
 
 
+_EXTRA_SKILL_CN_MAP: dict[str, str] = {
+    "infernal step": "地狱步伐",
+    "blood of the arena": "竞技场之血",
+    "forge of the molten one": "熔炉之铸",
+    "infernal empowerment": "炼狱强化",
+}
+
+
 def _translate_skill(db: Any, name: str) -> str:
     if not name:
         return ""
@@ -182,6 +195,9 @@ def _translate_skill(db: Any, name: str) -> str:
     if hit:
         cn = hit.get("name") or ""
         return f"{cn} ({name})" if cn else name
+    extra_cn = _EXTRA_SKILL_CN_MAP.get(n)
+    if extra_cn:
+        return f"{extra_cn} ({name})"
     return name
 
 
@@ -632,11 +648,15 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
         for idx, sg in enumerate(sgs, 1):
             slot = sg.get("slot") or sg.get("label") or sg.get("source") or f"技能组{idx}"
             is_fe = sg.get("source") == "frontend"
-            main_tag = (
-                ("（PoB默认选中，但DPS=0，非主输出）" if (has_skill_warn and not is_fe) else "【主技能】")
-                if (main_sg and str(idx) == main_sg)
-                else ""
-            )
+            role_tag = str(sg.get("role_tag") or "").strip()
+            if role_tag:
+                main_tag = role_tag
+            else:
+                main_tag = (
+                    ("（PoB默认选中，但DPS=0，非主输出）" if (has_skill_warn and not is_fe) else "【主技能】")
+                    if (main_sg and str(idx) == main_sg)
+                    else ""
+                )
             status_tag = "" if sg.get("enabled", True) else "[未激活/切换态]"
             gem_parts = []
             for g in sg.get("gems") or []:
@@ -1219,12 +1239,13 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 pass
 
     # 3. 融合 PoB 与前端实时数据
+    pob_calc_md = ""
     if parsed_pob is not None:
-        # 3a. 若前端抓取到的技能组比 PoB 多，直接用前端完整技能组替换残缺的 PoB 技能组！
+        # 3a. 若前端抓取到的技能组比 PoB 多，直接用前端完整技能组替换残缺的 PoB 技能组（绝不盲目把第 1 组标为【主技能】！）
         pob_sgs = parsed_pob.get("skill_groups") or []
         if len(fe_skill_groups) > len(pob_sgs):
             parsed_pob["skill_groups"] = fe_skill_groups
-            parsed_pob["overview"]["main_socket_group"] = "1"
+            parsed_pob["overview"]["main_socket_group"] = ""
             # 清除“技能残缺”告警，保留武器是否补全状态
             parsed_pob["export_warnings"] = [
                 w for w in (parsed_pob.get("export_warnings") or [])
@@ -1236,9 +1257,15 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
         existing_names = " ".join(str(v.get("name", "")) for v in equipped.values()).lower()
         patched_items: dict[str, dict[str, Any]] = {}
         weapon_patched = False
+        granted_skill_owner: dict[str, str] = {}
         for u in fe_uniques:
             cn = u.get("name") or ""
             en = u.get("english_name") or ""
+            for gm in (u.get("explicit_mods") or []):
+                m_gs = re.search(r"获得技能[:：]\s*(?:等级\s*\d+\s*)?(.+)", str(gm))
+                if m_gs:
+                    g_cn = m_gs.group(1).strip()
+                    granted_skill_owner[g_cn.lower()] = f"{cn or en}武器自带"
             if (cn and cn.lower() in existing_names) or (en and en.lower() in existing_names):
                 continue
             item_cls = u.get("item_class") or ""
@@ -1267,8 +1294,146 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                     if "Weapon 1" not in w
                 ]
 
+        # 3c. 自动用前端主武器 + 前端完整技能组修补 PoB2 XML 并写回 last_pob_debug.xml，同时跑一次全技能组 PoB2 实算！
+        try:
+            import p2f_pob_calc as _pc
+            _dbg_xml_p = Path(__file__).resolve().parent / "last_pob_debug.xml"
+            if _dbg_xml_p.exists():
+                raw_xml = _dbg_xml_p.read_text(encoding="utf-8")
+                patched_xml, patch_notes = _pc.patch_pob_xml_with_frontend(
+                    raw_xml,
+                    fe_skill_groups=parsed_pob.get("skill_groups") or [],
+                    fe_uniques=fe_uniques,
+                )
+                _dbg_xml_p.write_text(patched_xml, encoding="utf-8")
+
+                # 标注武器自带技能（如地狱步伐）并在单次 2.5s 内实算全部主力技能组 DPS，彻底杜绝幻觉误判主输出！
+                sgs_now = parsed_pob.get("skill_groups") or []
+                url_skills_low: set[str] = set()
+                try:
+                    pu = urllib.parse.urlparse(url)
+                    fqs = urllib.parse.parse_qs(pu.fragment)
+                    sr = fqs.get("search", [""])[0]
+                    if sr:
+                        sp = urllib.parse.parse_qs(urllib.parse.unquote(sr))
+                        for raw_sk in sp.get("skills", []):
+                            for one in raw_sk.split(","):
+                                if one.strip():
+                                    url_skills_low.add(one.strip().lower())
+                except Exception:
+                    pass
+
+                calc_res = _pc.calculate_pob_xml_isolated(patched_xml, timeout_sec=18)
+                all_dps = (calc_res.get("all_skills_dps") or []) if calc_res.get("ok") else []
+                dps_by_grp = {int(r["group"]): r for r in all_dps if isinstance(r, dict) and r.get("group")}
+
+                # 标记武器自带技能 & 选出实算最高 DPS 的主输出技能
+                best_main_idx = 0
+                best_main_score = -1.0
+                multi_6l = [i for i, sg in enumerate(sgs_now, 1) if len(sg.get("gems") or []) >= 5]
+                for idx_i, sg in enumerate(sgs_now, 1):
+                    g0 = (sg.get("gems") or [{}])[0]
+                    g0_nm = str(g0.get("name") or "")
+                    g0_raw = str(g0.get("raw_name") or "").strip().lower()
+                    owner = ""
+                    for gk, ov_txt in granted_skill_owner.items():
+                        if gk and (gk in g0_nm.lower() or gk == g0_raw):
+                            owner = ov_txt
+                            break
+                    if owner:
+                        sg["is_weapon_granted"] = owner
+                    dr = dps_by_grp.get(idx_i)
+                    sc = max(float((dr or {}).get("CombinedDPS") or 0), float((dr or {}).get("TotalDPS") or 0))
+                    # 若在 URL 搜索参数中显式指定了技能，或非武器自带且 DPS 更高，优先为主输出
+                    eff_sc = sc * (1.15 if (g0_raw and g0_raw in url_skills_low) else 1.0) * (0.85 if owner else 1.0)
+                    if sc > 100 and eff_sc > best_main_score:
+                        best_main_score = eff_sc
+                        best_main_idx = idx_i
+
+                if best_main_idx > 0:
+                    parsed_pob["overview"]["main_socket_group"] = str(best_main_idx)
+                    for idx_i, sg in enumerate(sgs_now, 1):
+                        owner = sg.get("is_weapon_granted") or ""
+                        if idx_i == best_main_idx:
+                            sg["role_tag"] = "【PoB2实算主输出技能】"
+                        elif owner and idx_i in multi_6l:
+                            sg["role_tag"] = f"【{owner}·6连联动/叠层副输出】"
+                        elif owner:
+                            sg["role_tag"] = f"【{owner}】"
+                        elif idx_i in multi_6l:
+                            sg["role_tag"] = "【第二主力6连技能】"
+                else:
+                    for idx_i, sg in enumerate(sgs_now, 1):
+                        owner = sg.get("is_weapon_granted") or ""
+                        if owner:
+                            sg["role_tag"] = f"【{owner}】"
+
+                # 生成 PoB2 实算面板 + 未入中文库的 1.0 技能机制补全（防 LLM 瞎编地狱步伐等自带技能机制）
+                calc_lines: list[str] = []
+                if calc_res.get("ok") and all_dps:
+                    calc_lines.append(f"\n#### 2.5 本地 PoB2 v{calc_res.get('pob_version','?')} 实算各主力技能组 DPS（已自动补全 1.0 主武器与技能）")
+                    if patch_notes:
+                        calc_lines.append("- **自动修补记录**：" + "；".join(patch_notes))
+                    sorted_dps = sorted(all_dps, key=lambda r: max(float(r.get("CombinedDPS") or 0), float(r.get("TotalDPS") or 0)), reverse=True)
+                    for r in sorted_dps[:8]:
+                        g_no = r.get("group")
+                        raw_rn = str(r.get("name") or "").strip()
+                        if raw_rn.lower() in ("punch", "default attack", ""):
+                            continue
+                        if isinstance(g_no, int) and g_no > len(sgs_now):
+                            continue
+                        gn = _translate_skill(db, raw_rn)
+                        td = float(r.get("TotalDPS") or 0)
+                        cd = float(r.get("CombinedDPS") or 0)
+                        ig = float(r.get("IgniteDPS") or 0)
+                        sp = float(r.get("Speed") or 0)
+                        mc = float(r.get("ManaCost") or 0)
+                        av = float(r.get("AverageDamage") or 0)
+                        if max(td, cd, ig) < 1 and int(r.get("gems_count") or 0) < 5:
+                            continue
+                        tag_own = ""
+                        if isinstance(g_no, int) and 1 <= g_no <= len(sgs_now) and sgs_now[g_no - 1].get("is_weapon_granted"):
+                            tag_own = f" [{sgs_now[g_no - 1]['is_weapon_granted']}，未计入叠层Buff前基础值]"
+                        calc_lines.append(
+                            f"- **技能组{g_no} {gn}**{tag_own}：TotalDPS `{td:,.0f}` | CombinedDPS `{cd:,.0f}`"
+                            + (f" | 点燃DPS `{ig:,.0f}`" if ig > 1 else "")
+                            + f" | 单击均伤 `{av:,.0f}` | 攻速 `{sp:.2f}/s` | 蓝耗 `{mc:g}`"
+                        )
+                    st_b = calc_res.get("stats") or {}
+                    if st_b:
+                        calc_lines.append(
+                            f"- **PoB2 生存与回蓝实算**：有效血池 EHP `{float(st_b.get('TotalEHP') or 0):,.0f}` | "
+                            f"物理/火/冰/电/混最大承伤 `{float(st_b.get('PhysicalMaximumHitTaken') or 0):,.0f}` / "
+                            f"`{float(st_b.get('FireMaximumHitTaken') or 0):,.0f}` / `{float(st_b.get('ColdMaximumHitTaken') or 0):,.0f}` / "
+                            f"`{float(st_b.get('LightningMaximumHitTaken') or 0):,.0f}` / `{float(st_b.get('ChaosMaximumHitTaken') or 0):,.0f}` | "
+                            f"魔力回复 `{float(st_b.get('ManaRegenRecovery') or 0):.1f}/s`"
+                        )
+                # 补全 PoB2 官方技能描述（针对 poe2_skills.jsonl 缺失的武器/升华自带技能如 Infernal Step）
+                pob_sk_idx = _pc.get_pob2_gem_and_skill_index().get("skills") or {}
+                db_sk_idx = _get_db_en_indexes(db)["skills"]
+                mech_notes: list[str] = []
+                for sg in sgs_now:
+                    g0 = (sg.get("gems") or [{}])[0]
+                    raw_en = str(g0.get("raw_name") or "").strip()
+                    if raw_en and _norm_en(raw_en) not in db_sk_idx:
+                        p_rec = pob_sk_idx.get(raw_en.lower())
+                        if p_rec and p_rec.get("description"):
+                            mech_notes.append(f"- **{_translate_skill(db, raw_en)}**：{p_rec['description']}")
+                if mech_notes:
+                    calc_lines.append("\n- **PoB2 1.0 自带技能官方机制原文（严格依此分析，禁止脑补）**：")
+                    calc_lines.extend(mech_notes[:5])
+                if calc_lines:
+                    pob_calc_md = "\n".join(calc_lines)
+        except Exception as _pe:
+            try:
+                print(f"[扩展导入] PoB2 自动补全/预计算跳过: {_pe}", flush=True)
+            except Exception:
+                pass
+
         _LAST_PARSED_BUILD = parsed_pob
         unified_md = format_build_as_markdown(parsed_pob)
+        if pob_calc_md:
+            unified_md += "\n" + pob_calc_md
         # 补充前端特有的升华详情（如 Redblade: Grants skill: Forge of the Molten One）
         if fe_asc_notes:
             unified_md += "\n\n#### 4. 网页前端升华补充说明\n" + "\n".join(f"- {x}" for x in fe_asc_notes)
@@ -1448,8 +1613,10 @@ def run_calc_pob_dps(
     source: str = "latest",
     custom_mods: str = "",
     main_skill_group: int | None = None,
+    skill_name: str = "",
+    db: Any = None,
 ) -> dict[str, Any]:
-    """调用本地 PoB2 无头计算引擎计算真实 DPS / EHP / 蓝耗 / 攻速与 What-If 换装对比。"""
+    """调用本地 PoB2 无头计算引擎计算真实 DPS / EHP / 蓝耗 / 攻速与 What-If 换装对比（自动修补 1.0 缺失武器与技能）。"""
     try:
         import p2f_pob_calc
     except Exception as e:
@@ -1457,12 +1624,27 @@ def run_calc_pob_dps(
 
     src = (source or "latest").strip()
     xml_text = ""
+    patch_notes: list[str] = []
     try:
         if src.lower() in ("latest", ""):
-            dbg_xml = Path(__file__).resolve().parent / "last_pob_debug.xml"
+            dbg_dir = Path(__file__).resolve().parent
+            dbg_xml = dbg_dir / "last_pob_debug.xml"
             if not dbg_xml.exists():
                 return {"ok": False, "error": "本地尚无已导入的 PoB 角色记录，请先通过扩展或粘贴 PoB 码导入角色。"}
             xml_text = dbg_xml.read_text(encoding="utf-8")
+            # 兜底：若 last_ext_import.json 里有尚未修补进 last_pob_debug.xml 的前端 1.0 武器/技能，自动原地修补！
+            ext_json_p = dbg_dir / "last_ext_import.json"
+            if ext_json_p.exists() and db is not None:
+                try:
+                    ext_pl = json.loads(ext_json_p.read_text(encoding="utf-8"))
+                    fe_sgs = _parse_poeninja_skills_text(str(ext_pl.get("skills_text") or ""), str(ext_pl.get("page_text") or ""), db)
+                    fe_uni = _match_unique_by_hints(db, ext_pl)
+                    new_xml, patch_notes = p2f_pob_calc.patch_pob_xml_with_frontend(xml_text, fe_skill_groups=fe_sgs, fe_uniques=fe_uni)
+                    if patch_notes:
+                        xml_text = new_xml
+                        dbg_xml.write_text(xml_text, encoding="utf-8")
+                except Exception:
+                    pass
         elif POB_URL_RE.search(src):
             pob_code = _fetch_remote_pob_raw(POB_URL_RE.search(src).group(0))
             xml_text = _decode_pob_code(pob_code)
@@ -1481,11 +1663,15 @@ def run_calc_pob_dps(
             sg_idx = int(main_skill_group)
         except Exception:
             sg_idx = None
-    return p2f_pob_calc.calculate_pob_xml_isolated(
+    res = p2f_pob_calc.calculate_pob_xml_isolated(
         xml_text,
         custom_mods=str(custom_mods or ""),
         main_skill_group=sg_idx,
+        skill_name=str(skill_name or ""),
     )
+    if patch_notes and isinstance(res, dict):
+        res["auto_patched"] = patch_notes
+    return res
 
 
 def run_check_pob2_update(apply: bool = False) -> dict[str, Any]:
@@ -1597,6 +1783,8 @@ def install_into_p2f() -> None:
                     source=str(a.get("source", "latest")),
                     custom_mods=str(a.get("custom_mods", "")),
                     main_skill_group=a.get("main_skill_group"),
+                    skill_name=str(a.get("skill_name", "")),
+                    db=db,
                 )
                 return json.dumps(res, ensure_ascii=False)
             if name == UPD_TOOL_NAME:
