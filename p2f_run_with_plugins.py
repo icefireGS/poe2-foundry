@@ -26,9 +26,11 @@ elif hasattr(sys.stderr, "reconfigure"):
         pass
 
 import p2f_build_importer
+import p2f_shopping_list
 import web_ui
 
 p2f_build_importer.install_into_p2f()
+p2f_shopping_list.install_into_p2f()
 
 if __name__ == "__main__":
     raise SystemExit(web_ui.main())

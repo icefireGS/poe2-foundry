@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""
+P2F 零侵入扩展插件：目标 Build 市集购物清单 + 预估造价 + 一键直达国服 1.0 市集采购链接（零第三方依赖）
+- 读取国服官方 Trade2 词缀库 (stats.json) 与物品库 (items.json)
+- 支持两种采购链接生成：
+  1) 若已配置国服市集 Cookie：实时限速查询 poe.game.qq.com/api/trade2，产出真实短链接 + 实时国服市场价（E/D）+ 在线挂单数
+  2) 若未配置 Cookie 或查询受限：自动生成国服市集官方 ?q=<JSON> 零登录直达采购链接（点击即自动填入全部词缀筛选开搜），并联动 P2V 数学模型估算单价与总造价
+- 自动对比用户已绑定的国服角色（my_cn_character.json）：标注「✅ 已拥有/达标」与「🔴 急需采购」，分别给出全套造价与还需追加预算
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+P2F_ROOT = Path(__file__).resolve().parent
+P2V_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault")
+APPRAISER_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-cn-appraiser")
+MY_CHAR_PATH = P2F_ROOT / "my_cn_character.json"
+
+SHOPPING_TOOL_NAME = "generate_build_shopping_list"
+
+SHOPPING_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": SHOPPING_TOOL_NAME,
+        "description": (
+            "为目标《流放之路2》构筑（Build）生成【国服 1.0 市集购物清单 + 分部位预估造价 + 一键直达采购链接】。"
+            "每件装备均生成可直接点击跳转国服官网市集（poe.game.qq.com/trade2）的精准词缀筛选链接，并计算总造价（E / D）。"
+            "自动对照用户绑定的国服当前角色，标记哪些部位已拥有/无需重复购买，给出分阶段采购优先级。"
+            "当用户询问「这套BD大概要多少钱」「给个市集购物清单」「帮我列采购链接」「怎么买齐这套装备」或输出完整 BD 搭建方案时调用！"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "build_name": {
+                    "type": "string",
+                    "description": "目标 BD 名称（如 '万兵之主 欧罗剔骨点燃闪打'）",
+                },
+                "budget_tier": {
+                    "type": "string",
+                    "enum": ["starter", "mid", "endgame"],
+                    "description": "预算档位：starter=开荒性价比 / mid=中配进阶(默认) / endgame=毕业顶配",
+                },
+                "use_latest_build": {
+                    "type": "boolean",
+                    "description": "若未手动传 items，是否自动从最近导入的 PoB/poe.ninja 构筑提取全身装备生成清单（默认 true）",
+                },
+                "compare_my_character": {
+                    "type": "boolean",
+                    "description": "是否对照用户已绑定的国服角色（IcefireJDZ）标记已拥有/可暂缓部位（默认 true）",
+                },
+                "live_search": {
+                    "type": "boolean",
+                    "description": "当配置了国服 Cookie 时是否联机查实时市场价与短链（默认 true，无 Cookie 自动降级为 ?q= 直达链接 + P2V 估价）",
+                },
+                "items": {
+                    "type": "array",
+                    "description": "可选：由专家按目标 BD 定制的采购条目列表（传入时优先使用此列表，适合任意全新构筑方案）",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "slot": {"type": "string", "description": "部位名：主手武器/副手/头盔/胸甲/手套/鞋子/项链/左戒/右戒/腰带/珠宝/技能宝石"},
+                            "priority": {"type": "string", "description": "优先级：P0核心必买 / P1高优先 / P2进阶补强"},
+                            "rarity": {"type": "string", "enum": ["unique", "rare", "gem", "currency"], "description": "物品类型"},
+                            "name": {"type": "string", "description": "暗金名（中/英文均可）或装备目标简称"},
+                            "base_type": {"type": "string", "description": "可选：推荐基底名（如 君威长剑 / 丝绸便鞋 / 太阳护身符）"},
+                            "mods": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "稀有装/珠宝核心需求词缀与目标数值（如 ['移动速度提高 30%', '+100 最大生命', '火焰抗性 +35%']）",
+                            },
+                            "note": {"type": "string", "description": "采购要点或替代思路"},
+                        },
+                        "required": ["slot", "name"],
+                    },
+                },
+            },
+        },
+    },
+}
+
+# 部位名 -> 国服 Trade2 category 与 P2V 槽位组映射
+SLOT_MAP: list[tuple[tuple[str, ...], str, str, str]] = [
+    (("主手", "武器", "剑", "弓", "弩", "法杖", "权杖", "长杖", "锤", "斧", "矛", "weapon", "bow", "sword", "wand", "mace"), "weapon", "weapon_attack", "主手武器"),
+    (("箭袋", "quiver"), "armour.quiver", "quiver", "副手"),
+    (("盾", "副手", "法器", "offhand", "shield", "focus", "buckler"), "armour", "armour", "副手"),
+    (("头", "盔", "helm", "helmet"), "armour.helmet", "armour", "头盔"),
+    (("胸", "甲", "衣", "body", "chest"), "armour.chest", "armour", "胸甲"),
+    (("手", "gloves", "glove"), "armour.gloves", "armour", "手套"),
+    (("鞋", "靴", "boots", "boot"), "armour.boots", "boots", "鞋子"),
+    (("项链", "护身符", "amulet"), "accessory.amulet", "amulet", "项链"),
+    (("腰带", "belt"), "accessory.belt", "belt", "腰带"),
+    (("左戒", "右戒", "戒指", "ring"), "accessory.ring", "ring", "左戒"),
+    (("珠宝", "jewel"), "jewel", "jewel", "珠宝"),
+]
+
+# 常用中文/英文构筑词缀 -> 规范搜索关键词（优先精准匹配 stats.json）
+COMMON_STAT_HINTS: list[tuple[re.Pattern[str], list[str]]] = [
+    (re.compile(r"移动速度|movement speed", re.I), ["移动速度提高 #%"]),
+    (re.compile(r"最大生命|生命上限|maximum life", re.I), ["+# 最大生命"]),
+    (re.compile(r"最大能量护盾|能量护盾上限|maximum energy shield", re.I), ["+# 最大能量护盾"]),
+    (re.compile(r"能量护盾提高|increased.*energy shield", re.I), ["能量护盾提高 #%"]),
+    (re.compile(r"护甲提高|increased armour", re.I), ["护甲提高 #%"]),
+    (re.compile(r"闪避.*提高|increased evasion", re.I), ["闪避值提高 #%"]),
+    (re.compile(r"精魂|spirit", re.I), ["+# 精魂"]),
+    (re.compile(r"所有元素抗性|全元素抗性|all elemental resistances", re.I), ["+#% 所有元素抗性"]),
+    (re.compile(r"火焰抗性|fire resistance", re.I), ["+#% 火焰抗性"]),
+    (re.compile(r"冰霜抗性|cold resistance", re.I), ["+#% 冰霜抗性"]),
+    (re.compile(r"闪电抗性|lightning resistance", re.I), ["+#% 闪电抗性"]),
+    (re.compile(r"混沌抗性|chaos resistance", re.I), ["+#% 混沌抗性"]),
+    (re.compile(r"所有近战技能等级|level of all melee skills", re.I), ["所有近战技能的等级 +#"]),
+    (re.compile(r"所有法术技能等级|level of all spell skills", re.I), ["所有法术技能的等级 +#"]),
+    (re.compile(r"所有投射物技能等级|level of all projectile skills", re.I), ["所有投射物技能的等级 +#"]),
+    (re.compile(r"所有技能等级|level of all skills", re.I), ["所有技能的等级 +#"]),
+    (re.compile(r"物理伤害提高|increased physical damage", re.I), ["物理伤害提高 #%"]),
+    (re.compile(r"攻击速度提高|increased attack speed", re.I), ["攻击速度提高 #%"]),
+    (re.compile(r"施法速度提高|increased cast speed", re.I), ["施法速度提高 #%"]),
+    (re.compile(r"暴击率提高|critical.*chance", re.I), ["暴击率提高 #%"]),
+    (re.compile(r"暴击伤害加成|critical.*bonus|critical.*multiplier", re.I), ["+#% 暴击伤害加成"]),
+    (re.compile(r"法术伤害提高|increased spell damage", re.I), ["法术伤害提高 #%"]),
+    (re.compile(r"元素伤害提高|increased elemental damage", re.I), ["攻击的元素伤害提高 #%", "元素伤害提高 #%"]),
+    (re.compile(r"全属性|所有属性|all attributes", re.I), ["+# 全属性"]),
+    (re.compile(r"力量|to strength", re.I), ["+# 力量"]),
+    (re.compile(r"敏捷|to dexterity", re.I), ["+# 敏捷"]),
+    (re.compile(r"智慧|to intelligence", re.I), ["+# 智慧"]),
+    (re.compile(r"魔力上限|最大魔力|maximum mana", re.I), ["+# 最大魔力"]),
+    (re.compile(r"物品稀有度|rarity of items", re.I), ["找到的物品稀有度提高 #%"]),
+]
+
+_CACHE_STATS: dict[str, str] | None = None
+_CACHE_ITEMS: dict[str, dict[str, Any]] | None = None
+_P2V_SCORER: Any = None
+
+
+def _norm_stat(text: str) -> str:
+    t = (text or "").strip()
+    t = re.sub(r"\s*[\(（][^\)）]+[\)）]\s*", "", t)
+    t = re.sub(r"[\+\-]?\d+(?:\.\d+)?", "#", t)
+    t = re.sub(r"#\s*(?:至|到|-|~|—)\s*#", "#-#", t)
+    t = t.replace("+#", "#").replace("-#", "#")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _load_vault_config() -> dict[str, Any]:
+    for p in (P2V_ROOT / "config.json", APPRAISER_ROOT / "config.json"):
+        if p.exists():
+            try:
+                return json.loads(p.read_text(encoding="utf-8-sig"))
+            except Exception:
+                pass
+    return {}
+
+
+def _load_intel_economy() -> dict[str, Any]:
+    p = P2V_ROOT / "market_intelligence.json"
+    if p.exists():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            return d.get("economy") or {"divine_to_exalted": 120.0}
+        except Exception:
+            pass
+    return {"divine_to_exalted": 120.0}
+
+
+def _get_p2v_scorer() -> Any:
+    global _P2V_SCORER
+    if _P2V_SCORER is not None:
+        return _P2V_SCORER
+    try:
+        if str(P2V_ROOT) not in sys.path:
+            sys.path.insert(0, str(P2V_ROOT))
+        from scoring_engine import ItemScoringEngine
+        _P2V_SCORER = ItemScoringEngine()
+        return _P2V_SCORER
+    except Exception:
+        return None
+
+
+def _load_cn_stats_map() -> dict[str, str]:
+    global _CACHE_STATS
+    if _CACHE_STATS is not None:
+        return _CACHE_STATS
+    smap: dict[str, str] = {}
+    candidates = [P2V_ROOT / "cache" / "stats.json", APPRAISER_ROOT / "cache" / "stats.json"]
+    raw_data = None
+    for p in candidates:
+        if p.exists():
+            try:
+                raw_data = json.loads(p.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                pass
+    if raw_data is None:
+        try:
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request("https://poe.game.qq.com/api/trade2/data/stats", headers={"User-Agent": "Mozilla/5.0"})
+            with op.open(req, timeout=12) as r:
+                raw_bytes = r.read()
+                raw_data = json.loads(raw_bytes.decode("utf-8"))
+                (P2V_ROOT / "cache").mkdir(parents=True, exist_ok=True)
+                (P2V_ROOT / "cache" / "stats.json").write_bytes(raw_bytes)
+        except Exception:
+            raw_data = {}
+    for grp in (raw_data or {}).get("result") or []:
+        gid = str(grp.get("id") or "")
+        for ent in grp.get("entries") or []:
+            sid = str(ent.get("id") or "")
+            txt = str(ent.get("text") or "")
+            norm = _norm_stat(txt)
+            if norm and (norm not in smap or gid in ("explicit", "pseudo")):
+                smap[norm] = sid
+    _CACHE_STATS = smap
+    return smap
+
+
+def _load_cn_items_index() -> dict[str, dict[str, Any]]:
+    """加载国服官方 items.json，建立 暗金名/底材名 -> 官方条目 索引。"""
+    global _CACHE_ITEMS
+    if _CACHE_ITEMS is not None:
+        return _CACHE_ITEMS
+    idx: dict[str, dict[str, Any]] = {}
+    p = P2V_ROOT / "cache" / "items.json"
+    raw_data = None
+    if p.exists():
+        try:
+            raw_data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    if raw_data is None:
+        try:
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request("https://poe.game.qq.com/api/trade2/data/items", headers={"User-Agent": "Mozilla/5.0"})
+            with op.open(req, timeout=12) as r:
+                raw_bytes = r.read()
+                raw_data = json.loads(raw_bytes.decode("utf-8"))
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(raw_bytes)
+        except Exception:
+            raw_data = {}
+    for grp in (raw_data or {}).get("result") or []:
+        for ent in grp.get("entries") or []:
+            nm = str(ent.get("name") or "").strip()
+            tp = str(ent.get("type") or "").strip()
+            if nm:
+                idx[nm.lower()] = {"name": nm, "type": tp, "unique": bool((ent.get("flags") or {}).get("unique"))}
+            if tp and tp.lower() not in idx:
+                idx[tp.lower()] = {"name": "", "type": tp, "unique": False}
+    _CACHE_ITEMS = idx
+    return idx
+
+
+def _resolve_slot_info(slot_text: str) -> tuple[str, str, str]:
+    s = (slot_text or "").lower()
+    for kws, trade_cat, sg, wegame_slot in SLOT_MAP:
+        if any(k in s for k in kws):
+            return trade_cat, sg, wegame_slot
+    return "", "armour", slot_text or "装备"
+
+
+def _match_stat_id_and_val(mod_text: str, smap: dict[str, str], val_mult: float) -> tuple[str, float | None]:
+    clean = re.sub(r"^\[[^\]]+\]\s*", "", str(mod_text or "")).strip()
+    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", clean)]
+    val: float | None = None
+    if len(nums) >= 2 and re.search(r"\d+\s*[-—~至]\s*\d+", clean):
+        val = float(int(round(((nums[0] + nums[1]) / 2.0) * val_mult)))
+    elif nums:
+        v = nums[0] * val_mult
+        val = float(max(1, int(round(v)))) if v <= 6 else float(int(round(v)))
+
+    # 1. 直接标准化模板命中
+    direct = smap.get(_norm_stat(clean))
+    if direct:
+        return direct, val
+
+    # 2. 语义同义词提示命中
+    for pat, templates in COMMON_STAT_HINTS:
+        if pat.search(clean):
+            for tpl in templates:
+                sid = smap.get(_norm_stat(tpl))
+                if sid:
+                    return sid, val
+
+    # 3. 轻量模糊子串匹配（仅限中文 4 字以上核心词）
+    zh_words = re.findall(r"[\u4e00-\u9fff]{2,}", clean)
+    if zh_words:
+        for k, sid in smap.items():
+            if all(w in k for w in zh_words[:2]) and len(k) <= len(clean) + 8:
+                return sid, val
+    return "", val
+
+
+def _resolve_unique_cn(name: str, db: Any, items_idx: dict[str, dict[str, Any]]) -> tuple[str, str, bool]:
+    """将任意中/英文暗金名对齐到国服官方 Trade2 名称，返回 (display_name, official_cn_name_or_term, exact_in_items_json)。"""
+    raw = str(name or "").strip()
+    # 去掉括号内英文/中文分别试查
+    parts = [raw]
+    m = re.match(r"^(.+?)\s*[\(（]([^\)）]+)[\)）]\s*$", raw)
+    if m:
+        parts.extend([m.group(1).strip(), m.group(2).strip()])
+
+    # 先查 P2F db.uniques 拿到中文名（若 db 未传入则兜底查本地 poe2_uniques.jsonl）
+    cn_from_db = ""
+    uniq_rows = getattr(db, "uniques", None) if db is not None else None
+    if not uniq_rows:
+        up = P2F_ROOT / "output" / "uniques" / "poe2_uniques.jsonl"
+        if up.exists():
+            try:
+                uniq_rows = [json.loads(ln) for ln in up.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            except Exception:
+                uniq_rows = []
+    for u in uniq_rows or []:
+        u_cn = str(u.get("name") or "").strip()
+        u_en = str(u.get("english_name") or u.get("name_en") or "").strip()
+        for p in parts:
+            if p.lower() in (u_cn.lower(), u_en.lower()) and u_cn:
+                cn_from_db = u_cn
+                break
+        if cn_from_db:
+            break
+
+    check_order = [cn_from_db] + parts if cn_from_db else parts
+    for cand in check_order:
+        if not cand:
+            continue
+        hit = items_idx.get(cand.lower())
+        if hit and hit.get("name"):
+            return (cn_from_db or hit["name"]), hit["name"], True
+
+    best_cn = cn_from_db or parts[0]
+    return best_cn, best_cn, False
+
+
+def _build_trade2_query(
+    entry: dict[str, Any],
+    budget_tier: str,
+    db: Any,
+    smap: dict[str, str],
+    items_idx: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], str, list[str]]:
+    """构造国服 1.0 Trade2 合法查询 JSON，返回 (payload, resolved_name, matched_stat_labels)。"""
+    rarity = str(entry.get("rarity") or "rare").lower()
+    slot = str(entry.get("slot") or "")
+    name = str(entry.get("name") or "").strip()
+    base_type = str(entry.get("base_type") or "").strip()
+    mods = [str(m) for m in (entry.get("mods") or []) if str(m).strip()]
+
+    val_mult = {"starter": 0.72, "mid": 0.86, "endgame": 0.96}.get(budget_tier, 0.86)
+    trade_cat, _, _ = _resolve_slot_info(slot + " " + base_type)
+
+    query: dict[str, Any] = {
+        "status": {"option": "any"},
+        "filters": {
+            "trade_filters": {
+                "disabled": False,
+                "filters": {"collapse": {"option": "true"}},
+            }
+        },
+    }
+    matched_labels: list[str] = []
+
+    if rarity == "unique":
+        disp, official_nm, exact_ok = _resolve_unique_cn(name, db, items_idx)
+        if exact_ok:
+            query["name"] = official_nm
+        else:
+            query["term"] = official_nm
+        return {"query": query, "sort": {"price": "asc"}}, disp, [f"暗金直搜: {official_nm}"]
+
+    if rarity in ("gem", "currency"):
+        hit = items_idx.get(name.lower())
+        if hit and hit.get("type"):
+            query["type"] = hit["type"]
+        else:
+            query["term"] = name
+        return {"query": query, "sort": {"price": "asc"}}, name, [f"直搜: {name}"]
+
+    # 稀有装备 / 珠宝：按部位 + 基底（若高配且在官方库中）+ 核心词缀（最多 4 条，避免搜不到货）
+    type_filters: dict[str, Any] = {"rarity": {"option": "nonunique"}}
+    if trade_cat:
+        type_filters["category"] = {"option": trade_cat}
+    query["filters"]["type_filters"] = {"disabled": False, "filters": type_filters}
+
+    if base_type and budget_tier == "endgame":
+        hit_bt = items_idx.get(base_type.lower())
+        if hit_bt and hit_bt.get("type"):
+            query["type"] = hit_bt["type"]
+
+    stat_filters: list[dict[str, Any]] = []
+    seen_sids: set[str] = set()
+    for m in mods:
+        sid, val = _match_stat_id_and_val(m, smap, val_mult)
+        if sid and sid not in seen_sids:
+            seen_sids.add(sid)
+            sf: dict[str, Any] = {"id": sid}
+            if val is not None and val > 0:
+                sf["value"] = {"min": val}
+            stat_filters.append(sf)
+            matched_labels.append(f"{m} (≥{val:g})" if val else m)
+        if len(stat_filters) >= 4:
+            break
+
+    if stat_filters:
+        query["stats"] = [{"type": "and", "filters": stat_filters}]
+    elif base_type:
+        query["term"] = base_type
+
+    return {"query": query, "sort": {"price": "asc"}}, (name or base_type or slot), matched_labels
+
+
+def _make_direct_trade_url(base_url: str, league: str, payload: dict[str, Any]) -> str:
+    """生成零登录即可在浏览器打开并自动执行筛选的国服 Trade2 ?q= 直达采购链接。"""
+    league_esc = urllib.parse.quote(league)
+    compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    q_esc = urllib.parse.quote(compact)
+    return f"{base_url.rstrip('/')}/trade2/search/poe2/{league_esc}?q={q_esc}"
+
+
+def _live_cn_price_and_short_url(
+    payload: dict[str, Any],
+    base_url: str,
+    league: str,
+    cookie: str,
+    div_rate: float,
+) -> dict[str, Any] | None:
+    if not cookie or "在这里填入" in cookie:
+        return None
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    league_esc = urllib.parse.quote(league)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+        "Referer": f"{base_url}/trade2/search/poe2",
+        "Cookie": cookie,
+    }
+    try:
+        req = urllib.request.Request(
+            f"{base_url}/api/trade2/search/poe2/{league_esc}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with op.open(req, timeout=14) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if raw.lstrip().startswith("<"):
+                return None
+            sdata = json.loads(raw)
+        qid = str(sdata.get("id") or "")
+        total = int(sdata.get("total") or 0)
+        ids = list(sdata.get("result") or [])[:10]
+        if not qid:
+            return None
+        short_url = f"{base_url}/trade2/search/poe2/{league_esc}/{qid}"
+        if not ids:
+            return {"url": short_url, "total": total, "est_ex": None, "price_source": "实时市集(暂无挂单)"}
+
+        time.sleep(0.95)
+        f_req = urllib.request.Request(
+            f"{base_url}/api/trade2/fetch/{','.join(ids)}?query={qid}&realm=poe2",
+            headers=headers,
+            method="GET",
+        )
+        with op.open(f_req, timeout=14) as fr:
+            fdata = json.loads(fr.read().decode("utf-8", errors="replace"))
+        rates = {"exalted": 1.0, "divine": div_rate, "chaos": 2.0, "vaal": 1.5, "annul": 15.0}
+        prices: list[float] = []
+        for row in fdata.get("result") or []:
+            p = ((row.get("listing") or {}).get("price") or {})
+            amt = float(p.get("amount") or 0)
+            cur = str(p.get("currency") or "")
+            ex = amt * rates.get(cur, 0.0)
+            if ex > 0:
+                prices.append(ex)
+        prices.sort()
+        if not prices:
+            return {"url": short_url, "total": total, "est_ex": None, "price_source": "实时市集"}
+        idx = min(len(prices) - 1, max(0, int(math.floor(len(prices) * 0.25))))
+        return {
+            "url": short_url,
+            "total": total,
+            "est_ex": round(prices[idx], 1),
+            "price_source": f"实时市集({total}条)",
+        }
+    except Exception:
+        return None
+
+
+def _offline_estimate_ex(entry: dict[str, Any], budget_tier: str, div_rate: float) -> float:
+    rarity = str(entry.get("rarity") or "rare").lower()
+    tier_mult = {"starter": 0.45, "mid": 1.0, "endgame": 2.6}.get(budget_tier, 1.0)
+
+    if rarity == "gem":
+        return round(8.0 * tier_mult, 1)
+    if rarity == "unique":
+        nm = str(entry.get("name") or "")
+        # 顶配追梦暗金粗估，其余常规暗金按档位估算
+        if any(k in nm for k in ("猎首", "Headhunter", "梦语", "Astramentis", "星芒", "魔镜")):
+            return round(div_rate * 25.0, 1)
+        if any(k in nm for k in ("欧罗", "Oro", "深渊", "无尽", "女王")):
+            return round(div_rate * 3.0 * (0.7 if budget_tier == "starter" else 1.0), 1)
+        return round(max(10.0, 45.0 * tier_mult), 1)
+
+    # 稀有装直接调 P2V 数学打分曲线估价！
+    scorer = _get_p2v_scorer()
+    if scorer is not None:
+        try:
+            from craft_engine import score_to_estimated_ex
+            sc = scorer.score_item({
+                "name": entry.get("name") or entry.get("slot") or "",
+                "base_type": entry.get("base_type") or entry.get("slot") or "",
+                "slot": entry.get("slot") or "",
+                "rarity": "Rare",
+                "ilvl": 82 if budget_tier == "endgame" else (78 if budget_tier == "mid" else 70),
+                "mods": entry.get("mods") or [],
+            })
+            est = score_to_estimated_ex(float(sc.get("score") or 40.0), scorer.intel)
+            return round(max(5.0, est * (0.55 if budget_tier == "starter" else (1.0 if budget_tier == "mid" else 1.4))), 1)
+        except Exception:
+            pass
+    return round(35.0 * tier_mult, 1)
+
+
+def _load_my_character_slots() -> dict[str, dict[str, Any]]:
+    if not MY_CHAR_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+        out: dict[str, dict[str, Any]] = {}
+        for eq in raw.get("equipped_items") or []:
+            sl = str(eq.get("slot") or "")
+            if sl:
+                out[sl] = eq
+        return out
+    except Exception:
+        return {}
+
+
+def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
+    try:
+        import p2f_build_importer
+        b = getattr(p2f_build_importer, "_LAST_PARSED_BUILD", None)
+        if not isinstance(b, dict):
+            return "", []
+        bname = str(b.get("title") or b.get("class") or "当前导入构筑")
+        out: list[dict[str, Any]] = []
+        for it in (b.get("items") or []):
+            if not isinstance(it, dict):
+                continue
+            slot = str(it.get("slot") or "")
+            if any(k in slot.lower() for k in ("flask", "charm", "药剂", "咒符")):
+                continue
+            rar = str(it.get("rarity") or "Rare").lower()
+            nm = str(it.get("name") or it.get("base_type") or slot)
+            out.append({
+                "slot": slot or "装备",
+                "priority": "P0核心必买" if rar == "unique" else "P1高优先",
+                "rarity": "unique" if rar == "unique" else "rare",
+                "name": nm,
+                "base_type": str(it.get("base_type") or ""),
+                "mods": (it.get("mods") or [])[:5],
+                "note": "源自目标构筑原配",
+            })
+        return bname, out
+    except Exception:
+        return "", []
+
+
+def _fmt_price(ex: float, div_rate: float) -> str:
+    if ex >= div_rate * 0.9:
+        return f"{ex / div_rate:.1f} D ({int(round(ex))}E)"
+    return f"{int(round(ex))} E"
+
+
+def run_generate_build_shopping_list(
+    db: Any,
+    build_name: str = "",
+    budget_tier: str = "mid",
+    items: list[dict[str, Any]] | None = None,
+    use_latest_build: bool = True,
+    compare_my_character: bool = True,
+    live_search: bool = True,
+) -> dict[str, Any]:
+    cfg = _load_vault_config()
+    poe_cn = cfg.get("poe_cn") or {}
+    base_url = str(poe_cn.get("base_url") or "https://poe.game.qq.com").rstrip("/")
+    league = str(poe_cn.get("league") or "瓦尔克拉斯征服者")
+    cookie = str(poe_cn.get("cookie") or "").strip()
+    if "在这里填入" in cookie:
+        cookie = ""
+    div_rate = float(_load_intel_economy().get("divine_to_exalted") or 120.0)
+
+    target_items = list(items or [])
+    if not target_items and use_latest_build:
+        auto_name, target_items = _extract_items_from_latest_build()
+        if not build_name:
+            build_name = auto_name
+
+    if not target_items:
+        return {
+            "ok": False,
+            "error": "未提供目标装备清单，且当前没有最近导入的 PoB/poe.ninja 构筑。请传入 items 列表（各部位目标装备与核心词缀）。",
+        }
+
+    smap = _load_cn_stats_map()
+    items_idx = _load_cn_items_index()
+    my_slots = _load_my_character_slots() if compare_my_character else {}
+
+    rows: list[dict[str, Any]] = []
+    total_all_ex = 0.0
+    total_needed_ex = 0.0
+    live_count = 0
+
+    for idx, entry in enumerate(target_items[:16], 1):
+        payload, resolved_name, matched_labels = _build_trade2_query(entry, budget_tier, db, smap, items_idx)
+        direct_url = _make_direct_trade_url(base_url, league, payload)
+
+        est_ex: float | None = None
+        final_url = direct_url
+        price_src = "P2V预估"
+        market_total = None
+
+        if live_search and cookie:
+            live = _live_cn_price_and_short_url(payload, base_url, league, cookie, div_rate)
+            if live:
+                final_url = live["url"]
+                market_total = live.get("total")
+                if live.get("est_ex") is not None:
+                    est_ex = float(live["est_ex"])
+                    price_src = str(live["price_source"])
+                    live_count += 1
+            time.sleep(0.35)
+
+        if est_ex is None:
+            est_ex = _offline_estimate_ex(entry, budget_tier, div_rate)
+
+        # 对照用户当前国服角色是否已经拥有
+        _, _, wg_slot = _resolve_slot_info(str(entry.get("slot") or ""))
+        worn = my_slots.get(wg_slot)
+        owned_status = "🔴 待采购"
+        already_owned = False
+        if worn:
+            w_name = str(worn.get("name") or "")
+            if str(entry.get("rarity") or "").lower() == "unique" and resolved_name and resolved_name in w_name:
+                owned_status = f"✅ 身上已有 ({w_name})"
+                already_owned = True
+            else:
+                owned_status = f"🔄 替换现穿 [{w_name[:14]}]"
+
+        total_all_ex += est_ex
+        if not already_owned:
+            total_needed_ex += est_ex
+
+        rows.append({
+            "index": idx,
+            "slot": str(entry.get("slot") or ""),
+            "priority": str(entry.get("priority") or "P1高优先"),
+            "rarity": str(entry.get("rarity") or "rare"),
+            "name": resolved_name,
+            "base_type": str(entry.get("base_type") or ""),
+            "matched_filters": matched_labels,
+            "est_ex": round(est_ex, 1),
+            "est_div": round(est_ex / max(1.0, div_rate), 2),
+            "price_display": _fmt_price(est_ex, div_rate),
+            "price_source": price_src,
+            "market_total": market_total,
+            "owned_status": owned_status,
+            "already_owned": already_owned,
+            "trade_url": final_url,
+            "note": str(entry.get("note") or ""),
+        })
+
+    tier_cn = {"starter": "开荒性价比", "mid": "中配进阶", "endgame": "毕业顶配"}.get(budget_tier, budget_tier)
+    md_lines = [
+        f"### 🛒 {build_name or '目标构筑'} · 国服 1.0 市集购物清单（{tier_cn}档）",
+        f"- **赛季**：`{league}` | **参考汇率**：`1 D ≈ {int(round(div_rate))} E` | **价格来源**："
+        + (f"国服实时市集 ({live_count}/{len(rows)} 件) + P2V 模型补齐" if live_count > 0 else "P2V 行情模型离线预估（在 P2V 填入国服 Cookie 后可自动切实时市集价）"),
+        f"- **全套预估造价**：**{_fmt_price(total_all_ex, div_rate)}** ｜ **扣除身上已有后还需追加**：**{_fmt_price(total_needed_ex, div_rate)}**",
+        "",
+        "| 优先级 | 部位 | 目标装备与核心词缀 | 角色现状 | 预估单价 | 国服市集直达 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        flt_txt = "；".join(r["matched_filters"][:3]) if r["matched_filters"] else (r["note"] or "按部位底材筛选")
+        md_lines.append(
+            f"| {r['priority']} | {r['slot']} | **{r['name']}**<br>{flt_txt} | {r['owned_status']} | {r['price_display']} ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
+        )
+    md_lines.append("")
+    md_lines.append("> 💡 **采购小贴士**：点击右侧 `[🛒 前往采购]` 会直接打开国服官网市集并自动填好筛选条件（默认按一口价从低到高排序）；若某件稀有装搜出货量太少，可在页面稍微调低 1 条抗性/数值下限，或把高性价比胚子丢进 **P2V 做装台 (`8766`)** 自己加工更省钱！")
+
+    return {
+        "ok": True,
+        "build_name": build_name or "目标构筑",
+        "league": league,
+        "budget_tier": tier_cn,
+        "div_rate": div_rate,
+        "total_all_ex": round(total_all_ex, 1),
+        "total_all_div": round(total_all_ex / max(1.0, div_rate), 2),
+        "total_needed_ex": round(total_needed_ex, 1),
+        "total_needed_div": round(total_needed_ex / max(1.0, div_rate), 2),
+        "items": rows,
+        "markdown_table": "\n".join(md_lines),
+    }
+
+
+def install_into_p2f() -> None:
+    """零侵入挂载 generate_build_shopping_list 工具到 P2F 单 Agent 与多专家系统中。"""
+    import agent_demo
+    import multi_agent
+    import web_ui
+
+    if not any(t.get("function", {}).get("name") == SHOPPING_TOOL_NAME for t in agent_demo.TOOLS):
+        agent_demo.TOOLS.append(SHOPPING_TOOL_SCHEMA)
+
+    multi_agent.TOOLS_BY_NAME[SHOPPING_TOOL_NAME] = SHOPPING_TOOL_SCHEMA
+    for meta in multi_agent.EXPERT_META.values():
+        if SHOPPING_TOOL_NAME not in meta["tools"]:
+            meta["tools"].append(SHOPPING_TOOL_NAME)
+
+    if not getattr(agent_demo.dispatch_tool, "_p2f_shopping_wrapped", False):
+        orig_dispatch = agent_demo.dispatch_tool
+
+        def wrapped_dispatch(db: Any, name: str, args: dict) -> str:
+            if name == SHOPPING_TOOL_NAME:
+                a = args or {}
+                res = run_generate_build_shopping_list(
+                    db=db,
+                    build_name=str(a.get("build_name") or ""),
+                    budget_tier=str(a.get("budget_tier") or "mid"),
+                    items=a.get("items"),
+                    use_latest_build=bool(a.get("use_latest_build", True)),
+                    compare_my_character=bool(a.get("compare_my_character", True)),
+                    live_search=bool(a.get("live_search", True)),
+                )
+                return json.dumps(res, ensure_ascii=False)
+            return orig_dispatch(db, name, args)
+
+        wrapped_dispatch._p2f_shopping_wrapped = True  # type: ignore[attr-defined]
+        agent_demo.dispatch_tool = wrapped_dispatch
+        multi_agent.dispatch_tool = wrapped_dispatch
+        if hasattr(web_ui, "dispatch_tool"):
+            web_ui.dispatch_tool = wrapped_dispatch
+
+    if not getattr(agent_demo.build_system_prompt, "_p2f_shopping_wrapped", False):
+        orig_prompt = agent_demo.build_system_prompt
+
+        def wrapped_prompt(*args: Any, **kwargs: Any) -> str:
+            base = orig_prompt(*args, **kwargs)
+            addon = (
+                "\n\n【国服市集购物清单与预估造价工具 (`generate_build_shopping_list`)】\n"
+                "- 当用户要求设计/拆解一套目标 BD 的搭建方案，或询问「这套 BD 要多少钱」「给我市集采购清单和链接」「怎么买齐装备」时，**务必调用 `generate_build_shopping_list` 工具**（传入各部位暗金名/底材/核心词缀需求，或对刚导入的 PoB 构筑直接传 `use_latest_build=true`）。\n"
+                "- 工具会返回含**国服 1.0 市集一键直达采购链接**的 `markdown_table` 以及全套造价/扣除已拥有装备后的追加预算；请将工具生成的 `markdown_table` **原样完整保留并呈现在回答中**，绝不自行删改或编造 URL！\n"
+            )
+            return base + addon
+
+        wrapped_prompt._p2f_shopping_wrapped = True  # type: ignore[attr-defined]
+        agent_demo.build_system_prompt = wrapped_prompt
+        if hasattr(web_ui, "build_system_prompt"):
+            web_ui.build_system_prompt = wrapped_prompt
