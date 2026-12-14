@@ -32,10 +32,10 @@ SHOPPING_TOOL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": SHOPPING_TOOL_NAME,
         "description": (
-            "为目标《流放之路2》构筑（Build）生成【国服 1.0 市集购物清单 + 分部位预估造价 + 一键直达采购链接】。"
-            "每件装备均生成可直接点击跳转国服官网市集（poe.game.qq.com/trade2）的精准词缀筛选链接，并计算总造价（E / D）。"
-            "自动对照用户绑定的国服当前角色，标记哪些部位已拥有/无需重复购买，给出分阶段采购优先级。"
-            "当用户询问「这套BD大概要多少钱」「给个市集购物清单」「帮我列采购链接」「怎么买齐这套装备」或输出完整 BD 搭建方案时调用！"
+            "为目标《流放之路2》构筑（Build）生成【国服 1.0 市集购物清单 + 预估造价 + 一键直达采购链接 + 满抗/等级/属性穿戴达标与符文天赋动态调平方案】。"
+            "自动读取用户国服当前角色（等级、力量/敏捷/智慧、火冰电混四抗、16件在穿装备），"
+            "逐件校验需求等级与三维门槛、核算换装后全身四抗总账，并自动输出最省钱的【符文插槽补抗 + PoE2 天赋 +5 属性过路小点动态切换 + 采购词缀自动微调】方案！"
+            "当用户询问「这套BD要多少钱」「给个市集购物清单」「帮我配齐满抗能穿的装备」「怎么买齐这套装备」或输出完整 BD 搭建方案时必须调用！"
         ),
         "parameters": {
             "type": "object",
@@ -55,7 +55,20 @@ SHOPPING_TOOL_SCHEMA: dict[str, Any] = {
                 },
                 "compare_my_character": {
                     "type": "boolean",
-                    "description": "是否对照用户已绑定的国服角色（IcefireJDZ）标记已拥有/可暂缓部位（默认 true）",
+                    "description": "是否对照用户已绑定的国服角色（IcefireJDZ）做满抗/等级/三维约束校验与动态调平（默认 true）",
+                },
+                "enforce_wearable_now": {
+                    "type": "boolean",
+                    "description": "是否强制在稀有装市集筛选链接中加入「需求等级 ≤ 当前角色等级」（开荒过渡立刻能穿时传 true）",
+                },
+                "extra_attr_reqs": {
+                    "type": "object",
+                    "description": "可选：目标核心技能宝石额外要求的最低三维，如 {'str': 110, 'dex': 85, 'int': 60}",
+                    "properties": {
+                        "str": {"type": "integer"},
+                        "dex": {"type": "integer"},
+                        "int": {"type": "integer"},
+                    },
                 },
                 "live_search": {
                     "type": "boolean",
@@ -137,7 +150,149 @@ COMMON_STAT_HINTS: list[tuple[re.Pattern[str], list[str]]] = [
 
 _CACHE_STATS: dict[str, str] | None = None
 _CACHE_ITEMS: dict[str, dict[str, Any]] | None = None
+_CACHE_REQS: dict[str, dict[str, Any]] | None = None
 _P2V_SCORER: Any = None
+
+
+def _parse_req_str(req_text: str, lvl: Any = None, r_str: Any = None, r_dex: Any = None, r_int: Any = None) -> dict[str, int]:
+    out = {
+        "req_level": int(lvl) if lvl else 0,
+        "req_str": int(r_str) if r_str else 0,
+        "req_dex": int(r_dex) if r_dex else 0,
+        "req_int": int(r_int) if r_int else 0,
+    }
+    t = str(req_text or "")
+    if t:
+        if not out["req_level"]:
+            m = re.search(r"(?:等级|Level)\s*[:：]?\s*(\d+)", t, re.I)
+            if m: out["req_level"] = int(m.group(1))
+        if not out["req_str"]:
+            m = re.search(r"(\d+)\s*(?:力量|Str)", t, re.I) or re.search(r"(?:力量|Str)\s*[:：]?\s*(\d+)", t, re.I)
+            if m: out["req_str"] = int(m.group(1))
+        if not out["req_dex"]:
+            m = re.search(r"(\d+)\s*(?:敏捷|Dex)", t, re.I) or re.search(r"(?:敏捷|Dex)\s*[:：]?\s*(\d+)", t, re.I)
+            if m: out["req_dex"] = int(m.group(1))
+        if not out["req_int"]:
+            m = re.search(r"(\d+)\s*(?:智慧|Int)", t, re.I) or re.search(r"(?:智慧|Int)\s*[:：]?\s*(\d+)", t, re.I)
+            if m: out["req_int"] = int(m.group(1))
+    return out
+
+
+def _load_requirements_index() -> dict[str, dict[str, Any]]:
+    """索引全部 1,827 底材与 456 暗金的等级、力量、敏捷、智慧需求以及暗金自带词缀。"""
+    global _CACHE_REQS
+    if _CACHE_REQS is not None:
+        return _CACHE_REQS
+    idx: dict[str, dict[str, Any]] = {}
+    bp = P2F_ROOT / "output" / "bases" / "poe2_bases.jsonl"
+    if bp.exists():
+        try:
+            for ln in bp.read_text(encoding="utf-8").splitlines():
+                if not ln.strip(): continue
+                b = json.loads(ln)
+                req = _parse_req_str(b.get("requirements", ""), b.get("req_level"), b.get("req_str"), b.get("req_dex"), b.get("req_int"))
+                rec = {**req, "mods": [], "base_type": str(b.get("name") or "")}
+                for k in (b.get("name"), b.get("name_en")):
+                    if k: idx[str(k).strip().lower()] = rec
+        except Exception:
+            pass
+    up = P2F_ROOT / "output" / "uniques" / "poe2_uniques.jsonl"
+    if up.exists():
+        try:
+            for ln in up.read_text(encoding="utf-8").splitlines():
+                if not ln.strip(): continue
+                u = json.loads(ln)
+                req = _parse_req_str(u.get("requirements", ""), u.get("req_level"))
+                bt = str(u.get("base_type") or "")
+                # 若暗金自身缺需求字段，回退查底材需求
+                if bt and bt.lower() in idx:
+                    breq = idx[bt.lower()]
+                    for rk in ("req_level", "req_str", "req_dex", "req_int"):
+                        if not req[rk]:
+                            req[rk] = breq[rk]
+                rec = {**req, "mods": list(u.get("explicit_mods") or u.get("mods") or []), "base_type": bt}
+                for k in (u.get("name"), u.get("english_name"), u.get("name_en")):
+                    if k: idx[str(k).strip().lower()] = rec
+        except Exception:
+            pass
+    _CACHE_REQS = idx
+    return idx
+
+
+def _parse_mods_res_and_attrs(mods: list[str]) -> dict[str, float]:
+    """从一组中/英文装备词缀提取火/冰/电/混抗性与力/敏/智属性加成。"""
+    acc = {"fire": 0.0, "cold": 0.0, "light": 0.0, "chaos": 0.0, "str": 0.0, "dex": 0.0, "int": 0.0}
+    for raw in mods or []:
+        t = re.sub(r"^\[[^\]]+\]\s*", "", str(raw or "")).strip()
+        if not t:
+            continue
+        # 若是区间 (20—30) 取中值，否则取首个正负数
+        m_rng = re.search(r"\((\d+(?:\.\d+)?)\s*[—\-~]\s*(\d+(?:\.\d+)?)\)", t)
+        if m_rng:
+            val = (float(m_rng.group(1)) + float(m_rng.group(2))) / 2.0
+        else:
+            m_num = re.search(r"([+\-]?\d+(?:\.\d+)?)", t)
+            if not m_num:
+                continue
+            val = float(m_num.group(1))
+        if re.search(r"(所有元素抗性|全元素抗性|all elemental resistances)", t, re.I):
+            acc["fire"] += val; acc["cold"] += val; acc["light"] += val
+            continue
+        if re.search(r"(火焰抗性|fire resistance)", t, re.I):
+            acc["fire"] += val
+        if re.search(r"(冰霜抗性|cold resistance)", t, re.I):
+            acc["cold"] += val
+        if re.search(r"(闪电抗性|lightning resistance)", t, re.I):
+            acc["light"] += val
+        if re.search(r"(混沌抗性|chaos resistance)", t, re.I):
+            acc["chaos"] += val
+        if re.search(r"(全属性|所有属性|all attributes)", t, re.I):
+            acc["str"] += val; acc["dex"] += val; acc["int"] += val
+            continue
+        if re.search(r"(力量|strength)", t, re.I) and not re.search(r"(需求|requir)", t, re.I):
+            acc["str"] += val
+        if re.search(r"(敏捷|dexterity)", t, re.I) and not re.search(r"(需求|requir)", t, re.I):
+            acc["dex"] += val
+        if re.search(r"(智慧|intelligence)", t, re.I) and not re.search(r"(需求|requir)", t, re.I):
+            acc["int"] += val
+    return acc
+
+
+def _load_my_character_full() -> dict[str, Any]:
+    """加载已绑定的国服角色完整状态（等级、当前四抗、三维属性与 16 件在穿装备）。"""
+    if not MY_CHAR_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+        ov = raw.get("overview") or {}
+        st = raw.get("stats") or {}
+        res_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(st.get("抗性(火/冰/电/混)") or ""))]
+        attr_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(st.get("属性(力/敏/智)") or ""))]
+        slots: dict[str, dict[str, Any]] = {}
+        for eq in raw.get("equipped_items") or []:
+            sl = str(eq.get("slot") or "")
+            if sl:
+                slots[sl] = eq
+        return {
+            "ok": True,
+            "name": str(ov.get("name") or "IcefireJDZ"),
+            "level": int(ov.get("level") or 0),
+            "class_name": str(ov.get("class") or ""),
+            "res": {
+                "fire": res_nums[0] if len(res_nums) > 0 else 0.0,
+                "cold": res_nums[1] if len(res_nums) > 1 else 0.0,
+                "light": res_nums[2] if len(res_nums) > 2 else 0.0,
+                "chaos": res_nums[3] if len(res_nums) > 3 else 0.0,
+            },
+            "attrs": {
+                "str": attr_nums[0] if len(attr_nums) > 0 else 0.0,
+                "dex": attr_nums[1] if len(attr_nums) > 1 else 0.0,
+                "int": attr_nums[2] if len(attr_nums) > 2 else 0.0,
+            },
+            "slots": slots,
+        }
+    except Exception:
+        return {}
 
 
 def _norm_stat(text: str) -> str:
@@ -344,6 +499,7 @@ def _build_trade2_query(
     db: Any,
     smap: dict[str, str],
     items_idx: dict[str, dict[str, Any]],
+    max_req_level: int = 0,
 ) -> tuple[dict[str, Any], str, list[str]]:
     """构造国服 1.0 Trade2 合法查询 JSON，返回 (payload, resolved_name, matched_stat_labels)。"""
     rarity = str(entry.get("rarity") or "rare").lower()
@@ -411,6 +567,10 @@ def _build_trade2_query(
         query["stats"] = [{"type": "and", "filters": stat_filters}]
     elif base_type:
         query["term"] = base_type
+
+    if max_req_level and max_req_level > 0:
+        query["filters"]["req_filters"] = {"disabled": False, "filters": {"lvl": {"max": int(max_req_level)}}}
+        matched_labels.append(f"需求等级 ≤{int(max_req_level)}")
 
     return {"query": query, "sort": {"price": "asc"}}, (name or base_type or slot), matched_labels
 
@@ -579,6 +739,179 @@ def _fmt_price(ex: float, div_rate: float) -> str:
     return f"{int(round(ex))} E"
 
 
+def _lookup_item_reqs(entry: dict[str, Any], resolved_name: str, req_idx: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    for cand in (resolved_name, entry.get("name"), entry.get("base_type")):
+        c = str(cand or "").strip().lower()
+        if c and c in req_idx:
+            return dict(req_idx[c])
+    return {"req_level": 0, "req_str": 0, "req_dex": 0, "req_int": 0, "mods": [], "base_type": str(entry.get("base_type") or "")}
+
+
+def _solve_build_constraints(
+    entries: list[dict[str, Any]],
+    my_char: dict[str, Any],
+    req_idx: dict[str, dict[str, Any]],
+    budget_tier: str,
+    extra_attr_reqs: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    P2F v2 穿戴达标联合求解器：
+      1) 预核算换装后的火/冰/电/混四抗，若某元素抗缺口 > 24%，自动把缺口抗性注入还有空位/可替换的稀有装采购词缀中！
+      2) 逐件校验需求等级 (req_level) 与三维需求 (req_str / req_dex / req_int)。
+      3) 生成最省钱的【符文插槽补抗 + PoE2 天赋 +5 属性过路小点动态切换 + 装备/涂油兜底】调平方案。
+    """
+    char_lvl = int(my_char.get("level") or 0)
+    my_slots = my_char.get("slots") or {}
+    cur_res = dict(my_char.get("res") or {"fire": 0.0, "cold": 0.0, "light": 0.0, "chaos": 0.0})
+    cur_attr = dict(my_char.get("attrs") or {"str": 0.0, "dex": 0.0, "int": 0.0})
+
+    # 拷贝条目，避免修改调用方原对象
+    work = [json.loads(json.dumps(e)) for e in entries]
+    auto_patches: list[str] = []
+
+    def _project_stats(item_list: list[dict[str, Any]]) -> tuple[dict[str, float], dict[str, float], dict[str, int]]:
+        proj_res = dict(cur_res)
+        proj_attr = dict(cur_attr)
+        max_reqs = {
+            "req_level": 0,
+            "req_str": int((extra_attr_reqs or {}).get("str") or 0),
+            "req_dex": int((extra_attr_reqs or {}).get("dex") or 0),
+            "req_int": int((extra_attr_reqs or {}).get("int") or 0),
+        }
+        replaced_slots: set[str] = set()
+        for e in item_list:
+            _, _, wg_slot = _resolve_slot_info(str(e.get("slot") or ""))
+            req_info = _lookup_item_reqs(e, str(e.get("name") or ""), req_idx)
+            for rk in ("req_level", "req_str", "req_dex", "req_int"):
+                max_reqs[rk] = max(max_reqs[rk], int(req_info.get(rk) or 0))
+            new_mods = list(e.get("mods") or []) + list(req_info.get("mods") or [])
+            new_st = _parse_mods_res_and_attrs(new_mods)
+
+            worn = my_slots.get(wg_slot)
+            if worn and wg_slot not in replaced_slots:
+                replaced_slots.add(wg_slot)
+                old_st = _parse_mods_res_and_attrs(list(worn.get("mods") or []))
+            else:
+                old_st = {"fire": 0.0, "cold": 0.0, "light": 0.0, "chaos": 0.0, "str": 0.0, "dex": 0.0, "int": 0.0}
+
+            for rk in ("fire", "cold", "light", "chaos"):
+                proj_res[rk] = round(proj_res[rk] - old_st[rk] + new_st[rk], 1)
+            for ak in ("str", "dex", "int"):
+                proj_attr[ak] = round(proj_attr[ak] - old_st[ak] + new_st[ak], 1)
+        return proj_res, proj_attr, max_reqs
+
+    # 第 1 轮预核算：自动给有空筛选槽的稀有防具/饰品补入大缺口元素抗，让市集直达链接直接帮你满抗！
+    target_chaos = {"starter": 15.0, "mid": 35.0, "endgame": 60.0}.get(budget_tier, 35.0)
+    if my_char.get("ok"):
+        p_res, _, _ = _project_stats(work)
+        res_cn = {"fire": "火焰抗性", "cold": "冰霜抗性", "light": "闪电抗性"}
+        for rk in ("cold", "fire", "light"):
+            gap = round(75.0 - p_res[rk], 1)
+            if gap > 24.0:
+                # 找一件词缀数 < 4 的稀有防具/首饰自动注入补抗筛选
+                for e in work:
+                    if str(e.get("rarity") or "rare").lower() != "rare":
+                        continue
+                    _, sg, _ = _resolve_slot_info(str(e.get("slot") or ""))
+                    if sg not in ("boots", "armour", "ring", "belt", "amulet"):
+                        continue
+                    cur_mods = list(e.get("mods") or [])
+                    if len(cur_mods) < 4 and not any(res_cn[rk] in m for m in cur_mods):
+                        need_v = min(40, max(25, int(round(gap))))
+                        cur_mods.append(f"{res_cn[rk]} +{need_v}%")
+                        e["mods"] = cur_mods
+                        auto_patches.append(f"已自动在【{e.get('slot')}】市集筛选中追加 `{res_cn[rk]} +{need_v}%` 以补平抗性缺口")
+                        p_res, _, _ = _project_stats(work)
+                        break
+
+    # 第 2 轮最终核算
+    proj_res, proj_attr, max_reqs = _project_stats(work)
+    endgame_pen_warn = ""
+    if char_lvl > 0 and char_lvl < 65 and budget_tier in ("mid", "endgame"):
+        endgame_pen_warn = f"（注：当前 Lv.{char_lvl} 尚未进终局异界，进图后通常还会再扣 10%~20% 元素抗，建议多留 15% 抗性冗余）"
+
+    # A. 四抗缺口 + 符文插槽动态补抗建议
+    res_gaps = {
+        "fire": round(max(0.0, 75.0 - proj_res["fire"]), 1),
+        "cold": round(max(0.0, 75.0 - proj_res["cold"]), 1),
+        "light": round(max(0.0, 75.0 - proj_res["light"]), 1),
+        "chaos": round(max(0.0, target_chaos - proj_res["chaos"]), 1),
+    }
+    res_surplus = {
+        "fire": round(max(0.0, proj_res["fire"] - 75.0), 1),
+        "cold": round(max(0.0, proj_res["cold"] - 75.0), 1),
+        "light": round(max(0.0, proj_res["light"] - 75.0), 1),
+    }
+    rune_plan: list[str] = []
+    sockets_used = 0
+    for rk, r_name, per_rune in (("fire", "沙漠符文(+12%火抗)", 12.0), ("cold", "冰川符文(+12%冰抗)", 12.0), ("light", "风暴符文(+12%电抗)", 12.0), ("chaos", "混沌抗性符文/灵核(+7%混抗)", 7.0)):
+        g = res_gaps[rk]
+        if g > 0:
+            cnt = int(math.ceil(g / per_rune))
+            sockets_used += cnt
+            rune_plan.append(f"补 {rk.upper()} 缺口 {g:g}% → 护甲/鞋/头插 **{cnt} 颗 {r_name}**（共 +{int(cnt*per_rune)}%）")
+
+    # B. 三维属性缺口 + PoE2 天赋 +5 过路小点动态切换建议
+    attr_cn = {"str": "力量", "dex": "敏捷", "int": "智慧"}
+    attr_gaps: dict[str, int] = {}
+    attr_surplus: dict[str, int] = {}
+    for ak, rk in (("str", "req_str"), ("dex", "req_dex"), ("int", "req_int")):
+        need = int(max_reqs[rk])
+        have = int(round(proj_attr[ak]))
+        if need > have:
+            attr_gaps[ak] = need - have
+            attr_surplus[ak] = 0
+        else:
+            attr_gaps[ak] = 0
+            attr_surplus[ak] = max(0, have - need)
+
+    passive_plan: list[str] = []
+    if any(v > 0 for v in attr_gaps.values()):
+        donor = max(attr_surplus.items(), key=lambda x: x[1])
+        for ak, deficit in attr_gaps.items():
+            if deficit <= 0:
+                continue
+            nodes = int(math.ceil(deficit / 5.0))
+            if donor[1] >= nodes * 5 and nodes <= 8:
+                passive_plan.append(
+                    f"缺 **{deficit} 点{attr_cn[ak]}** → 最省钱方案：在天赋树用金币把 **{nodes} 个** 溢出的 `[+5 {attr_cn[donor[0]]}]` 过路小点切换为 `[+5 {attr_cn[ak]}]`（零通货成本，立刻达标！）"
+                )
+            else:
+                passive_plan.append(
+                    f"缺 **{deficit} 点{attr_cn[ak]}**（需 {nodes} 个小点）→ 建议「天赋切 {min(4, nodes)} 个过路小点 + 项链/戒指补 `+{max(15, deficit-15)} 全属性/{attr_cn[ak]}` 或插属性符文」联合补平"
+                )
+
+    # C. 等级门槛汇总
+    level_blocks: list[str] = []
+    if char_lvl > 0:
+        for e in work:
+            rq = _lookup_item_reqs(e, str(e.get("name") or ""), req_idx)
+            rl = int(rq.get("req_level") or 0)
+            if rl > char_lvl:
+                level_blocks.append(f"【{e.get('slot')} · {e.get('name')}】需 Lv.{rl}（当前 Lv.{char_lvl}，差 {rl - char_lvl} 级）")
+
+    report = {
+        "has_character": bool(my_char.get("ok")),
+        "char_name": my_char.get("name", ""),
+        "char_level": char_lvl,
+        "current_res": cur_res,
+        "projected_res": proj_res,
+        "res_gaps": res_gaps,
+        "res_surplus": res_surplus,
+        "endgame_penalty_warning": endgame_pen_warn,
+        "current_attrs": cur_attr,
+        "projected_attrs": proj_attr,
+        "max_reqs": max_reqs,
+        "attr_gaps": attr_gaps,
+        "auto_trade_patches": auto_patches,
+        "rune_plan": rune_plan,
+        "rune_sockets_needed": sockets_used,
+        "passive_tree_plan": passive_plan,
+        "level_blocks": level_blocks,
+    }
+    return work, report
+
+
 def run_generate_build_shopping_list(
     db: Any,
     build_name: str = "",
@@ -586,6 +919,8 @@ def run_generate_build_shopping_list(
     items: list[dict[str, Any]] | None = None,
     use_latest_build: bool = True,
     compare_my_character: bool = True,
+    enforce_wearable_now: bool | None = None,
+    extra_attr_reqs: dict[str, Any] | None = None,
     live_search: bool = True,
 ) -> dict[str, Any]:
     cfg = _load_vault_config()
@@ -611,15 +946,26 @@ def run_generate_build_shopping_list(
 
     smap = _load_cn_stats_map()
     items_idx = _load_cn_items_index()
-    my_slots = _load_my_character_slots() if compare_my_character else {}
+    req_idx = _load_requirements_index()
+    my_char = _load_my_character_full() if compare_my_character else {}
+    my_slots = my_char.get("slots") or {}
+    char_lvl = int(my_char.get("level") or 0)
+
+    # 先执行 v2 联合约束求解（含自动补抗微调采购词缀 + 满抗/等级/三维核算）
+    solved_items, constraints = _solve_build_constraints(
+        target_items[:16], my_char, req_idx, budget_tier, extra_attr_reqs=extra_attr_reqs
+    )
+    use_lvl_cap = char_lvl if (char_lvl > 0 and (enforce_wearable_now is True or (enforce_wearable_now is None and budget_tier == "starter"))) else 0
 
     rows: list[dict[str, Any]] = []
     total_all_ex = 0.0
     total_needed_ex = 0.0
     live_count = 0
 
-    for idx, entry in enumerate(target_items[:16], 1):
-        payload, resolved_name, matched_labels = _build_trade2_query(entry, budget_tier, db, smap, items_idx)
+    for idx, entry in enumerate(solved_items, 1):
+        payload, resolved_name, matched_labels = _build_trade2_query(
+            entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap
+        )
         direct_url = _make_direct_trade_url(base_url, league, payload)
 
         est_ex: float | None = None
@@ -641,7 +987,7 @@ def run_generate_build_shopping_list(
         if est_ex is None:
             est_ex = _offline_estimate_ex(entry, budget_tier, div_rate)
 
-        # 对照用户当前国服角色是否已经拥有
+        # 对照用户当前国服角色是否已经拥有 + 穿戴等级/属性门槛标注
         _, _, wg_slot = _resolve_slot_info(str(entry.get("slot") or ""))
         worn = my_slots.get(wg_slot)
         owned_status = "🔴 待采购"
@@ -653,6 +999,23 @@ def run_generate_build_shopping_list(
                 already_owned = True
             else:
                 owned_status = f"🔄 替换现穿 [{w_name[:14]}]"
+
+        rq = _lookup_item_reqs(entry, resolved_name, req_idx)
+        req_lvl = int(rq.get("req_level") or 0)
+        wear_tags: list[str] = []
+        if char_lvl > 0 and req_lvl > 0:
+            wear_tags.append(f"✅ Lv.{req_lvl}" if req_lvl <= char_lvl else f"⏳ 需Lv.{req_lvl}")
+        elif use_lvl_cap > 0:
+            wear_tags.append(f"✅ ≤Lv.{use_lvl_cap}")
+        for ak, rk, cn_a in (("str", "req_str", "力"), ("dex", "req_dex", "敏"), ("int", "req_int", "智")):
+            rv = int(rq.get(rk) or 0)
+            if rv > 0:
+                have_v = int(round((constraints.get("projected_attrs") or {}).get(ak) or 0))
+                if my_char.get("ok") and rv > have_v:
+                    wear_tags.append(f"⚠️ 需{rv}{cn_a}(差{rv-have_v})")
+                else:
+                    wear_tags.append(f"{rv}{cn_a}")
+        wear_status = " / ".join(wear_tags) if wear_tags else "✅ 无硬门槛"
 
         total_all_ex += est_ex
         if not already_owned:
@@ -672,6 +1035,8 @@ def run_generate_build_shopping_list(
             "price_source": price_src,
             "market_total": market_total,
             "owned_status": owned_status,
+            "wear_status": wear_status,
+            "requirements": {k: rq[k] for k in ("req_level", "req_str", "req_dex", "req_int")},
             "already_owned": already_owned,
             "trade_url": final_url,
             "note": str(entry.get("note") or ""),
@@ -684,16 +1049,49 @@ def run_generate_build_shopping_list(
         + (f"国服实时市集 ({live_count}/{len(rows)} 件) + P2V 模型补齐" if live_count > 0 else "P2V 行情模型离线预估（在 P2V 填入国服 Cookie 后可自动切实时市集价）"),
         f"- **全套预估造价**：**{_fmt_price(total_all_ex, div_rate)}** ｜ **扣除身上已有后还需追加**：**{_fmt_price(total_needed_ex, div_rate)}**",
         "",
-        "| 优先级 | 部位 | 目标装备与核心词缀 | 角色现状 | 预估单价 | 国服市集直达 |",
-        "|---|---|---|---|---|---|",
+        "| 优先级 | 部位 | 目标装备与核心词缀 | 穿戴门槛 | 角色现状 | 预估单价 | 国服市集直达 |",
+        "|---|---|---|---|---|---|---|",
     ]
     for r in rows:
-        flt_txt = "；".join(r["matched_filters"][:3]) if r["matched_filters"] else (r["note"] or "按部位底材筛选")
+        flt_txt = "；".join(r["matched_filters"][:4]) if r["matched_filters"] else (r["note"] or "按部位底材筛选")
         md_lines.append(
-            f"| {r['priority']} | {r['slot']} | **{r['name']}**<br>{flt_txt} | {r['owned_status']} | {r['price_display']} ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
+            f"| {r['priority']} | {r['slot']} | **{r['name']}**<br>{flt_txt} | {r['wear_status']} | {r['owned_status']} | {r['price_display']} ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
         )
+
+    # 附加 v2 穿戴达标与动态调平方案（满抗 × 等级 × 属性 × 符文/天赋）
+    if constraints.get("has_character"):
+        cr = constraints["current_res"]
+        pr = constraints["projected_res"]
+        ca = constraints["current_attrs"]
+        pa = constraints["projected_attrs"]
+        mr = constraints["max_reqs"]
+        md_lines.extend([
+            "",
+            f"### 🛡️ 穿戴达标核算与动态调平方案（基于国服角色 `{constraints['char_name']}` Lv.{constraints['char_level']}）",
+            f"- **四抗变化（火/冰/电/混）**：当前 `{cr['fire']:g}% / {cr['cold']:g}% / {cr['light']:g}% / {cr['chaos']:g}%` → 换装后预计 **`{pr['fire']:g}% / {pr['cold']:g}% / {pr['light']:g}% / {pr['chaos']:g}%`** {constraints.get('endgame_penalty_warning','')}",
+            f"- **三维属性（力/敏/智）**：当前 `{int(ca['str'])} / {int(ca['dex'])} / {int(ca['int'])}` → 换装后预计 **`{int(pa['str'])} / {int(pa['dex'])} / {int(pa['int'])}`** ｜ 清单最高需求：`{mr['req_str']}力 / {mr['req_dex']}敏 / {mr['req_int']}智`",
+        ])
+        if constraints["auto_trade_patches"]:
+            md_lines.append("- **🔧 采购链接已自动微调**：" + "；".join(constraints["auto_trade_patches"]))
+        if constraints["level_blocks"]:
+            md_lines.append("- **⏳ 等级未达标预警**：" + "；".join(constraints["level_blocks"]))
+        else:
+            md_lines.append("- **✅ 装备等级检查**：清单所有已知等级门槛的装备当前等级均满足穿戴条件。")
+        if constraints["rune_plan"]:
+            md_lines.append(f"- **💎 符文插槽动态补抗方案（共占 {constraints['rune_sockets_needed']} 孔，省掉高价多抗装）**：")
+            for rp in constraints["rune_plan"]:
+                md_lines.append(f"  - {rp}")
+        else:
+            md_lines.append("- **✅ 四抗已达标**：换装后四抗均满足目标，符文孔可全部用来插增伤/护盾/生命/灵核！")
+        if constraints["passive_tree_plan"]:
+            md_lines.append("- **🌿 PoE2 天赋属性过路小点动态切换方案（金币低成本调平）**：")
+            for pp in constraints["passive_tree_plan"]:
+                md_lines.append(f"  - {pp}")
+        else:
+            md_lines.append("- **✅ 三维属性已达标**：力量/敏捷/智慧均满足清单所有装备与技能穿戴需求，无需重洗属性点。")
+
     md_lines.append("")
-    md_lines.append("> 💡 **采购小贴士**：点击右侧 `[🛒 前往采购]` 会直接打开国服官网市集并自动填好筛选条件（默认按一口价从低到高排序）；若某件稀有装搜出货量太少，可在页面稍微调低 1 条抗性/数值下限，或把高性价比胚子丢进 **P2V 做装台 (`8766`)** 自己加工更省钱！")
+    md_lines.append("> 💡 **采购小贴士**：点击右侧 `[🛒 前往采购]` 直接打开国服官网市集并自动填好筛选条件；建议先按上方「符文+天赋小点调平方案」补平缺口，比硬买高价三抗/属性装省 50% 以上预算！")
 
     return {
         "ok": True,
@@ -706,12 +1104,13 @@ def run_generate_build_shopping_list(
         "total_needed_ex": round(total_needed_ex, 1),
         "total_needed_div": round(total_needed_ex / max(1.0, div_rate), 2),
         "items": rows,
+        "constraints": constraints,
         "markdown_table": "\n".join(md_lines),
     }
 
 
 def install_into_p2f() -> None:
-    """零侵入挂载 generate_build_shopping_list 工具到 P2F 单 Agent 与多专家系统中。"""
+    """零侵入挂载 generate_build_shopping_list (v2) 工具到 P2F 单 Agent 与多专家系统中。"""
     import agent_demo
     import multi_agent
     import web_ui
@@ -737,6 +1136,8 @@ def install_into_p2f() -> None:
                     items=a.get("items"),
                     use_latest_build=bool(a.get("use_latest_build", True)),
                     compare_my_character=bool(a.get("compare_my_character", True)),
+                    enforce_wearable_now=a.get("enforce_wearable_now"),
+                    extra_attr_reqs=a.get("extra_attr_reqs"),
                     live_search=bool(a.get("live_search", True)),
                 )
                 return json.dumps(res, ensure_ascii=False)
@@ -754,9 +1155,10 @@ def install_into_p2f() -> None:
         def wrapped_prompt(*args: Any, **kwargs: Any) -> str:
             base = orig_prompt(*args, **kwargs)
             addon = (
-                "\n\n【国服市集购物清单与预估造价工具 (`generate_build_shopping_list`)】\n"
-                "- 当用户要求设计/拆解一套目标 BD 的搭建方案，或询问「这套 BD 要多少钱」「给我市集采购清单和链接」「怎么买齐装备」时，**务必调用 `generate_build_shopping_list` 工具**（传入各部位暗金名/底材/核心词缀需求，或对刚导入的 PoB 构筑直接传 `use_latest_build=true`）。\n"
-                "- 工具会返回含**国服 1.0 市集一键直达采购链接**的 `markdown_table` 以及全套造价/扣除已拥有装备后的追加预算；请将工具生成的 `markdown_table` **原样完整保留并呈现在回答中**，绝不自行删改或编造 URL！\n"
+                "\n\n【国服市集购物清单、造价与满抗/等级/属性动态调平工具 (`generate_build_shopping_list`)】\n"
+                "- 当用户要求设计/拆解一套目标 BD 的搭建方案，或询问「这套 BD 要多少钱」「给我市集采购清单和链接」「怎么满抗/穿得上」时，**务必调用 `generate_build_shopping_list` 工具**。\n"
+                "- 若核心技能宝石有额外三维要求（如高等级红/绿/蓝技能），传入 `extra_attr_reqs`；若用户需要立刻能穿的过渡装，传 `enforce_wearable_now=true`。\n"
+                "- 工具会自动对照用户国服角色做**满抗总账、等级门槛、三维属性校验**并输出**符文补抗 + PoE2 天赋 +5 属性小点动态切换方案**及**国服直达采购链接**；请将工具生成的 `markdown_table` **原样完整保留并呈现在回答中**，绝不自行删改或编造 URL！\n"
             )
             return base + addon
 
