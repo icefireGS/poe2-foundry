@@ -1991,7 +1991,25 @@ def run_plan_passive_tree_for_budget(
             cand_targets = [x for x in cand_targets if x not in alloc_main]
             included.append({"name": nodes[cid].get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "顺路补强(目标树)"})
 
-    # 7. 规划升华树（严格 ≤ asc_budget）
+    # 7. 规划升华树（严格 ≤ asc_budget；精准识别 1.0 万兵之主等「0 点免费子选项节点」如 Artefacts / Weapon Mastery，避免把免费子选项误算进升华点！）
+    def _is_free_asc_subchoice(nid: str) -> bool:
+        nm = str((nodes.get(nid) or {}).get("n") or "").lower()
+        return any(
+            k in nm
+            for k in (
+                "artefacts(",
+                "weapon mastery:",
+                "warband:",
+            )
+        )
+
+    def _real_asc_cost(node_ids_iter: Any) -> int:
+        return sum(
+            1
+            for x in node_ids_iter
+            if x != start_asc and not _is_free_asc_subchoice(x)
+        )
+
     alloc_asc: set[str] = {start_asc} if start_asc else set()
     asc_included: list[dict[str, Any]] = []
     asc_deferred: list[dict[str, Any]] = []
@@ -2003,7 +2021,7 @@ def run_plan_passive_tree_for_budget(
                 str(nodes[nid].get("n") or "")
                 for nid in target_pob_ids
                 if nodes[nid].get("asc") == chosen_asc and nodes[nid].get("t") == "升华天赋" and nodes[nid].get("s")
-            ][:4]
+            ][:6]
         for raw_a in asc_list:
             aid = _resolve_node(raw_a, want_asc_pool=True)
             if not aid:
@@ -2011,12 +2029,25 @@ def run_plan_passive_tree_for_budget(
             p_a = _shortest_path(alloc_asc, aid, "asc")
             if p_a is None:
                 continue
-            spent_a = len(alloc_asc) - 1
-            if spent_a + len(p_a) <= asc_budget:
+            spent_a = _real_asc_cost(alloc_asc)
+            cost_a = _real_asc_cost(p_a)
+            if spent_a + cost_a <= asc_budget:
                 alloc_asc.update(p_a)
-                asc_included.append({"name": nodes[aid].get("n"), "added_points": len(p_a), "cum_asc_points": len(alloc_asc) - 1})
+                asc_included.append({
+                    "name": nodes[aid].get("n"),
+                    "added_asc_points": cost_a,
+                    "added_graph_nodes": len(p_a),
+                    "cum_asc_points": _real_asc_cost(alloc_asc),
+                })
             else:
-                asc_deferred.append({"name": nodes[aid].get("n"), "needed_asc_points": len(p_a), "reason": "留待后续升华试炼"})
+                asc_deferred.append({"name": nodes[aid].get("n"), "needed_asc_points": cost_a, "reason": "留待后续升华试炼"})
+        # 若已点出 Manifold Master 且目标满级树里有对应的免费 Weapon Mastery 子选项，顺带免费补上
+        if target_pob_ids:
+            for nid in target_pob_ids:
+                if nid not in alloc_asc and nodes[nid].get("asc") == chosen_asc and _is_free_asc_subchoice(nid):
+                    p_free = _shortest_path(alloc_asc, nid, "asc")
+                    if p_free and _real_asc_cost(p_free) == 0:
+                        alloc_asc.update(p_free)
 
     # 8. 计算与用户国服当前角色的洗点差异
     planned_main_no_start = alloc_main - {start_main}
@@ -2031,7 +2062,7 @@ def run_plan_passive_tree_for_budget(
     # 9. 落盘并推送到前端天赋树视图（✨ AI 现阶段方案）
     all_plan_ids = sorted(planned_main_no_start) + sorted(alloc_asc - ({start_asc} if start_asc else set()))
     spent_main_final = len(planned_main_no_start)
-    spent_asc_final = max(0, len(alloc_asc) - (1 if start_asc else 0))
+    spent_asc_final = _real_asc_cost(alloc_asc)
     label = (plan_title or "").strip() or f"AI现阶段方案 ({chosen_asc or chosen_cls} · {spent_main_final}/{budget_points}点)"
     plan_payload = {
         "kind": "ai_plan",
