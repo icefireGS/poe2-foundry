@@ -346,6 +346,7 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         "jewels": jewel_list,
         "passive_tree": {
             "total_allocated_nodes": len(hashes),
+            "node_ids": hashes,
             "ascendancy_nodes": asc_nodes,
             "keystones": keystones,
             "notables": notables,

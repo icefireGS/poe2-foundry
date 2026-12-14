@@ -439,6 +439,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
     asc_nodes: list[dict[str, Any]] = []
     keystones: list[dict[str, Any]] = []
     notables: list[dict[str, Any]] = []
+    node_ids: list[str] = []
     total_nodes = 0
     unmatched_node_count = 0
 
@@ -448,7 +449,6 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
         specs = tree_el.findall("Spec")
         spec_el = specs[active_spec_idx - 1] if 1 <= active_spec_idx <= len(specs) else (specs[0] if specs else None)
         if spec_el is not None:
-            node_ids: list[str] = []
             nodes_str = spec_el.attrib.get("nodes", "")
             if nodes_str:
                 node_ids.extend([n.strip() for n in nodes_str.split(",") if n.strip()])
@@ -518,6 +518,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
         "skill_groups": skill_groups,
         "passive_tree": {
             "total_allocated_nodes": total_nodes,
+            "node_ids": node_ids,
             "ascendancy_nodes": asc_nodes,
             "keystones": keystones,
             "notables": notables,
@@ -1193,6 +1194,13 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 (_dbg_dir / "last_ext_profile.md").write_text(final_wg_prompt, encoding="utf-8")
             except Exception:
                 pass
+            wg_tree_sync = {
+                "kind": "mine",
+                "class_name": str(ov.get("class") or ""),
+                "ascendancy": str(ov.get("class") or ""),
+                "node_ids": list((wg_res.get("passive_tree") or {}).get("node_ids") or []),
+                "label": f"我的国服角色 {ov.get('name','?')} Lv.{ov.get('level','?')}",
+            }
             return {
                 "prompt": final_wg_prompt,
                 "summary": f"国服角色 {ov.get('name','?')} Lv.{ov.get('level','?')}（已绑定）",
@@ -1201,6 +1209,7 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 "matched_skills": len(wg_res.get("skill_groups") or []),
                 "auto_send": bool(payload.get("auto_send", True)),
                 "new_chat": bool(payload.get("new_chat", True)),
+                "tree_sync": wg_tree_sync if wg_tree_sync["node_ids"] else None,
             }
     except Exception as e:
         try:
@@ -1558,6 +1567,20 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
         except Exception:
             pass
 
+    # 构造自动同步天赋树数据（用于导入后自动清空旧加点并完整绘制目标 BD 128 点天赋树）
+    tree_sync_obj: dict[str, Any] | None = None
+    if parsed_pob is not None:
+        _ov_t = parsed_pob.get("overview") or {}
+        _pt_ids = list((parsed_pob.get("passive_tree") or {}).get("node_ids") or [])
+        if _pt_ids:
+            tree_sync_obj = {
+                "kind": "target",
+                "class_name": str(_ov_t.get("class") or ""),
+                "ascendancy": str(_ov_t.get("ascendancy") or ""),
+                "node_ids": _pt_ids,
+                "label": f"导入BD: {_ov_t.get('ascendancy') or _ov_t.get('class') or '?'} Lv.{_ov_t.get('level','?')}",
+            }
+
     # 落盘方便调试检查
     try:
         _dbg_dir = Path(__file__).resolve().parent
@@ -1565,6 +1588,10 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         (_dbg_dir / "last_ext_profile.md").write_text(final_prompt, encoding="utf-8")
+        if tree_sync_obj:
+            (_dbg_dir / "last_tree_sync.json").write_text(
+                json.dumps(tree_sync_obj, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
     except Exception:
         pass
 
@@ -1576,7 +1603,65 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
         "matched_skills": matched_s_cnt,
         "auto_send": bool(payload.get("auto_send", True)),
         "new_chat": bool(payload.get("new_chat", True)),
+        "tree_sync": tree_sync_obj,
     }
+
+
+def get_saved_tree_sync_payload() -> dict[str, Any]:
+    """返回本地最近导入的目标 BD 天赋树（target）与我的国服角色天赋树（mine），供前端一键同步/切换。"""
+    base_dir = Path(__file__).resolve().parent
+    target: dict[str, Any] | None = None
+    mine: dict[str, Any] | None = None
+
+    ts_file = base_dir / "last_tree_sync.json"
+    if ts_file.exists():
+        try:
+            d = json.loads(ts_file.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("node_ids"):
+                target = d
+        except Exception:
+            pass
+    if target is None:
+        dbg_xml = base_dir / "last_pob_debug.xml"
+        if dbg_xml.exists():
+            try:
+                root = ET.fromstring(dbg_xml.read_text(encoding="utf-8"))
+                b_el = root.find("Build")
+                spec = root.find(".//Tree/Spec")
+                ids = [x.strip() for x in (spec.attrib.get("nodes") or "").split(",") if x.strip()] if spec is not None else []
+                if ids:
+                    cls_n = (b_el.attrib.get("className") or "") if b_el is not None else ""
+                    asc_n = (b_el.attrib.get("ascendClassName") or "") if b_el is not None else ""
+                    lvl_n = (b_el.attrib.get("level") or "") if b_el is not None else ""
+                    target = {
+                        "kind": "target",
+                        "class_name": cls_n,
+                        "ascendancy": asc_n,
+                        "node_ids": ids,
+                        "label": f"导入BD: {asc_n or cls_n or '?'} Lv.{lvl_n}",
+                    }
+            except Exception:
+                pass
+
+    my_file = base_dir / "my_cn_character.json"
+    if my_file.exists():
+        try:
+            mc = json.loads(my_file.read_text(encoding="utf-8"))
+            ov = mc.get("overview") or {}
+            pt = mc.get("passive_tree") or {}
+            m_ids = [str(x) for x in (pt.get("node_ids") or []) if str(x).strip()]
+            if m_ids:
+                mine = {
+                    "kind": "mine",
+                    "class_name": str(ov.get("class") or ""),
+                    "ascendancy": str(ov.get("class") or ""),
+                    "node_ids": m_ids,
+                    "label": f"我的国服号: {ov.get('name','?')} Lv.{ov.get('level','?')}",
+                }
+        except Exception:
+            pass
+
+    return {"ok": True, "target": target, "mine": mine}
 
 
 _P2F_EXT_BRIDGE_SCRIPT = r"""
@@ -1622,6 +1707,143 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     el._t = setTimeout(() => { el.style.opacity = "0"; }, 4500);
   }
 
+  function _matchName(hay, needle) {
+    const h = String(hay || "").toLowerCase();
+    const n = String(needle || "").trim().toLowerCase();
+    if (!h || !n) return false;
+    return h === n || h.includes(n) || n.includes(h);
+  }
+
+  async function syncImportedPassiveTree(ts, openTreeTab) {
+    try {
+      if (!ts || !Array.isArray(ts.node_ids) || !ts.node_ids.length) return false;
+      if (typeof ensureTreeLoaded !== "function" || typeof TREE === "undefined") return false;
+      if (openTreeTab && typeof switchLeftTab === "function") switchLeftTab("tree");
+      await ensureTreeLoaded();
+
+      // 1. 清除残留的旧 AI 局部路线与预览线，彻底杜绝新旧路线叠成乱线三角！
+      if (typeof clearTreeAiPath === "function") {
+        clearTreeAiPath();
+      } else {
+        TREE.aiNodes = new Set();
+        TREE.aiEdges = new Set();
+        TREE.aiLegs = [];
+        TREE.aiCost = 0;
+        TREE.previewNodes = new Set();
+        TREE.previewEdges = new Set();
+      }
+
+      // 2. 自动定位基础职业与升华职业（支持英文/中文名模糊匹配 + 从升华节点反推）
+      const idSet = new Set(ts.node_ids.map(x => String(x)));
+      let inferredAsc = "";
+      for (const id of idSet) {
+        const nd = TREE.nodes[id];
+        if (nd && nd.asc) { inferredAsc = nd.asc; break; }
+      }
+      const wantAsc = inferredAsc || ts.ascendancy || "";
+      const wantCls = ts.class_name || "";
+
+      let matchedGroup = null;
+      let matchedAscName = "";
+      for (const g of (TREE.classGroups || [])) {
+        const ascHit = (g.ascendancies || []).find(a =>
+          (wantAsc && _matchName(a.name, wantAsc))
+        );
+        if (ascHit) {
+          matchedGroup = g;
+          matchedAscName = ascHit.name;
+          break;
+        }
+      }
+      if (!matchedGroup && wantCls) {
+        matchedGroup = (TREE.classGroups || []).find(g =>
+          (g.names || []).some(nm => _matchName(nm, wantCls))
+        ) || null;
+      }
+
+      if (matchedGroup && typeof setTreeClass === "function") {
+        setTreeClass(matchedGroup.start, false);
+      } else if (TREE.startId) {
+        TREE.alloc = new Set([TREE.startId]);
+        TREE.ascAlloc = new Set(TREE.ascStartId ? [TREE.ascStartId] : []);
+      }
+
+      if (matchedAscName && typeof setTreeAsc === "function") {
+        setTreeAsc(matchedAscName, true);
+      }
+
+      // 3. 批量写入主天赋树与升华天赋节点，并自动识别涂油节点
+      let mainAdded = 0, ascAdded = 0;
+      const anointCandidates = [];
+      for (const id of idSet) {
+        const n = TREE.nodes[id];
+        if (!n) continue;
+        if (n.asc) {
+          if (!TREE.ascKey || n.asc === TREE.ascKey) {
+            if (!TREE.ascAlloc.has(id)) {
+              TREE.ascAlloc.add(id);
+              ascAdded++;
+            }
+          }
+        } else if (n.sp) {
+          if (n.a) anointCandidates.push(id);
+        } else {
+          if (!TREE.alloc.has(id)) {
+            TREE.alloc.add(id);
+            mainAdded++;
+          }
+        }
+      }
+      if (anointCandidates.length === 1) {
+        TREE.anointId = anointCandidates[0];
+      }
+
+      // 4. 刷新连通性、状态栏、本地缓存并自动聚焦缩放到已点天赋区域！
+      if (typeof treeOnBuildChanged === "function") treeOnBuildChanged();
+      if (typeof treeFocusNodes === "function" && TREE.alloc.size > 1) {
+        setTimeout(() => {
+          try { treeFocusNodes([...TREE.alloc]); } catch (e) {}
+        }, 80);
+      }
+      const spentMain = typeof treeSpent === "function" ? treeSpent("main") : mainAdded;
+      const spentAsc = typeof treeSpent === "function" ? treeSpent("asc") : ascAdded;
+      const msg = `🌳 已自动同步完整天赋树：${ts.label || matchedAscName || "导入构筑"}（主树 ${spentMain} 点 + 升华 ${spentAsc} 点）`;
+      if (typeof treeToast === "function") treeToast(msg);
+      showExtToast(msg);
+      return true;
+    } catch (err) {
+      console.warn("[P2F] syncImportedPassiveTree failed:", err);
+      return false;
+    }
+  }
+
+  function injectTreeSyncButtons() {
+    const tb = document.querySelector(".tree-toolbar");
+    if (!tb || document.getElementById("p2f-btn-sync-target")) return;
+    const mkBtn = (id, text, title, kind) => {
+      const b = document.createElement("button");
+      b.id = id;
+      b.className = "btn";
+      b.textContent = text;
+      b.title = title;
+      b.style.cssText = "border-color:#d4a64a66;color:#f0bd63;";
+      b.onclick = async () => {
+        try {
+          const r = await fetch("/api/ext_tree_sync", { cache: "no-store" }).then(x => x.json());
+          const ts = r && r[kind];
+          if (!ts || !ts.node_ids || !ts.node_ids.length) {
+            if (typeof treeToast === "function") treeToast(kind === "target" ? "暂无已导入的目标 BD 天赋树" : "暂无已同步的国服角色天赋节点（刷新一次国服角色即可）", true);
+            return;
+          }
+          await syncImportedPassiveTree(ts, true);
+        } catch (e) {}
+      };
+      return b;
+    };
+    tb.appendChild(mkBtn("p2f-btn-sync-target", "🎯 导入BD树", "一键清空旧加点并完整绘制最近导入的目标 BD 天赋树", "target"));
+    tb.appendChild(mkBtn("p2f-btn-sync-mine", "👤 我的国服树", "一键清空旧加点并完整绘制我的国服角色当前天赋树", "mine"));
+  }
+
   function applyExtItem(item) {
     const inp = document.getElementById("chat-input");
     if (!inp) return;
@@ -1636,6 +1858,9 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     inp.focus();
     const extra = (item.has_pob ? "（前端数据+PoB天赋已融合）" : "（前端实时数据）");
     showExtToast("已从浏览器扩展导入：" + (item.summary || "构筑") + " " + extra);
+    if (item.tree_sync && item.tree_sync.node_ids && item.tree_sync.node_ids.length) {
+      syncImportedPassiveTree(item.tree_sync, false);
+    }
     if (item.auto_send && typeof sendChat === "function") {
       setTimeout(() => {
         try {
@@ -1664,7 +1889,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     } catch (e) {}
   }
 
-  setTimeout(pollInbox, 350);
+  setTimeout(() => { injectTreeSyncButtons(); pollInbox(); }, 350);
   setInterval(pollInbox, 1200);
 })();
 </script>
@@ -1951,6 +2176,9 @@ def install_into_p2f() -> None:
             path_only = handler_self.path.split("?", 1)[0]
             if path_only == "/api/ext_ping":
                 _send_cors_json(handler_self, {"ok": True, "service": "poe2-foundry", "boot_id": _EXT_BOOT_ID})
+                return
+            if path_only == "/api/ext_tree_sync":
+                _send_cors_json(handler_self, get_saved_tree_sync_payload())
                 return
             if path_only == "/api/ext_inbox":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler_self.path).query)
