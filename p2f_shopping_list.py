@@ -153,7 +153,12 @@ COMMON_STAT_HINTS: list[tuple[re.Pattern[str], list[str]]] = [
     (re.compile(r"暴击率提高|critical.*chance", re.I), ["暴击率提高 #%"]),
     (re.compile(r"暴击伤害加成|critical.*bonus|critical.*multiplier", re.I), ["+#% 暴击伤害加成"]),
     (re.compile(r"法术伤害提高|increased spell damage", re.I), ["法术伤害提高 #%"]),
-    (re.compile(r"攻击.*元素伤害|元素伤害提高|increased elemental damage", re.I), ["攻击技能的元素伤害提高 #%", "元素伤害提高 #%"]),
+    (re.compile(r"攻击.*元素伤害|increased elemental damage with attack", re.I), ["攻击技能的元素伤害提高 #%"]),
+    (re.compile(r"元素伤害提高|increased elemental damage", re.I), ["元素伤害提高 #%"]),
+    (re.compile(r"攻击伤害提高|increased attack damage", re.I), ["攻击伤害提高 #%"]),
+    (re.compile(r"剑.*伤害|damage with swords", re.I), ["剑类伤害提高 #%"]),
+    (re.compile(r"击败.*回复.*生命|recover.*life on kill", re.I), ["当敌人在你的在场范围内被击败时，回复你生命上限的 #%"]),
+    (re.compile(r"生命偷取量|amount of life leeched", re.I), ["生命偷取量提高 #%"]),
     (re.compile(r"易燃|点燃幅度|ignite.*magnitude|flammability", re.I), ["易燃强度提高 #%"]),
     (re.compile(r"护甲.*作用于.*元素|armour.*applies.*elemental", re.I), ["#% 的护甲同样作用于元素伤害"]),
     (re.compile(r"击败.*获得.*魔力|mana on kill", re.I), ["每击败一名敌人获得 # 点魔力"]),
@@ -512,10 +517,15 @@ def _resolve_slot_info(slot_text: str) -> tuple[str, str, str]:
 
 def _match_stat_id_and_val(mod_text: str, smap: dict[str, str], val_mult: float) -> tuple[str, float | None]:
     clean = re.sub(r"^\[[^\]]+\]\s*", "", str(mod_text or "")).strip()
+    clean_low = clean.lower()
     nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", clean)]
+    is_skill_lvl = any(k in clean_low for k in ("level of all", "技能等级"))
     val: float | None = None
-    if len(nums) >= 2 and re.search(r"\d+\s*[-—~至]\s*\d+", clean):
-        val = float(int(round(((nums[0] + nums[1]) / 2.0) * val_mult)))
+    if is_skill_lvl and nums:
+        # 技能等级 (+1/+2/+3) 是核心词缀，不按过渡期比例误缩成 +1
+        val = float(max(1, int(round(nums[0]))))
+    elif len(nums) >= 2 and re.search(r"\d+\s*(?:[-—~至]|to)\s*\d+", clean_low):
+        val = float(max(1, int(round(((nums[0] + nums[1]) / 2.0) * val_mult))))
     elif nums:
         v = nums[0] * val_mult
         val = float(max(1, int(round(v)))) if v <= 6 else float(int(round(v)))
@@ -599,6 +609,9 @@ def _build_trade2_query(
     mods = [str(m) for m in (entry.get("mods") or []) if str(m).strip()]
 
     val_mult = {"starter": 0.72, "mid": 0.86, "endgame": 0.96}.get(budget_tier, 0.86)
+    if max_req_level and 0 < int(max_req_level) <= 65 and budget_tier != "endgame":
+        # 过渡期（角色 ≤65 级）抄满级 PoB 稀有装时，将 T1 生命/点伤/护甲转元素阈值平滑降到合理档位，避免 0 挂单或天价
+        val_mult = min(val_mult, 0.55)
     trade_cat, _, _ = _resolve_slot_info(slot + " " + base_type)
 
     query: dict[str, Any] = {
@@ -639,6 +652,8 @@ def _build_trade2_query(
         if hit_bt and hit_bt.get("type"):
             query["type"] = hit_bt["type"]
 
+    # 稀有装筛选词缀上限：开荒/中配限 3 条（珠宝限 2 条），避免照搬满级 4T1 毕业词缀导致搜价飙到几 D 或 0 挂单！
+    max_filters = 2 if trade_cat == "jewel" else (3 if budget_tier in ("starter", "mid") else 4)
     stat_filters: list[dict[str, Any]] = []
     seen_sids: set[str] = set()
     for m in mods:
@@ -650,7 +665,7 @@ def _build_trade2_query(
                 sf["value"] = {"min": val}
             stat_filters.append(sf)
             matched_labels.append(f"{m} (≥{val:g})" if val else m)
-        if len(stat_filters) >= 4:
+        if len(stat_filters) >= max_filters:
             break
 
     if stat_filters:
@@ -841,15 +856,67 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                 m_jid = re.search(r"(\d+)", slot_raw)
                 slot_cn = f"珠宝(孔{m_jid.group(1)})" if m_jid else "珠宝"
             rar = str(it.get("rarity") or "Rare").lower()
-            nm = str(it.get("name") or it.get("base_type") or slot_cn)
-            # 过滤掉符文行，保留词缀
-            mods_clean = [m for m in (it.get("mods") or []) if not str(m).startswith(("Rune:", "[符文]"))][:6]
+            bt_str = str(it.get("base_type") or "")
+            # 过滤掉符文行，并把核心输出/功能词缀（+技能等级/移速/护甲转元素/点伤/精魂/生命）排到前面，防止中低预算截断时漏掉关键词缀！
+            raw_mods = [m for m in (it.get("mods") or []) if not str(m).startswith(("Rune:", "[符文]"))]
+
+            def _mod_prio(m_txt: str) -> int:
+                ml = str(m_txt or "").lower()
+                is_desecrated = "[渎灵]" in ml or "[desecrated]" in ml
+                if any(k in ml for k in ("level of all", "技能等级", "movement speed", "移动速度")):
+                    return 0
+                if any(k in ml for k in ("armour also applies", "护甲同样作用于", "spirit", "精魂")):
+                    return 1
+                if any(k in ml for k in ("adds ", "附加", "increased fire", "increased elemental", "increased attack", "attack speed", "火焰伤害", "元素伤害", "攻击速度")):
+                    return 5 if is_desecrated else 2
+                if any(k in ml for k in ("maximum life", "最大生命", "energy shield", "能量护盾")):
+                    return 3
+                return 4
+
+            # 同部位最多保留 1 条点伤词缀在生命之前，避免双点伤挤掉 +最大生命 导致搜价过严
+            sorted_raw = sorted(raw_mods, key=_mod_prio)
+            mods_clean_ordered: list[str] = []
+            deferred_flat: list[str] = []
+            seen_flat = False
+            for _m in sorted_raw:
+                _ml = str(_m or "").lower()
+                if ("adds " in _ml or "附加" in _ml) and ("damage" in _ml or "伤害" in _ml):
+                    if seen_flat:
+                        deferred_flat.append(_m)
+                        continue
+                    seen_flat = True
+                mods_clean_ordered.append(_m)
+            mods_clean = (mods_clean_ordered + deferred_flat)[:6]
+            if rar == "unique":
+                nm = str(it.get("name") or bt_str or slot_cn)
+            else:
+                # 稀有装用直观中文名替代 PoB 随机英文名（如 Mind Cowl (Fierce Greathelm) -> 稀有头盔 / 稀有蓝玉珠宝）
+                if sl_low.startswith("jewel"):
+                    j_cn = {"ruby": "红玉", "sapphire": "蓝玉", "emerald": "翠绿", "diamond": "宝钻"}.get(bt_str.lower(), "")
+                    nm = f"稀有{j_cn}珠宝"
+                else:
+                    tags = []
+                    joined_m = " ".join(mods_clean).lower()
+                    if "level of all melee" in joined_m or "近战技能" in joined_m:
+                        tags.append("+2近战")
+                    elif "level of all spell" in joined_m or "法术技能" in joined_m:
+                        tags.append("+法术等级")
+                    if "movement speed" in joined_m or "移动速度" in joined_m:
+                        tags.append("移速")
+                    if "armour also applies" in joined_m or "护甲同样作用于" in joined_m:
+                        tags.append("护甲转元素")
+                    if "fire damage to attacks" in joined_m or "火焰伤害" in joined_m:
+                        tags.append("火伤")
+                    if "maximum life" in joined_m or "生命" in joined_m:
+                        tags.append("高生命")
+                    tag_s = f"（{'/'.join(tags[:2])}）" if tags else ""
+                    nm = f"稀有{slot_cn}{tag_s}"
             out.append({
                 "slot": slot_cn,
                 "priority": "P0核心必买" if rar == "unique" else "P1高优先",
                 "rarity": "unique" if rar == "unique" else "rare",
                 "name": nm,
-                "base_type": str(it.get("base_type") or ""),
+                "base_type": bt_str,
                 "mods": mods_clean,
                 "note": "源自目标构筑原配",
             })

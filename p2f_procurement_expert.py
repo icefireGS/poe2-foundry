@@ -1854,19 +1854,47 @@ def run_optimize_budget_purchase(
                     "is_keep": False,
                 })
 
-            # 若最便宜的非现穿候选仍超过预算 65%（典型如 19D 索伏之血 vs 285E 预算），自动加入低价稀有过渡替代选项！
+            # 若最便宜的非现穿候选仍超过预算 65%（如 19D 索伏之血 或 3D 三词缀毕业手套 vs 2D 预算），自动加入低价过渡替代选项！
             min_buy_p = min((float(o["price_ex"]) for o in new_opts), default=0.0)
-            if str(entry.get("rarity") or "").lower() == "unique" and min_buy_p > budget_ex * 0.65 and not any(o.get("is_transitional") for o in new_opts):
-                trans = _make_transitional_rare_option(
-                    entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
-                    offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl, budget_ex=budget_ex,
-                )
-                if trans:
-                    trans["price_source"] = trans.get("price_source") or "过渡替代"
-                    new_opts.append(trans)
-                    # 动态扣减已规划的过渡补抗，避免把每件过渡装都塞满同一条抗性
-                    for rk in ("fire", "cold", "light", "chaos"):
-                        rem_res_gaps[rk] = max(0.0, rem_res_gaps[rk] - float((trans.get("res") or {}).get(rk) or 0) * 0.7)
+            if min_buy_p > budget_ex * 0.65 and not any(o.get("is_transitional") for o in new_opts):
+                if str(entry.get("rarity") or "").lower() == "unique":
+                    trans = _make_transitional_rare_option(
+                        entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
+                        offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl, budget_ex=budget_ex,
+                    )
+                    if trans:
+                        trans["price_source"] = trans.get("price_source") or "过渡替代"
+                        new_opts.append(trans)
+                        for rk in ("fire", "cold", "light", "chaos"):
+                            rem_res_gaps[rk] = max(0.0, rem_res_gaps[rk] - float((trans.get("res") or {}).get(rk) or 0) * 0.7)
+                elif not is_jewel_entry:
+                    # 稀有装（如 +2近战+火伤+生命 三词缀手套要 3D）：逐级减少词缀数（3->2->1，保留第 1 核心词缀）实盘搜出预算内过渡件！
+                    orig_stats = (((payload.get("query") or {}).get("stats") or [{}])[0].get("filters") or [])
+                    if len(orig_stats) >= 2:
+                        for keep_n in (len(orig_stats) - 1, 1):
+                            if keep_n <= 0:
+                                continue
+                            rel_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+                            rel_payload["query"]["stats"] = [{"type": "and", "filters": orig_stats[:keep_n]}]
+                            if cookie:
+                                time.sleep(0.9)
+                            rel_info = _fetch_and_pareto_prune(
+                                rel_payload, entry, base_url, league, cookie, div_rate,
+                                rates=currency_rates,
+                                offense_profile=offense_profile,
+                                req_mods=req_mods,
+                                char_lvl=char_lvl,
+                                enforce_wearable_now=enforce_wearable_now,
+                            )
+                            rel_pareto = rel_info.get("pareto") or []
+                            if rel_pareto and float(rel_pareto[0]["price_ex"]) <= budget_ex * 0.65:
+                                for po in rel_pareto[:2]:
+                                    po["name"] = f"{resolved_name}·降级过渡"
+                                    po["tier_tag"] = "🔄 降级过渡"
+                                    po["is_transitional"] = True
+                                    po["price_source"] = f"降级实盘({rel_info.get('total', 0)}条)"
+                                    new_opts.append(po)
+                                break
 
             # 买成品 vs P2V 自己做装对比（针对稀有装）
             craft_ex = _estimate_p2v_craft_cost_ex(entry, div_rate)
