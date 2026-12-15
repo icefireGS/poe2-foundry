@@ -1405,10 +1405,10 @@ def install_into_p2f() -> None:
         def wrapped_prompt(*args: Any, **kwargs: Any) -> str:
             base = orig_prompt(*args, **kwargs)
             addon = (
-                "\n\n【国服市集购物清单、造价与满抗/等级/属性动态调平工具 (`generate_build_shopping_list`)】\n"
-                "- 当用户要求设计/拆解一套目标 BD 的搭建方案，或询问「这套 BD 要多少钱」「给我市集采购清单和链接」「怎么满抗/穿得上」时，**务必调用 `generate_build_shopping_list` 工具**。\n"
-                "- 若核心技能宝石有额外三维要求（如高等级红/绿/蓝技能），传入 `extra_attr_reqs`；若用户需要立刻能穿的过渡装，传 `enforce_wearable_now=true`。\n"
-                "- 工具会自动对照用户国服角色做**满抗总账、等级门槛、三维属性校验**并输出**符文补抗 + PoE2 天赋 +5 属性小点动态切换方案**及**国服直达采购链接**；请将工具生成的 `markdown_table` **原样完整保留并呈现在回答中**，绝不自行删改或编造 URL！\n"
+                "\n\n【国服市集购物清单、帕累托比价与预算内多选背包最优求解 (`optimize_budget_purchase` / `generate_build_shopping_list`)】\n"
+                "- 当用户给了明确预算（如「我有 200E / 3D 预算怎么买最划算」「帮我比价/挑性价比最高的装备」）时，**必须调用 `optimize_budget_purchase`**（实盘抓前 10 件挂单做帕累托前沿比价 + 多选背包精确求解 + 买成品 vs 自做对比）。\n"
+                "- 当用户只问全套参考造价与市集采购清单（不限预算）时，调用 `generate_build_shopping_list`。\n"
+                "- 若核心技能宝石有额外三维要求，传入 `extra_attr_reqs`；请将工具生成的 `markdown_table` **原样完整保留并呈现在回答中**，绝不删改 `[🛒 前往采购](https://...)` 链接！\n"
             )
             return base + addon
 
@@ -1416,6 +1416,16 @@ def install_into_p2f() -> None:
         agent_demo.build_system_prompt = wrapped_prompt
         if hasattr(web_ui, "build_system_prompt"):
             web_ui.build_system_prompt = wrapped_prompt
+
+    # 4. 自动挂载第 5 位专职专家「🛒 采购与预算优化专家」及 MCKP 预算背包求解器
+    try:
+        import p2f_procurement_expert
+        p2f_procurement_expert.install_into_p2f()
+    except Exception as _pe:
+        try:
+            print(f"[采购专家] 挂载跳过: {_pe}", flush=True)
+        except Exception:
+            pass
 
     # 3. 拦截单 Agent 与多专家出口：凡是本轮调过购物清单但大模型/汇总器把国服市集 URL 裁掉的，100% 自动原样附在回答末尾，并落盘会话审计日志！
     if hasattr(multi_agent, "run_multi_agent") and not getattr(multi_agent.run_multi_agent, "_p2f_shopping_wrapped", False):
