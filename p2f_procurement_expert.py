@@ -1616,8 +1616,11 @@ def _solve_mckp_dp(
         prio_s = str(bundle.get("priority") or "")
         pw = 2.1 if "P0" in prio_s else (1.35 if "P1" in prio_s else 0.90)
         is_uniq = (str(bundle.get("rarity") or "").lower() == "unique") and not cand.get("is_transitional")
+        is_jewel_b = ("珠宝" in str(bundle.get("slot") or "")) or ("jewel" in str(bundle.get("slot") or "").lower())
+        is_rand_uniq = any(k in f"{bundle.get('resolved_name', '')} {cand.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权"))
         is_off = _is_offense_slot(str(bundle.get("slot") or ""))
-        core_bonus = (28.0 if "P0" in prio_s else 12.0) if is_uniq else 0.0
+        # 只有真正绑定构筑机制的非珠宝 P0 核心暗金（如欧罗/索伏）才给启动加分；随机词缀暗金珠宝绝不给启动加分！
+        core_bonus = (18.0 if "P0" in prio_s else 6.0) if (is_uniq and not is_jewel_b and not is_rand_uniq) else 0.0
 
         dq = max(2.0, float(cand["quality"]) - float(keep_opt["quality"]))
         d_off = max(0.0, float(cand.get("offense_score") or 0.0) - float(keep_opt.get("offense_score") or 0.0))
@@ -1683,10 +1686,15 @@ def _solve_mckp_dp(
                 + math.log(max(0.25, 1.0 + ehp_r)) * 100.0 * 0.85
             )
             # 仅保留 PoB2 面板未直接体现的硬约束项（核心机制暗金启动奖励、满抗缺口补齐、移速/咒符位功能、穿戴门槛）
-            return round(pob_obj + core_bonus + d_res_score * 0.60 + func_bonus * 0.70 - wear_pen, 3)
+            return round(pob_obj + core_bonus + d_res_score * 0.65 + func_bonus * 0.70 - wear_pen, 3)
 
-        trans_factor = 0.78 if cand.get("is_transitional") else 1.0
-        return round((pw * dq + core_bonus + d_res_score + off_bonus + def_bonus + func_bonus - wear_pen) * trans_factor, 3)
+        # 未进 PoB2 实算的候选（如随机词缀暗金珠宝泉井之心、或无 PoB XML 兜底）：严格对齐到 PoB2 对数分同等量纲，绝不允许虚高反超实算装备！
+        if is_rand_uniq:
+            # 随机词缀暗金珠宝（如泉井之心）在未核对具体词条前，仅给保守后期精修分，防止吞掉前期核心装预算
+            return round(max(0.0, 9.0 - wear_pen), 3)
+        trans_factor = 0.80 if cand.get("is_transitional") else 1.0
+        fallback_obj = min(28.0, dq * 0.28 + off_bonus * 0.12 + def_bonus * 0.12)
+        return round((fallback_obj + core_bonus + d_res_score * 0.65 + func_bonus * 0.70 - wear_pen) * trans_factor, 3)
 
     NEG = -1e15
     dp = [[NEG] * (B + 1) for _ in range(n_slots + 1)]
@@ -2249,8 +2257,13 @@ def run_optimize_budget_purchase(
                                     new_opts.append(po)
                                 break
 
-            # 高 T 甜点层补采：对进攻位稀有装（戒指/手套/武器/项链等），若首轮按低价抓回的 10 条全是 T4+ 低 T 货且预算充裕，
-            # 自动按本 BD 主输出词缀的 T2~T3 真实门槛补采一轮高 T 挂单送进帕累托前沿与 MCKP 比价，避免只看到 1E 低 T 垃圾！
+            # 高 T 甜点层补采：仅当该部位不会走下方 T2-T3 多词缀组合查价时才单独执行，避免同一部位重复查市集拖慢速度！
+            _will_run_combo = (
+                cookie
+                and str(entry.get("rarity") or "").lower() == "rare"
+                and not is_jewel_entry
+                and budget_ex >= 40.0
+            )
             if (
                 cookie
                 and str(entry.get("rarity") or "").lower() == "rare"
@@ -2258,6 +2271,7 @@ def run_optimize_budget_purchase(
                 and _is_offense_slot(slot, entry)
                 and budget_ex >= 30.0
                 and new_opts
+                and not _will_run_combo
             ):
                 best_t = min((int(o["best_core_tier"]) for o in new_opts if o.get("best_core_tier")), default=99)
                 orig_stats = (((payload.get("query") or {}).get("stats") or [{}])[0].get("filters") or [])
@@ -2517,7 +2531,7 @@ def run_optimize_budget_purchase(
                             cb_stats.append({"type": "and", "filters": must_and})
                         cb_stats.append({"type": "count", "value": {"min": _cn}, "filters": combo_pool})
                         cb_payload["query"]["stats"] = cb_stats
-                        time.sleep(0.95)
+                        time.sleep(0.65)
                         cb_info = _fetch_and_pareto_prune(
                             cb_payload, entry, base_url, league, cookie, div_rate,
                             rates=currency_rates,
@@ -2551,7 +2565,7 @@ def run_optimize_budget_purchase(
                 )
 
             if cookie:
-                time.sleep(1.15)
+                time.sleep(0.65)
 
         if slot_key in slot_key_to_bundle:
             # 同一部位合并为同一个互斥槽位组，MCKP 数学保证绝不重复购买同一部位！

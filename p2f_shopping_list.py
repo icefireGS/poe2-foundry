@@ -911,9 +911,12 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                         tags.append("高生命")
                     tag_s = f"（{'/'.join(tags[:2])}）" if tags else ""
                     nm = f"稀有{slot_cn}{tag_s}"
+            is_jewel_slot = sl_low.startswith("jewel")
+            is_rand_uniq = any(k in nm.lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权"))
+            prio_lbl = "P2后期精修" if (is_jewel_slot and (rar == "unique" or is_rand_uniq)) else ("P0核心必买" if rar == "unique" else "P1高优先")
             out.append({
                 "slot": slot_cn,
-                "priority": "P0核心必买" if rar == "unique" else "P1高优先",
+                "priority": prio_lbl,
                 "rarity": "unique" if rar == "unique" else "rare",
                 "name": nm,
                 "base_type": bt_str,
