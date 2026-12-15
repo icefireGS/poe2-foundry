@@ -527,9 +527,14 @@ def _evaluate_charm_survival(
     warnings: list[str] = []
     recs: list[str] = []
     if post_slots < cur_slots:
+        tail_txt = (
+            f"低于当前 {cur_slots}，会少戴 {len(charms) - post_slots} 个保命护符！"
+            if len(charms) > post_slots
+            else f"低于当前 {cur_slots}，但当前已配 {len(charms)} 个护符仍放得下"
+        )
         warnings.append(
             f"⚠️ 新腰带总咒符位仅 **{post_slots}**（腰带本体 {post_belt_slots} + 主线永久 {permanent_slots}；"
-            f"低于当前 {cur_slots}，会少戴 {cur_slots - post_slots} 个保命护符！）"
+            f"{tail_txt}）"
         )
     if len(charms) > post_slots:
         need_belt = max(2, len(charms) - permanent_slots)
