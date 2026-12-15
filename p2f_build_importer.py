@@ -2311,6 +2311,34 @@ def run_plan_passive_tree_for_budget(
                 })
             else:
                 asc_deferred.append({"name": nodes[aid].get("n"), "needed_asc_points": cost_a, "reason": "留待后续升华试炼"})
+        # 若 AI 只传了部分升华目标（例如 6/8 点）仍有剩余升华点，自动按目标满级树的升华节点补满至 asc_budget（如 8/8 点）！
+        if target_pob_ids and _real_asc_cost(alloc_asc) < asc_budget:
+            rem_asc_cands = [
+                nid for nid in target_pob_ids
+                if nid not in alloc_asc
+                and nodes[nid].get("asc") == chosen_asc
+                and not _is_free_asc_subchoice(nid)
+            ]
+            # 优先补大点（含词条最多的升华核心），再补其余升华节点
+            rem_asc_cands.sort(key=lambda nid: (0 if nodes[nid].get("t") == "升华天赋" and len(nodes[nid].get("s") or []) >= 2 else 1))
+            for nid in rem_asc_cands:
+                if _real_asc_cost(alloc_asc) >= asc_budget:
+                    break
+                if nid in alloc_asc:
+                    continue
+                p_fill = _shortest_path(alloc_asc, nid, "asc")
+                if p_fill is None:
+                    continue
+                cost_f = _real_asc_cost(p_fill)
+                if cost_f > 0 and _real_asc_cost(alloc_asc) + cost_f <= asc_budget:
+                    alloc_asc.update(p_fill)
+                    asc_included.append({
+                        "name": nodes[nid].get("n"),
+                        "added_asc_points": cost_f,
+                        "added_graph_nodes": len(p_fill),
+                        "cum_asc_points": _real_asc_cost(alloc_asc),
+                        "source": "自动补满升华点(目标树)",
+                    })
         # 若已点出 Manifold Master 且目标满级树里有对应的免费 Weapon Mastery 子选项，顺带免费补上
         if target_pob_ids:
             for nid in target_pob_ids:
