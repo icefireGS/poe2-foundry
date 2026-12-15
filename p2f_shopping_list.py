@@ -157,6 +157,9 @@ COMMON_STAT_HINTS: list[tuple[re.Pattern[str], list[str]]] = [
     (re.compile(r"易燃|点燃幅度|ignite.*magnitude|flammability", re.I), ["易燃强度提高 #%"]),
     (re.compile(r"护甲.*作用于.*元素|armour.*applies.*elemental", re.I), ["#% 的护甲同样作用于元素伤害"]),
     (re.compile(r"击败.*获得.*魔力|mana on kill", re.I), ["每击败一名敌人获得 # 点魔力"]),
+    (re.compile(r"(?:咒符|护符)(?:栏|位)|charm slot", re.I), ["具有 # 个咒符栏", "咒符栏 #"]),
+    (re.compile(r"命中值|accuracy rating", re.I), ["# 命中值", "命中值提高 #%"]),
+    (re.compile(r"格挡几率|block chance", re.I), ["格挡几率提高 #%", "格挡几率 #"]),
     (re.compile(r"全属性|所有属性|all attributes", re.I), ["+# 全属性"]),
     (re.compile(r"力量|to strength", re.I), ["+# 力量"]),
     (re.compile(r"敏捷|to dexterity", re.I), ["+# 敏捷"]),
@@ -295,10 +298,21 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
         res_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(st.get("抗性(火/冰/电/混)") or ""))]
         attr_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(st.get("属性(力/敏/智)") or ""))]
         slots: dict[str, dict[str, Any]] = {}
+        charms: list[dict[str, Any]] = []
+        belt_charm_slots = 1
         for eq in raw.get("equipped_items") or []:
             sl = str(eq.get("slot") or "")
+            nm = str(eq.get("name") or "")
+            mods = list(eq.get("mods") or [])
             if sl:
                 slots[sl] = eq
+            if "腰带" in sl or "belt" in sl.lower():
+                for m in mods:
+                    mc = re.search(r"(?:具有|拥有|has)\s*(\d+)\s*(?:个)?(?:咒符|护符|charm)", str(m), re.I)
+                    if mc:
+                        belt_charm_slots = max(belt_charm_slots, int(mc.group(1)))
+            if ("咒符" in nm or "护符" in nm or "charm" in nm.lower()) and "药剂" not in nm:
+                charms.append({"slot": sl, "name": nm, "mods": mods})
         return {
             "ok": True,
             "name": str(ov.get("name") or "IcefireJDZ"),
@@ -316,6 +330,8 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
                 "int": attr_nums[2] if len(attr_nums) > 2 else 0.0,
             },
             "slots": slots,
+            "charms": charms,
+            "belt_charm_slots": belt_charm_slots,
             "passive_tree": raw.get("passive_tree") or {},
         }
     except Exception:
