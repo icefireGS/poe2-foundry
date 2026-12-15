@@ -2694,6 +2694,97 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     }
   }
 
+  function shoppingSlotKey(slot) {
+    const text = String(slot || "").replace(/[*`\s]+/g, "");
+    const aliases = [
+      ["主手", ["主手"]],
+      ["副手", ["副手", "盾"]],
+      ["项链", ["项链"]],
+      ["胸甲", ["胸甲", "胸"]],
+      ["头盔", ["头盔"]],
+      ["鞋子", ["鞋子", "鞋", "靴"]],
+      ["珠宝", ["珠宝"]],
+      ["手套", ["手套"]],
+      ["腰带", ["腰带", "腰"]],
+      ["右戒", ["右戒"]],
+      ["左戒", ["左戒"]],
+    ];
+    for (const [key, words] of aliases) {
+      if (words.some(w => text.includes(w))) return key;
+    }
+    return "";
+  }
+
+  function repairShoppingMarkdownRows(md, rows) {
+    const byKey = {}, byOrder = {};
+    for (const row of (rows || [])) {
+      if (row.slot_key) byKey[row.slot_key] = row;
+      if (row.order !== null && row.order !== undefined) byOrder[String(row.order)] = row;
+    }
+    let changed = false;
+    const out = String(md || "").split("\n").map(line => {
+      if (!/^\s*\|/.test(line)) return line;
+      const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      if (cells.length < 2) return line;
+      let row = byKey[shoppingSlotKey(cells[1])];
+      if (!row) {
+        const om = String(cells[0] || "").match(/#\s*(\d+)/);
+        if (om) row = byOrder[om[1]];
+      }
+      if (!row) return line;
+      return line.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, (m, label, url) => {
+        let target = "";
+        if (label.includes("精准直达")) target = row.exact || "";
+        else if (label.includes("同类")) target = row.same || "";
+        else if (label.includes("前往采购")) target = row.buy || "";
+        if (target && target !== url) { changed = true; return `[${label}](${target})`; }
+        return m;
+      });
+    }).join("\n");
+    return { text: out, changed };
+  }
+
+  let __p2fShopRepairBusy = false;
+  async function repairStoredShoppingLinks() {
+    if (__p2fShopRepairBusy) return;
+    __p2fShopRepairBusy = true;
+    try {
+      if (window.__P2F_SHOPPING_LINK_REPAIR_DONE) return;
+      if (typeof conversations === "undefined" || !Array.isArray(conversations) || !conversations.length) return;
+      const resp = await fetch("/api/ext_shopping_links", { cache: "no-store" }).then(x => x.json());
+      const rows = resp && resp.ok && Array.isArray(resp.rows) ? resp.rows : [];
+      if (!rows.length) return;
+      let targetConv = null, targetMsg = null;
+      // 只修复「最新一条含精准直达链接的助手消息」，避免把当前清单的链接套到旧对话上。
+      for (const conv of conversations) {
+        const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const msg = msgs[i];
+          if (msg && msg.role === "assistant" && typeof msg.content === "string" && msg.content.includes("精准直达")) {
+            targetConv = conv;
+            targetMsg = msg;
+            break;
+          }
+        }
+        if (targetMsg) break;
+      }
+      if (!targetMsg) return;
+      const fixed = repairShoppingMarkdownRows(targetMsg.content, rows);
+      if (!fixed.changed) {
+        window.__P2F_SHOPPING_LINK_REPAIR_DONE = true;
+        return;
+      }
+      targetMsg.content = fixed.text;
+      if (typeof saveConversations === "function") saveConversations();
+      if (targetConv && typeof activeConvId !== "undefined" && targetConv.id === activeConvId && typeof renderActiveConvMessages === "function") {
+        renderActiveConvMessages();
+      }
+      window.__P2F_SHOPPING_LINK_REPAIR_DONE = true;
+    } catch (e) {} finally {
+      __p2fShopRepairBusy = false;
+    }
+  }
+
   async function syncImportedPassiveTree(ts, openTreeTab) {
     try {
       if (!ts || !Array.isArray(ts.node_ids) || !ts.node_ids.length) return false;
@@ -3046,6 +3137,12 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
 
   hookMarkdownLinks();
   setTimeout(() => { hookMarkdownLinks(); injectTreeSyncButtons(); hookClassSwitchableAutoApply(); applyClassSwitchableOverridesForCurrentTree(); pollInbox(); }, 350);
+  // 修复 localStorage 里已存在的历史购物清单消息：长 ?q= 链接曾被模型多写一个 } 导致 JSON 失效。
+  let __p2fShopRepairTries = 0;
+  const __p2fShopRepairTimer = setInterval(() => {
+    repairStoredShoppingLinks();
+    if (window.__P2F_SHOPPING_LINK_REPAIR_DONE || ++__p2fShopRepairTries >= 8) clearInterval(__p2fShopRepairTimer);
+  }, 800);
   setInterval(pollInbox, 1200);
 })();
 </script>
@@ -3379,6 +3476,13 @@ def install_into_p2f() -> None:
                 return
             if path_only == "/api/ext_tree_sync":
                 _send_cors_json(handler_self, get_saved_tree_sync_payload())
+                return
+            if path_only == "/api/ext_shopping_links":
+                try:
+                    import p2f_shopping_list as _sl_links
+                    _send_cors_json(handler_self, _sl_links.get_last_shopping_links_payload())
+                except Exception as e:
+                    _send_cors_json(handler_self, {"ok": False, "error": str(e)}, 500)
                 return
             if path_only == "/api/ext_class_overrides":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler_self.path).query)

@@ -3482,6 +3482,16 @@ def install_into_p2f() -> None:
                 on_progress=on_progress, concise=concise, for_multi=True,
             )
             proc_res["task"] = "按最新权重蓝图执行国服实盘帕累托比价与 MCKP 预算最优求解"
+            # 采购专家回复会被下游汇总器二次复制；先用工具生成的权威链接校正它，降低长 ?q= URL 被模型改坏的概率。
+            try:
+                used_shop_tool = any(
+                    t.get("name") in (BUDGET_OPT_TOOL_NAME, sl.SHOPPING_TOOL_NAME)
+                    for t in (proc_res.get("tool_trace") or [])
+                )
+                if used_shop_tool:
+                    proc_res["reply"] = sl.repair_latest_shopping_links(str(proc_res.get("reply") or ""), append_missing=False)
+            except Exception:
+                pass
             ordered_results.append(proc_res)
 
             if is_cancelled():

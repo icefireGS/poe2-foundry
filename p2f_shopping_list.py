@@ -1839,8 +1839,151 @@ def run_generate_build_shopping_list(
     }
 
 
+_SHOPPING_SLOT_ALIASES = (
+    ("主手", ("主手",)),
+    ("副手", ("副手", "盾")),
+    ("项链", ("项链",)),
+    ("胸甲", ("胸甲", "胸")),
+    ("头盔", ("头盔",)),
+    ("鞋子", ("鞋子", "鞋", "靴")),
+    ("珠宝", ("珠宝",)),
+    ("手套", ("手套",)),
+    ("腰带", ("腰带", "腰")),
+    ("右戒", ("右戒",)),
+    ("左戒", ("左戒",)),
+)
+
+_SHOPPING_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
+
+
+def _shopping_slot_key(slot: str) -> str:
+    """归一化「主手武器 / 主手 / 副手 / 右戒」等部位名，用于把回答里的表格行对回权威清单行。"""
+    text = re.sub(r"[*`\s]+", "", str(slot or ""))
+    for key, aliases in _SHOPPING_SLOT_ALIASES:
+        if any(alias in text for alias in aliases):
+            return key
+    return ""
+
+
+def _parse_shopping_links(markdown_table: str) -> list[dict[str, Any]]:
+    """从购物清单 Markdown 表格提取每行的权威链接：精准直达 / 同类 / 前往采购。"""
+    rows: list[dict[str, Any]] = []
+    for line in str(markdown_table or "").splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        links: dict[str, str] = {}
+        for label, url in _SHOPPING_LINK_RE.findall(line):
+            if "精准直达" in label:
+                links["exact"] = url
+            elif "同类" in label:
+                links["same"] = url
+            elif "前往采购" in label:
+                links["buy"] = url
+        if not links:
+            continue
+        order_match = re.search(r"#\s*(\d+)", cells[0])
+        slot = cells[1]
+        rows.append({
+            "order": int(order_match.group(1)) if order_match else None,
+            "slot": slot,
+            "slot_key": _shopping_slot_key(slot),
+            "exact": links.get("exact", ""),
+            "same": links.get("same", ""),
+            "buy": links.get("buy", ""),
+        })
+    return rows
+
+
+def _repair_shopping_links_text(reply: str, markdown_table: str) -> str:
+    """用工具生成的权威链接替换模型回答中可能被改坏/截断的市集链接。"""
+    rows = _parse_shopping_links(markdown_table)
+    if not rows or not reply:
+        return reply
+    by_key = {r["slot_key"]: r for r in rows if r.get("slot_key")}
+    by_order = {r["order"]: r for r in rows if r.get("order") is not None}
+    out_lines: list[str] = []
+    for line in str(reply).splitlines():
+        if not line.lstrip().startswith("|"):
+            out_lines.append(line)
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        row = by_key.get(_shopping_slot_key(cells[1])) if len(cells) >= 2 else None
+        if row is None and cells:
+            order_match = re.search(r"#\s*(\d+)", cells[0])
+            if order_match:
+                row = by_order.get(int(order_match.group(1)))
+        if row is None:
+            out_lines.append(line)
+            continue
+
+        def _repl(match: re.Match[str]) -> str:
+            label = match.group(1)
+            target = ""
+            if "精准直达" in label:
+                target = str(row.get("exact") or "")
+            elif "同类" in label:
+                target = str(row.get("same") or "")
+            elif "前往采购" in label:
+                target = str(row.get("buy") or "")
+            return f"[{label}]({target})" if target else match.group(0)
+
+        out_lines.append(_SHOPPING_LINK_RE.sub(_repl, line))
+    return "\n".join(out_lines)
+
+
+def _missing_shopping_link_lines(reply: str, markdown_table: str) -> list[str]:
+    """找出清单里存在但回答中缺失/无法校正的主链接，生成补链清单。"""
+    missing: list[str] = []
+    for row in _parse_shopping_links(markdown_table):
+        primary = str(row.get("exact") or row.get("buy") or "")
+        if not primary or primary in reply:
+            continue
+        label = f"#{row['order']} {row['slot']}" if row.get("order") is not None else str(row.get("slot") or "")
+        parts = [f"**{label}**"]
+        if row.get("exact"):
+            parts.append(f"[🎯 精准直达]({row['exact']})")
+        if row.get("same"):
+            parts.append(f"[同类]({row['same']})")
+        if row.get("buy") and not row.get("exact"):
+            parts.append(f"[🛒 前往采购]({row['buy']})")
+        missing.append("- " + " · ".join(parts))
+    return missing
+
+
+def _get_last_shopping_markdown() -> tuple[float, str]:
+    with _SHOPPING_LOCK:
+        ts = float(_LAST_SHOPPING_CAPTURE.get("ts") or 0.0)
+        md = str(_LAST_SHOPPING_CAPTURE.get("markdown") or "")
+    if not md and LAST_SHOPPING_MD_PATH.exists():
+        try:
+            md = LAST_SHOPPING_MD_PATH.read_text(encoding="utf-8")
+        except Exception:
+            md = ""
+    return ts, md
+
+
+def get_last_shopping_links_payload() -> dict[str, Any]:
+    """供前端修复历史对话中的失效市集链接：返回当前权威清单每行的部位与正确 URL。"""
+    ts, md = _get_last_shopping_markdown()
+    return {"ok": True, "ts": ts, "rows": _parse_shopping_links(md)}
+
+
+def repair_latest_shopping_links(reply: str, append_missing: bool = False) -> str:
+    """用最近一次购物清单的权威链接修复回答；必要时在末尾补齐被模型漏掉的链接。"""
+    _, md = _get_last_shopping_markdown()
+    fixed = _repair_shopping_links_text(reply, md)
+    if append_missing:
+        missing = _missing_shopping_link_lines(fixed, md)
+        if missing:
+            fixed = fixed.rstrip() + "\n\n### 🔗 市集直达链接（按清单原始结果校正）\n" + "\n".join(missing)
+    return fixed
+
+
 def _attach_shopping_table_if_stripped(result: Any, turn_start_ts: float) -> Any:
-    """兜底挂载：若本轮调用了 generate_build_shopping_list 但多专家汇总/精简模式把国服市集链接吞掉了，自动原样附在回答末尾！"""
+    """兜底修复/挂载：模型复制长链接时极易多写一个 } 导致 ?q= JSON 失效；用工具原始清单的权威链接原地校正，缺失时再补挂。"""
     if not isinstance(result, dict):
         return result
     with _SHOPPING_LOCK:
@@ -1849,9 +1992,16 @@ def _attach_shopping_table_if_stripped(result: Any, turn_start_ts: float) -> Any
     if cap_ts < turn_start_ts or not cap_md:
         return result
     reply = str(result.get("reply") or "")
-    if "poe.game.qq.com/trade2" not in reply:
+    fixed = _repair_shopping_links_text(reply, cap_md)
+    if "poe.game.qq.com/trade2" not in fixed:
+        fixed = (fixed.rstrip() + "\n\n---\n\n" + cap_md).strip()
+    else:
+        missing = _missing_shopping_link_lines(fixed, cap_md)
+        if missing:
+            fixed = fixed.rstrip() + "\n\n### 🔗 市集直达链接（按清单原始结果校正）\n" + "\n".join(missing)
+    if fixed != reply:
         result = dict(result)
-        result["reply"] = (reply.rstrip() + "\n\n---\n\n" + cap_md).strip()
+        result["reply"] = fixed
     return result
 
 
