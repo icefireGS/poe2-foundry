@@ -76,8 +76,8 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
             "逐件计算暗金精准 Roll% 或稀有装 P2V 品质分，用帕累托前沿踢掉溢价坑货，"
             "再用多选背包动态规划求出严格 ≤ 总预算、综合战力与满抗/属性达标收益最大的最优购买组合，"
             "并会对照当前角色穿戴与上一份清单，自动识别已购装备、累计抵扣预算并锁定已购部位（不重复购买），"
-            "已购重算默认复用上一份完整方案，不重新全量查询市集（速度快、避免时间差被抢），"
-            "并逐条校验上轮已选挂单是否仍在售；已售件剔除并提示，需要时才全量刷新；"
+            "每次生成/重算都重新全量查询市集（重算只更新预算与已购状态）；"
+            "报告会为每个部位给出 2–3 件按综合评分排序的推荐（主选 + 备选），主选被买走可直接改选；"
             "并附买成品 vs 自己做装对比、ROI 购买顺序、超预算暗金过渡方案及全部可点击国服市集直达按钮！"
             "凡用户询问「我有 X 预算怎么买最值」「帮我比价/挑性价比最高的装备」「按我预算配一套购物清单」"
             "或「我买了一些装备，按现状重新算」时必须调用！"
@@ -116,8 +116,8 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
                 },
                 "refresh_mode": {
                     "type": "string",
-                    "enum": ["auto", "fast", "full"],
-                    "description": "auto（默认）：有已购件且上一份完整方案仍新/同 BD/同总预算时，复用上轮挂单快速重算，并逐条校验已选挂单是否仍在售，不重新全量查市集；fast：强制复用（仍逐条校验已选挂单）；full：强制重新全量查询市集（仅用户明确说“重新查市集/全量刷新/重新比价/刷新挂单”时用）",
+                    "enum": ["full", "fast"],
+                    "description": "full（默认）：每次重新全量查询市集，重算时仍自动更新预算与已购抵扣；fast：仅当用户明确要求“沿用上次挂单/不要查市集”时复用上轮完整方案（不是默认流程）",
                 },
                 "extra_attr_reqs": {
                     "type": "object",
@@ -3300,6 +3300,113 @@ def _run_fast_replan(
     }
 
 
+def _build_slot_recommendations(
+    slot_bundles: list[dict[str, Any]],
+    chosen_idxs: list[int],
+    div_rate: float,
+    max_per_slot: int = 3,
+) -> list[dict[str, Any]]:
+    """每个部位输出 1 件主选 + 至多 2 件备选（合计 2~3 件），按综合评分从高到低排序。"""
+    def _lid(c: dict[str, Any]) -> str:
+        if not isinstance(c, dict) or c.get("is_keep"):
+            return ""
+        return str(c.get("listing_id") or "").strip()
+
+    selected_ids: dict[str, int] = {}
+    for i, b in enumerate(slot_bundles):
+        if i >= len(chosen_idxs):
+            continue
+        pk = b["options"][chosen_idxs[i]]
+        lid = _lid(pk)
+        if lid and lid not in selected_ids:
+            selected_ids[lid] = i
+
+    def _key(c: dict[str, Any]) -> tuple[str, ...]:
+        lid = _lid(c)
+        if lid:
+            return ("id", lid)
+        return ("name", _norm_gear_text(str(c.get("name") or "")), str(c.get("price_display") or ""))
+
+    out: list[dict[str, Any]] = []
+    for i, b in enumerate(slot_bundles):
+        if i >= len(chosen_idxs):
+            continue
+        picked = b["options"][chosen_idxs[i]]
+        all_opts = list(b.get("all_options") or b.get("options") or [])
+        if not any(_key(o) == _key(picked) for o in all_opts):
+            all_opts.insert(0, picked)
+
+        buy_cands: list[dict[str, Any]] = []
+        seen: set[tuple[str, ...]] = set()
+        for c in all_opts:
+            if c.get("is_keep"):
+                continue
+            k = _key(c)
+            if k in seen:
+                continue
+            lid = _lid(c)
+            if lid and selected_ids.get(lid) not in (None, i):
+                continue
+            seen.add(k)
+            buy_cands.append(c)
+        buy_cands.sort(
+            key=lambda c: (
+                float(c.get("quality") or 0.0),
+                float(c.get("pob_net_dps_pct") or 0.0) + float(c.get("pob_net_ehp_pct") or 0.0),
+                -float(c.get("price_ex") or 0.0),
+            ),
+            reverse=True,
+        )
+
+        recs: list[dict[str, Any]] = [picked]
+        picked_key = _key(picked)
+        for c in buy_cands:
+            if len(recs) >= max_per_slot:
+                break
+            if _key(c) == picked_key:
+                continue
+            recs.append(c)
+        # 若实盘可选件不足 3 件，把“保留现穿”也作为兜底选项补入，保证每部位至少 2 件可比较。
+        if len(recs) < max_per_slot and not picked.get("is_keep") and b.get("options"):
+            keep_opt = b["options"][0]
+            if all(_key(r) != _key(keep_opt) for r in recs):
+                recs.append(keep_opt)
+        # 纯按综合评分排序；主选仍保留在列表内并打上标记。
+        picked_marker = _key(picked)
+        recs.sort(
+            key=lambda c: (
+                float(c.get("quality") or 0.0),
+                0 if _key(c) == picked_marker else 1,
+                -float(c.get("price_ex") or 0.0),
+            ),
+            reverse=True,
+        )
+        for c in recs:
+            is_sel = _key(c) == picked_marker
+            if is_sel and c.get("is_keep"):
+                status = "✅ 已购买并穿戴" if b.get("purchased") else "🛡️ 保留现穿"
+            elif is_sel:
+                status = "✅ 本预算入选"
+            elif c.get("is_keep"):
+                status = "🛡️ 保留现穿"
+            else:
+                status = "备选"
+            exact = str(c.get("exact_trade_url") or "").strip()
+            trade = str(c.get("trade_url") or "").strip()
+            out.append({
+                "slot": str(b.get("slot") or ""),
+                "status": status,
+                "name": str(c.get("name") or ""),
+                "summary": str(c.get("summary") or ""),
+                "quality": round(float(c.get("quality") or 0.0), 1),
+                "price_display": str(c.get("price_display") or "0 E"),
+                "exact_trade_url": exact,
+                "trade_url": trade,
+                "is_selected": is_sel,
+            })
+    return out
+
+
 def run_optimize_budget_purchase(
     db: Any,
     budget: str = "300E",
@@ -3311,7 +3418,7 @@ def run_optimize_budget_purchase(
     extra_attr_reqs: dict[str, Any] | None = None,
     budget_mode: str = "total",
     reset_purchases: bool = False,
-    refresh_mode: str = "auto",
+    refresh_mode: str = "full",
 ) -> dict[str, Any]:
     """执行帕累托实盘比价 + MCKP 多选背包预算优化 + 满抗/升华修正属性联合校验，产出可直接采购清单。"""
     vcfg = sl._load_vault_config()
@@ -3376,7 +3483,7 @@ def run_optimize_budget_purchase(
     purchased_slots: set[str] = set(purchase_deduction.get("locked_slots") or set())
     deducted_ex = float(purchase_deduction.get("deducted_ex") or 0.0)
     # 已购重算快速路径：复用上一份完整方案（last_full_plan.md），不再全量查询市集。
-    if compare_my_character and str(refresh_mode or "auto").lower() != "full":
+    if compare_my_character and str(refresh_mode or "full").lower() == "fast":
         _full_snap = _load_full_plan_snapshot(div_rate, chaos_rate)
         if _can_fast_replan(
             _full_snap, refresh_mode, purchase_deduction, requested_budget_ex,
@@ -3965,6 +4072,10 @@ def run_optimize_budget_purchase(
             slot_bundles.append(bundle_obj)
             slot_key_to_bundle[slot_key] = bundle_obj
 
+    # 保留每个部位完整候选池，供报告输出「同部位 2–3 件推荐」；购买锁定只裁剪 DP 用的 options。
+    for _b in slot_bundles:
+        _b["all_options"] = list(_b.get("options") or [])
+
     # 已购件锁定：当前仍穿戴的已购部位只保留“现穿”选项（0 成本），不再出现在待购清单里重复购买。
     if purchased_slots:
         for _b in slot_bundles:
@@ -3978,13 +4089,14 @@ def run_optimize_budget_purchase(
     # 在 MCKP 全局求解前，调用本地 PoB2 无头引擎单次批量实算每个候选件的真实 ΔDPS% 与 ΔEHP%！
     pob_batch_meta = _apply_pob2_batch_eval_to_bundles(slot_bundles)
 
-    # 预留「技能宝石开孔 + 基础抗性符文」刚性预算（不超过总预算 15%），确保买完装备后仍有钱打孔插符文！
+    # 预留「技能宝石开孔 + 基础抗性符文」预算：至少 15%（原 min(15%, 初始缺口估算) 会低估，
+    # 实盘换装后抗性缺口经常扩大，导致装备花完预算后没钱包符文/超预算）。
     _reserve_est = 0.0
     if budget_ex >= 60.0:
         _rp_pre = sl._load_live_rune_and_socket_prices()
         _est_rune = min(30.0, (res_gaps_now["fire"] + res_gaps_now["cold"] + res_gaps_now["light"]) / 12.0 * 4.0)
         _est_gem = 11.0 if len(slot_bundles) >= 4 else 0.0
-        _reserve_est = min(round(budget_ex * 0.15, 1), round(_est_rune + _est_gem, 1))
+        _reserve_est = round(min(budget_ex * 0.20, max(budget_ex * 0.15, _est_rune + _est_gem)), 1)
     dp_budget_ex = max(20.0, round(budget_ex - _reserve_est, 1))
 
     # 执行纯 PoB2 对数乘性全局 MCKP 动态规划求解（单件已计入缺孔工匠石费，并按角色真实反推基准核算终局满抗）！
@@ -4094,6 +4206,7 @@ def run_optimize_budget_purchase(
     buy_rows = [r for r in plan_rows if not r["picked"].get("is_keep")]
     keep_rows = [r for r in plan_rows if r["picked"].get("is_keep")]
     buy_rows.sort(key=lambda r: (0 if "P0" in r["priority"] else 1, -r["roi"]))
+    slot_recs = _build_slot_recommendations(slot_bundles, chosen_idxs, div_rate, max_per_slot=3)
 
     rem_ex = round(max(0.0, budget_ex - grand_spent_ex), 1)
     top_w_str = wa.format_top_weights_compact(weight_profile)
@@ -4186,6 +4299,31 @@ def run_optimize_budget_purchase(
             "> 注：实盘装备名称/底材/词缀均按实际挂单展示（如 `珠玉戒指「颅祭 灵指」`）；"
             "若与目标配装名不同，以实际挂单为准，并在方案说明中明确标注差异。"
         )
+
+    if slot_recs:
+        md_lines.append("")
+        md_lines.append("### 🧭 同部位推荐（每部位 2–3 件，按综合评分排序）")
+        md_lines.append(
+            "> 主表给出本预算最优组合；本节给出同部位主选 + 备选，主选被买走时可直接改选。"
+            "评分 = P2F 攻防/BD 权重综合品质分；备选价格不一定落在当前预算内，请结合价格与主表判断。"
+        )
+        md_lines.append("| 部位 | 推荐 | 装备与亮点 | 综合分 | 实盘价格 | 国服市集直达 |")
+        md_lines.append("|---|---|---|---|---|---|")
+        for _rec in slot_recs:
+            _link = ""
+            if _rec.get("exact_trade_url") and _rec.get("trade_url"):
+                _link = f"[🎯 精准直达]({_rec['exact_trade_url']}) · [同类]({_rec['trade_url']})"
+            elif _rec.get("exact_trade_url"):
+                _link = f"[🎯 精准直达]({_rec['exact_trade_url']})"
+            elif _rec.get("trade_url"):
+                _link = f"[🛒 前往采购]({_rec['trade_url']})"
+            else:
+                _link = "—"
+            _item = f"**{_rec.get('name','')}**" + (f" · {_rec.get('summary','')}" if _rec.get("summary") else "")
+            md_lines.append(
+                f"| {_rec.get('slot','')} | {_rec.get('status','')} | {_item} | {float(_rec.get('quality') or 0.0):.1f} | "
+                f"{_rec.get('price_display','')} | {_link} |"
+            )
 
     if keep_rows:
         md_lines.append("")
@@ -4418,7 +4556,7 @@ def install_into_p2f() -> None:
                     "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
                     "5. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接**，严禁删改或截断 URL！"
                     "**实盘稀有装实际挂单的底材/名称/词缀必须以工具返回为准（如 `珠玉戒指「颅祭 灵指」`）；目标配装里的理想名称（如 `棱镜戒指…`）只是需求描述，严禁把它当成在售件名称；实际与目标明显不符时必须如实点明差异。**\n"
-                    "6. **按现状重算 / 已购自动抵扣 / 快速重算**：用户说「我买了一些装备」「按我现在身上重新算」「自动扣除已买预算」时，仍调用 `optimize_budget_purchase`，`budget` 仍传**原总预算**（如 `7D`）、`budget_mode` 默认 `total`；工具会读取当前穿戴与上一份清单，自动识别已购件、累计抵扣预算并锁定已购部位。**不要自己先行手算减预算，也不要把已购件再次列入购买表**；直接使用工具返回的「总预算 / 已购抵扣 / 本次可用预算」与 `deducted_items`。若用户明确说「只剩 X / 可用余额 X」，才传 `budget_mode='remaining'`；只有明确说「重新开始 / 别扣已购」才传 `reset_purchases=true`。**默认 `refresh_mode='auto'`：有已购件且上一份完整方案可用时，工具会复用上轮挂单快速重算，不重新全量查市集；绝对不要默认传 `full`。只有用户明确要求「重新查市集 / 全量刷新 / 重新比价 / 刷新挂单」时才传 `refresh_mode='full'`；用户说「不要查市集 / 沿用上次」时传 `refresh_mode='fast'`。快速模式会**逐条校验上轮已选精准挂单是否仍在售**（只查已选件，不是全量搜市集），已售件会从上表剔除并列入 `sold_items`；若工具返回 `sold_items` 非空，必须说明这些件已售/下架、需要补位时回复「全量刷新市集」；若 `unverified_items` 非空，要说明这些件因无精准链接/限速未能确认。快速模式回答必须注明“沿用上轮挂单、未全量查市集，已逐条校验已选挂单”。**\n"
+                    "6. **按现状重算 / 已购自动抵扣 / 每部位 2–3 件推荐**：用户说「我买了一些装备」「按我现在身上重新算」「自动扣除已买预算」时，仍调用 `optimize_budget_purchase`，`budget` 传**原总预算**（如 `7D`）、`budget_mode` 默认 `total`；工具会自动识别已购件、累计抵扣并锁定已购部位。**重算默认 `refresh_mode='full'`，每次重新全量查询市集，只更新预算与已购状态；不要传 `fast`（仅用户明确说“沿用上次/不要查市集”时才用）。** 不要自己先行手算减预算，也不要把已购件再次列入购买表。若用户说「只剩 X / 可用余额 X」才传 `budget_mode='remaining'`；只有「重新开始 / 别扣已购」才传 `reset_purchases=true`。**报告包含主表和「同部位推荐（每部位 2–3 件，按综合评分排序）」；必须完整保留并呈现所有主选/备选及链接，主选被买走时可直接改选备选。**\n"
                     "7. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱伤害分或 Roll 跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 逐件穿戴门槛有无超标及下一步攒钱最先升哪一件。\n"
                     "8. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
                     f"{logic_block}"
@@ -4447,7 +4585,9 @@ def install_into_p2f() -> None:
                         "实际挂单与目标需求明显不符时必须明确说明差异，不得冒充。"
                         "\n\n【已购抵扣规则】若采购报告包含`已购装备自动抵扣`或`本次可用预算`，汇总时必须直接采用工具返回的"
                         "`总预算 / 已购抵扣 / 本次可用预算`，不得自行手算或把已购件重新列进购买表；"
-                        "并简要说明已购了哪些件、本次剩余预算多少。若采购报告包含`快速模式`/`未全量查询市集`，"
+                        "并简要说明已购了哪些件、本次剩余预算多少。若采购报告包含`同部位推荐`，"
+                        "汇总时必须保留每个部位的 2–3 件备选（含主选标记与全部链接），不得只留主选；"
+                        "若采购报告包含`快速模式`/`未全量查询市集`，"
                         "汇总时必须保留“沿用上轮挂单、未全量查市集、已逐条校验已选挂单、需要时回复全量刷新市集”的提示；"
                         "若报告包含`已售/下架`或`未校验挂单`，必须原样说明已售/未校验的件以及补位需全量刷新，"
                         "不得谎称已重新实时查询全部市集。"
@@ -4626,7 +4766,7 @@ def install_into_p2f() -> None:
                 f"【阶段 1 机制与装备核心事实摘录】\n{mech_brief}\n{gear_brief}\n\n"
                 f"请你立刻调用 `optimize_budget_purchase`（严格遵守用户预算与排除条件，工具会自动加载阶段 2 刚落盘的最新权重蓝图），"
                 f"若用户提到已购买装备/按现状重算，budget 仍传原总预算并保留默认 `budget_mode='total'`，让工具自动识别已购、抵扣预算并锁定已购部位；"
-                f"默认 `refresh_mode='auto'` 会复用上一份完整方案快速重算，不要擅自传 `full`；只有用户明确要求全量刷新/重新查市集时才全量查询；"
+                f"重算默认 `refresh_mode='full'`，每次重新全量查询市集并更新预算/已购；不要传 `fast`（仅用户明确说“沿用上次/不要查市集”时才用）；"
                 f"并原样保留完整市集采购表格（含**保留现穿 / 暂缓**部位与汇总清单）和全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接！"
             )
             proc_msgs = user_messages[:-1] + [{"role": "user", "content": proc_prompt}]
@@ -4754,7 +4894,7 @@ def install_into_p2f() -> None:
                     extra_attr_reqs=a.get("extra_attr_reqs"),
                     budget_mode=str(a.get("budget_mode") or "total"),
                     reset_purchases=bool(a.get("reset_purchases", False)),
-                    refresh_mode=str(a.get("refresh_mode") or "auto"),
+                    refresh_mode=str(a.get("refresh_mode") or "full"),
                 )
                 return json.dumps(res, ensure_ascii=False)
             return orig_dispatch(db, name, args)
