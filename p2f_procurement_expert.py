@@ -153,10 +153,38 @@ def parse_budget_to_ex(budget_str: str, div_rate: float, chaos_rate: float = 2.0
     return total, disp
 
 
-def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], list[float]]:
-    """从国服 Trade2 fetch 的 item JSON 提取全部清洗后中文词缀，并直接利用官方 magnitudes 算精确 Roll 百分位！"""
+def _tier_roll_multiplier(tier_num: int | None, roll_pct: float | None = None) -> float:
+    """
+    词缀 T 阶与区间内 Roll 百分位联合倍率：
+      - T1=1.38x / T2=1.18x / T3=1.00x / T4=0.74x / T5=0.48x / T6=0.28x / T7+=0.14x
+      - 区间内 Roll 百分位 (0.0~1.0) 提供 0.90x ~ 1.10x 精调（高 Roll 比底 Roll 高 22%）
+      - 无官方 T 阶元数据（如现穿装/离线估算）时保持 1.0x，保证对比公平。
+    """
+    if tier_num is None or tier_num <= 0:
+        t_mult = 1.0
+    elif tier_num == 1:
+        t_mult = 1.38
+    elif tier_num == 2:
+        t_mult = 1.18
+    elif tier_num == 3:
+        t_mult = 1.00
+    elif tier_num == 4:
+        t_mult = 0.74
+    elif tier_num == 5:
+        t_mult = 0.48
+    elif tier_num == 6:
+        t_mult = 0.28
+    else:
+        t_mult = 0.14
+    r_mult = (0.90 + 0.20 * max(0.0, min(1.0, float(roll_pct)))) if roll_pct is not None else 1.0
+    return t_mult * r_mult
+
+
+def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], list[float], list[dict[str, Any]]]:
+    """从国服 Trade2 fetch 的 item JSON 提取全部清洗后中文词缀、全局 Roll 百分位，以及每条词缀对应的真实 T 阶(P1/S1->1)与单条 Roll 百分位！"""
     mod_texts: list[str] = []
     roll_pcts: list[float] = []
+    mod_metas: list[dict[str, Any]] = []
 
     for field in ("implicitMods", "fracturedMods", "desecratedMods", "explicitMods", "craftedMods", "runeMods"):
         arr = item_obj.get(field) or []
@@ -165,6 +193,7 @@ def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], l
                 t = _strip_cn_markup(m)
                 if t:
                     mod_texts.append(t)
+                    mod_metas.append({"tier_num": None, "tier_raw": "", "roll_pct": None, "field": field})
                 continue
             if not isinstance(m, dict):
                 continue
@@ -172,11 +201,23 @@ def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], l
             if not desc:
                 continue
             mod_texts.append(desc)
-            # 仅对显式/渎灵/工艺词缀计算数值 Roll 百分位
-            if field in ("explicitMods", "desecratedMods", "implicitMods"):
+
+            tier_num: int | None = None
+            tier_raw = ""
+            m_roll_pct: float | None = None
+            # 提取真实 T 阶（国服 Trade2 explicitMods[].mods[].tier 如 "P1"/"P4"/"S7"，数字越小 T 阶越高）与 Roll 百分位
+            if field in ("explicitMods", "fracturedMods", "desecratedMods", "implicitMods"):
                 nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", desc)]
                 mags: list[tuple[float, float]] = []
                 for md in m.get("mods") or []:
+                    if not isinstance(md, dict):
+                        continue
+                    tr = str(md.get("tier") or "").strip()
+                    if tr and tier_num is None:
+                        mt_n = re.search(r"(\d+)", tr)
+                        if mt_n:
+                            tier_num = int(mt_n.group(1))
+                            tier_raw = tr
                     for mg in (md.get("magnitudes") or []):
                         try:
                             lo = float(mg.get("min"))
@@ -186,10 +227,20 @@ def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], l
                         except Exception:
                             pass
                 if mags and nums:
+                    cur_pcts: list[float] = []
                     for val, (lo, hi) in zip(nums, mags):
                         pct = max(0.0, min(1.0, (val - lo) / max(1e-6, hi - lo)))
                         roll_pcts.append(pct)
-    return mod_texts, roll_pcts
+                        cur_pcts.append(pct)
+                    if cur_pcts:
+                        m_roll_pct = sum(cur_pcts) / len(cur_pcts)
+            mod_metas.append({
+                "tier_num": tier_num,
+                "tier_raw": tier_raw,
+                "roll_pct": m_roll_pct,
+                "field": field,
+            })
+    return mod_texts, roll_pcts, mod_metas
 
 
 def _extract_weapon_dps_and_skill_lv(item_obj: dict[str, Any]) -> tuple[float, int]:
@@ -596,9 +647,11 @@ def _get_blueprint_weights(profile: dict[str, Any] | None) -> tuple[dict[str, fl
 def _parse_offense_mods(
     mod_texts: list[str],
     profile: dict[str, Any],
-) -> tuple[float, list[str]]:
+    mod_metas: list[dict[str, Any]] | None = None,
+    return_tier_info: bool = False,
+) -> Any:
     """
-    100% 严格按「⚖️ BD 权重拆解专家」生成的 45 维 stat_weights 蓝图定量计算伤害分 (0~100)：
+    100% 严格按「⚖️ BD 权重拆解专家」生成的 45 维 stat_weights 蓝图 + 真实 T 阶 & Roll 百分位非线性曲线定量计算伤害分 (0~100)：
     支持全流派（元素/物理/混沌、攻击/法术/近战/投射物/召唤、暴击/非暴击、点燃/流血/中毒、MOM 魔力增伤、精魂、命中、击杀回蓝）！
     """
     sw, _ = _get_blueprint_weights(profile)
@@ -615,7 +668,8 @@ def _parse_offense_mods(
     mana_off = 0.0
 
     best_flat_tag = ""
-    best_flat_w = 0.0
+    best_flat_score = -1.0
+    best_core_tier: int | None = None
     best_lv = 0
     best_spd = 0.0
     best_spd_kind = "攻速"
@@ -623,11 +677,21 @@ def _parse_offense_mods(
     total_crit_disp = 0.0
     total_ail_disp = 0.0
 
-    for mt in mod_texts:
+    def _rec_tier(t_n: int | None) -> None:
+        nonlocal best_core_tier
+        if t_n is not None and t_n > 0:
+            if best_core_tier is None or t_n < best_core_tier:
+                best_core_tier = t_n
+
+    for idx_m, mt in enumerate(mod_texts):
         s = str(mt or "")
         sl_low = s.lower()
+        mm_meta = (mod_metas[idx_m] if (mod_metas and idx_m < len(mod_metas)) else {}) or {}
+        t_num = mm_meta.get("tier_num")
+        r_pct = mm_meta.get("roll_pct")
+        tr_mult = _tier_roll_multiplier(t_num, r_pct)
 
-        # 1. 点伤：附加 X 到 Y / X - Y 火焰/冰霜/闪电/物理/混沌伤害
+        # 1. 点伤：附加 X 到 Y / X - Y 火焰/冰霜/闪电/物理/混沌伤害（叠加真实 T 阶 + 区间 Roll 百分位！）
         mf = re.search(r"附加\s*(\d+(?:\.\d+)?)\s*(?:到|-|—|~|至)\s*(\d+(?:\.\d+)?)\s*(?:点)?(?:基础)?(火焰|冰霜|闪电|物理|混沌)伤害", s)
         if not mf:
             mf = re.search(r"adds\s*(\d+(?:\.\d+)?)\s*to\s*(\d+(?:\.\d+)?)\s*(fire|cold|lightning|physical|chaos)\s*damage", sl_low)
@@ -641,11 +705,14 @@ def _parse_offense_mods(
             if sw.get("attack_speed", 0.0) >= 0.8 and sw.get("inc_spell", 0.0) <= 0.1 and ("法术" in s or "spells" in sl_low) and ("攻击" not in s):
                 w = 0.0
             if w > 0:
-                flat_pts += avg_d * 0.90 * w
-                if w >= best_flat_w:
-                    best_flat_w = w
+                cur_pts = avg_d * 0.90 * w * tr_mult
+                flat_pts += cur_pts
+                _rec_tier(t_num)
+                if cur_pts >= best_flat_score:
+                    best_flat_score = cur_pts
                     el_short = {"fire": "火", "cold": "冰", "light": "电", "phys": "物", "chaos": "混"}.get(el_key, "")
-                    best_flat_tag = f"附{el_short}{int(float(mf.group(1)))}-{int(float(mf.group(2)))}"
+                    t_badge = f"(T{t_num})" if (t_num and t_num <= 5) else (f"(T{t_num}·低T)" if t_num else "")
+                    best_flat_tag = f"附{el_short}{int(float(mf.group(1)))}-{int(float(mf.group(2)))}{t_badge}"
             continue
 
         # 2. +技能等级（按蓝图 plus_melee_lv / plus_spell_lv / plus_proj_lv / plus_minion_lv 赋权）
@@ -665,6 +732,7 @@ def _parse_offense_mods(
             if w > 0 and lv_n > 0:
                 lv_pts += lv_n * 14.0 * w
                 best_lv += lv_n
+                _rec_tier(t_num or (1 if lv_n >= 2 else 3))
             continue
 
         # 3. 攻速 / 施法速
@@ -673,18 +741,20 @@ def _parse_offense_mods(
             v = float(mas.group(1) or mas.group(2))
             w = float(sw.get("attack_speed", 0.0))
             if w > 0:
-                spd_pts += v * 1.25 * w
+                spd_pts += v * 1.25 * w * tr_mult
                 best_spd += v
                 best_spd_kind = "攻速"
+                _rec_tier(t_num)
             continue
         mcs = re.search(r"施法速度提高\s*(\d+(?:\.\d+)?)%|(\d+(?:\.\d+)?)%\s*increased cast speed", sl_low)
         if mcs:
             v = float(mcs.group(1) or mcs.group(2))
             w = float(sw.get("cast_speed", 0.0))
             if w > 0:
-                spd_pts += v * 1.25 * w
+                spd_pts += v * 1.25 * w * tr_mult
                 best_spd += v
                 best_spd_kind = "施速"
+                _rec_tier(t_num)
             continue
 
         # 4. 百分比增伤（WED / 主元素 / 近战 / 法术 / 召唤物 / 物理 / 混沌）
@@ -693,16 +763,18 @@ def _parse_offense_mods(
             v = float(mmin.group(1) or mmin.group(2))
             w = float(sw.get("inc_minion", 0.0))
             if w > 0:
-                inc_pts += v * 0.55 * w
+                inc_pts += v * 0.55 * w * tr_mult
                 total_inc_disp += v
+                _rec_tier(t_num)
             continue
         mwed = re.search(r"攻击(?:技能)?的元素伤害提高\s*(\d+(?:\.\d+)?)%|(\d+(?:\.\d+)?)%\s*increased elemental damage with attack", sl_low)
         if mwed:
             v = float(mwed.group(1) or mwed.group(2))
             w = float(sw.get("inc_ele_atk", 0.0))
             if w > 0:
-                inc_pts += v * 0.58 * w
+                inc_pts += v * 0.58 * w * tr_mult
                 total_inc_disp += v
+                _rec_tier(t_num)
             continue
         mel = re.search(r"(火焰|冰霜|闪电|元素|混沌|近战|攻击|法术|物理)伤害提高\s*(\d+(?:\.\d+)?)%", s)
         if mel:
@@ -720,8 +792,9 @@ def _parse_offense_mods(
             }
             w = wmap.get(kind, 0.0)
             if w > 0:
-                inc_pts += val * 0.52 * w
+                inc_pts += val * 0.52 * w * tr_mult
                 total_inc_disp += val
+                _rec_tier(t_num)
             continue
 
         # 5. 异常幅度（点燃 / 易燃 / 流血 / 中毒）
@@ -730,20 +803,23 @@ def _parse_offense_mods(
             v = float(mig.group(1) or mig.group(2))
             w = float(sw.get("ignite_mag", 0.0))
             if w > 0:
-                ail_pts += v * 0.40 * w
+                ail_pts += v * 0.40 * w * tr_mult
                 total_ail_disp += v
+                _rec_tier(t_num)
             continue
         mbl = re.search(r"流血(?:强度|幅度)提高\s*(\d+(?:\.\d+)?)%", s)
         if mbl and float(sw.get("bleed_mag", 0.0)) > 0:
             v = float(mbl.group(1))
-            ail_pts += v * 0.40 * float(sw["bleed_mag"])
+            ail_pts += v * 0.40 * float(sw["bleed_mag"]) * tr_mult
             total_ail_disp += v
+            _rec_tier(t_num)
             continue
         mpo = re.search(r"中毒(?:强度|幅度)提高\s*(\d+(?:\.\d+)?)%", s)
         if mpo and float(sw.get("poison_mag", 0.0)) > 0:
             v = float(mpo.group(1))
-            ail_pts += v * 0.40 * float(sw["poison_mag"])
+            ail_pts += v * 0.40 * float(sw["poison_mag"]) * tr_mult
             total_ail_disp += v
+            _rec_tier(t_num)
             continue
 
         # 6. 暴击 / 暴伤（蓝图置 0 时完全不计分！）
@@ -752,22 +828,24 @@ def _parse_offense_mods(
             v = float(mcc.group(1) or mcc.group(2))
             w = float(sw.get("crit_chance", 0.0))
             if w > 0:
-                crit_pts += v * 0.45 * w
+                crit_pts += v * 0.45 * w * tr_mult
                 total_crit_disp += v
+                _rec_tier(t_num)
             continue
         mcm = re.search(r"暴击伤害加成\s*\+?(\d+(?:\.\d+)?)%|\+(\d+(?:\.\d+)?)%\s*to critical damage", sl_low)
         if mcm:
             v = float(mcm.group(1) or mcm.group(2))
             w = float(sw.get("crit_multi", 0.0))
             if w > 0:
-                crit_pts += v * 0.55 * w
+                crit_pts += v * 0.55 * w * tr_mult
                 total_crit_disp += v
+                _rec_tier(t_num)
             continue
 
         # 7. 精魂 / 击杀回蓝 / 命中 / 大法师高魔力输出联动
         msp = re.search(r"\+?(\d+)\s*精魂|精魂\s*\+?(\d+)", s)
         if msp and "%" not in s:
-            spirit_val += float(msp.group(1) or msp.group(2))
+            spirit_val += float(msp.group(1) or msp.group(2)) * tr_mult
             continue
         mmk = re.search(r"每击败一名敌人获得\s*(\d+)\s*点魔力|gain\s*(\d+)\s*mana per enemy killed", sl_low)
         if mmk:
@@ -775,17 +853,17 @@ def _parse_offense_mods(
             continue
         macc = re.search(r"\+?(\d+)\s*命中值|\+(\d+)\s*to accuracy rating", sl_low)
         if macc and "%" not in s and float(sw.get("accuracy", 0.0)) > 0:
-            acc_val += float(macc.group(1) or macc.group(2))
+            acc_val += float(macc.group(1) or macc.group(2)) * tr_mult
             continue
         if float(sw.get("mana", 0.0)) >= 1.4:
             mmn = re.search(r"\+?(\d+)\s*(?:最大)?魔力|魔力上限\s*\+?(\d+)", s)
             if mmn and "%" not in s:
-                mana_off += float(mmn.group(1) or mmn.group(2))
+                mana_off += float(mmn.group(1) or mmn.group(2)) * tr_mult
 
     off_score = (
         min(40.0, lv_pts)
-        + min(30.0, flat_pts)
-        + min(26.0, inc_pts)
+        + min(42.0, flat_pts)
+        + min(28.0, inc_pts)
         + min(22.0, spd_pts)
         + min(16.0, ail_pts)
         + min(26.0, crit_pts)
@@ -816,6 +894,8 @@ def _parse_offense_mods(
     if acc_val >= 150 and float(sw.get("accuracy", 0.0)) >= 0.3:
         tags.append(f"+{int(round(acc_val))}命中")
 
+    if return_tier_info:
+        return off_score, tags, best_core_tier
     return off_score, tags
 
 
@@ -851,7 +931,7 @@ def _score_live_listing(
     is_shield = (not offense_slot) and any(k in f"{slot_str} {entry.get('name','')} {entry.get('base_type','')}".lower() for k in ("盾", "副手", "shield", "offhand", "buckler"))
     prof = offense_profile or {"primary_elem": "any", "is_attack": True, "uses_crit": False}
 
-    mod_texts, roll_pcts = _extract_mod_texts_and_rolls(item)
+    mod_texts, roll_pcts, mod_metas = _extract_mod_texts_and_rolls(item)
     dps, sk_lv = _extract_weapon_dps_and_skill_lv(item)
     def_props = _extract_defensive_properties(item)
     charm_slots = _parse_charm_slots(mod_texts, item) if is_belt else 0
@@ -862,22 +942,30 @@ def _score_live_listing(
     attr_total = parsed_st["str"] + parsed_st["dex"] + parsed_st["int"]
 
     life_val = 0.0
+    life_eff = 0.0
     es_mod_val = 0.0
     mana_val = 0.0
     mana_reg_val = 0.0
     ms_val = 0.0
     armour_to_ele = 0.0
+    armour_to_ele_eff = 0.0
     deflect_val = 0.0
-    for mt in mod_texts:
+    for idx_m, mt in enumerate(mod_texts):
+        mm_meta = (mod_metas[idx_m] if idx_m < len(mod_metas) else {}) or {}
+        d_mult = _tier_roll_multiplier(mm_meta.get("tier_num"), mm_meta.get("roll_pct"))
+        # 防御词缀 T 阶权重温和收敛在 [0.60, 1.25]，既奖高 T 又保留基础凑抗/凑血价值
+        d_mult_soft = max(0.60, min(1.25, 0.45 + 0.55 * d_mult))
         ml = re.search(r"\+?(\d+)\s*(?:最大)?生命|生命上限\s*\+?(\d+)", mt)
         if ml and "%" not in mt:
-            life_val += float(ml.group(1) or ml.group(2))
+            v = float(ml.group(1) or ml.group(2))
+            life_val += v
+            life_eff += v * d_mult_soft
         mes = re.search(r"\+?(\d+)\s*(?:最大)?能量护盾|能量护盾上限\s*\+?(\d+)", mt)
         if mes and "%" not in mt:
-            es_mod_val += float(mes.group(1) or mes.group(2))
+            es_mod_val += float(mes.group(1) or mes.group(2)) * d_mult_soft
         mmn = re.search(r"\+?(\d+)\s*(?:最大)?魔力|魔力上限\s*\+?(\d+)", mt)
         if mmn and "%" not in mt:
-            mana_val += float(mmn.group(1) or mmn.group(2))
+            mana_val += float(mmn.group(1) or mmn.group(2)) * d_mult_soft
         mmr = re.search(r"魔力回复率提高\s*(\d+)%", mt)
         if mmr:
             mana_reg_val += float(mmr.group(1))
@@ -886,13 +974,15 @@ def _score_live_listing(
             ms_val = max(ms_val, float(mm.group(1)))
         ma = re.search(r"(\d+)%\s*的?护甲.*作用于.*(?:元素|火焰|冰霜|闪电)", mt)
         if ma:
-            armour_to_ele = max(armour_to_ele, float(ma.group(1)))
+            v_a = float(ma.group(1))
+            armour_to_ele = max(armour_to_ele, v_a)
+            armour_to_ele_eff = max(armour_to_ele_eff, v_a * d_mult_soft)
         mdf = re.search(r"偏转(?:几率|等级).*?(\d+)%", mt)
         if mdf:
             deflect_val += float(mdf.group(1))
 
     sw, sr = _get_blueprint_weights(prof)
-    offense_score, off_tags = _parse_offense_mods(mod_texts, prof)
+    offense_score, off_tags, best_core_tier = _parse_offense_mods(mod_texts, prof, mod_metas=mod_metas, return_tier_info=True)
 
     # 盾牌高护甲/闪避联动伤害（按蓝图 shield_armour_to_dmg 权重动态触发）
     shield_def_val = max(def_props["armour"], def_props["evasion"])
@@ -902,7 +992,7 @@ def _score_live_listing(
         offense_score = round(min(100.0, offense_score + sh_off_add), 1)
         off_tags.insert(0, f"盾甲{int(round(shield_def_val))}(屏障火伤)")
 
-    # 100% 蓝图驱动生存分（支持血甲 / CI 1血纯盾 / MOM 魔力 / 闪避偏转 / 百属堆叠 / 鞋子移速 / 腰带咒符位）
+    # 100% 蓝图驱动生存分（支持血甲 / CI 1血纯盾 / MOM 魔力 / 闪避偏转 / 百属堆叠 / 鞋子移速 / 腰带咒符位 + 真实 T 阶微调）
     ele_res_sum = parsed_st["fire"] + parsed_st["cold"] + parsed_st["light"]
     chaos_res_v = parsed_st["chaos"]
     es_total_val = max(def_props["es"], es_mod_val * 2.2)
@@ -916,7 +1006,7 @@ def _score_live_listing(
     )
 
     defense_score = round(max(0.0, min(100.0, (
-        min(36.0, life_val * 0.20 * float(sw.get("life", 1.0)))
+        min(36.0, life_eff * 0.20 * float(sw.get("life", 1.0)))
         + min(42.0, es_total_val * 0.08 * float(sw.get("es", 0.2)))
         + min(30.0, mana_val * 0.16 * float(sw.get("mana", 0.15)))
         + min(16.0, mana_reg_val * 0.22 * float(sw.get("mana_regen", 0.25)))
@@ -925,7 +1015,7 @@ def _score_live_listing(
         + min(18.0, deflect_val * 0.45 * float(sw.get("deflect", 0.3)))
         + min(30.0, ele_res_sum * 0.32 * float(sw.get("resists", 1.0)))
         + min(16.0, chaos_res_v * 0.52 * float(sw.get("chaos_res", 1.0)))
-        + min(22.0, armour_to_ele * 0.36 * float(sw.get("armour_to_ele", 0.6)))
+        + min(22.0, armour_to_ele_eff * 0.36 * float(sw.get("armour_to_ele", 0.6)))
         + min(26.0, attr_pts)
         + boots_ms_pts
         + belt_charm_pts
@@ -1030,6 +1120,7 @@ def _score_live_listing(
         "price_ex": round(price_ex, 1),
         "price_display": sl._fmt_price(price_ex, div_rate),
         "quality": quality,
+        "best_core_tier": best_core_tier,
         "p2v_market_score": p2v_market_score,
         "offense_score": offense_score,
         "defense_score": defense_score,
@@ -1895,6 +1986,80 @@ def run_optimize_budget_purchase(
                                     po["price_source"] = f"降级实盘({rel_info.get('total', 0)}条)"
                                     new_opts.append(po)
                                 break
+
+            # 高 T 甜点层补采：对进攻位稀有装（戒指/手套/武器/项链等），若首轮按低价抓回的 10 条全是 T4+ 低 T 货且预算充裕，
+            # 自动按本 BD 主输出词缀的 T2~T3 真实门槛补采一轮高 T 挂单送进帕累托前沿与 MCKP 比价，避免只看到 1E 低 T 垃圾！
+            if (
+                cookie
+                and str(entry.get("rarity") or "").lower() == "rare"
+                and not is_jewel_entry
+                and _is_offense_slot(slot, entry)
+                and budget_ex >= 30.0
+                and new_opts
+            ):
+                best_t = min((int(o["best_core_tier"]) for o in new_opts if o.get("best_core_tier")), default=99)
+                orig_stats = (((payload.get("query") or {}).get("stats") or [{}])[0].get("filters") or [])
+                sw_hi, _ = _get_blueprint_weights(offense_profile)
+                # 找到本 BD 最核心的进攻词缀（如火焰点伤/冰霜点伤/闪电点伤/物理点伤）用于高 T 补采
+                _FLAT_CN_TPL = [
+                    ("flat_fire", "攻击附加 # 到 # 基础火焰伤害", 20.0),
+                    ("flat_cold", "攻击附加 # 到 # 基础冰霜伤害", 20.0),
+                    ("flat_light", "攻击附加 # 到 # 基础闪电伤害", 20.0),
+                    ("flat_phys", "攻击附加 # 到 # 基础物理伤害", 16.0),
+                ]
+                top_flat_sid, top_flat_min = "", 0.0
+                best_fw = 0.0
+                for fk, ftpl, fmin in _FLAT_CN_TPL:
+                    fw = float(sw_hi.get(fk, 0.0))
+                    if fw >= 1.1 and fw > best_fw:
+                        cand_sid = smap.get(sl._norm_stat(ftpl)) or ""
+                        if not cand_sid:
+                            cand_sid, _ = sl._match_stat_id_and_val(ftpl.replace("#", "20"), smap, 1.0)
+                        if cand_sid:
+                            best_fw = fw
+                            top_flat_sid = cand_sid
+                            top_flat_min = fmin
+
+                is_ring_slot = ("戒" in slot) or ("ring" in slot.lower())
+                if best_t >= 4:
+                    hi_flts: list[dict[str, Any]] = []
+                    if is_ring_slot and top_flat_sid:
+                        # 戒指即使 PoB 原配带的是低 T 或废物理点伤，也直接按本 BD 主元素 T2~T3 门槛（均伤 ≥20）补采高 T 戒指！
+                        hi_flts.append({"id": top_flat_sid, "value": {"min": top_flat_min}})
+                        # 若原配还有生命/抗性第 2 词缀且非物理点伤，保留第 2 词缀保证实用性
+                        for _sf in orig_stats:
+                            if _sf.get("id") and _sf.get("id") != top_flat_sid:
+                                hi_flts.append(json.loads(json.dumps(_sf, ensure_ascii=False)))
+                                break
+                    elif orig_stats:
+                        f0 = orig_stats[0]
+                        v0 = (f0.get("value") or {}).get("min")
+                        if isinstance(v0, (int, float)) and float(v0) >= 6.0:
+                            hi_flts = [json.loads(json.dumps(f0, ensure_ascii=False))]
+                            bump_min = max(round(float(v0) * 1.55, 1), 20.0 if f0.get("id") == top_flat_sid else 0.0)
+                            hi_flts[0]["value"] = {"min": bump_min}
+                            if len(orig_stats) >= 2:
+                                hi_flts.append(json.loads(json.dumps(orig_stats[1], ensure_ascii=False)))
+
+                    if hi_flts:
+                        hi_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+                        hi_payload["query"]["stats"] = [{"type": "and", "filters": hi_flts}]
+                        time.sleep(0.95)
+                        hi_info = _fetch_and_pareto_prune(
+                            hi_payload, entry, base_url, league, cookie, div_rate,
+                            rates=currency_rates,
+                            offense_profile=offense_profile,
+                            req_mods=req_mods,
+                            char_lvl=char_lvl,
+                            enforce_wearable_now=enforce_wearable_now,
+                        )
+                        hi_pareto = hi_info.get("pareto") or []
+                        for po in hi_pareto[:2]:
+                            if float(po["price_ex"]) <= budget_ex * 0.75:
+                                po["name"] = resolved_name
+                                po["tier_tag"] = "🔥 高T精选"
+                                po["price_source"] = f"高T实盘({hi_info.get('total', 0)}条)"
+                                new_opts.append(po)
 
             # 买成品 vs P2V 自己做装对比（针对稀有装）
             craft_ex = _estimate_p2v_craft_cost_ex(entry, div_rate)
