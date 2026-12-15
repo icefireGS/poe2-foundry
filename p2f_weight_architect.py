@@ -147,11 +147,81 @@ WEIGHT_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
-def set_runtime_llm_context(base_url: str = "", api_key: str = "", model: str = "", fast_model: str = "") -> None:
-    """记录当前 P2F 会话的 LLM 配置到线程上下文，供权重拆解专家自动复用（无需重复配置 Key）。"""
-    _LLM_CTX.base_url = (base_url or "").strip()
-    _LLM_CTX.api_key = (api_key or "").strip()
-    _LLM_CTX.model = (fast_model or model or "").strip()
+def set_runtime_llm_context(
+    base_url: str = "",
+    api_key: str = "",
+    model: str = "",
+    fast_model: str = "",
+    prior_bd_report: str = "",
+) -> None:
+    """记录当前 P2F 会话的 LLM 配置与前 4 专家 BD 拆解报告到线程上下文，供权重拆解专家直接继承复用。"""
+    if base_url:
+        _LLM_CTX.base_url = str(base_url).strip()
+    if api_key:
+        _LLM_CTX.api_key = str(api_key).strip()
+    if fast_model or model:
+        _LLM_CTX.model = str(fast_model or model).strip()
+    if prior_bd_report:
+        _LLM_CTX.prior_bd_report = str(prior_bd_report).strip()
+
+
+def _strip_shopping_tail(text: str) -> str:
+    """去掉报告末尾附带的市集采购表格，只保留前 4 位专家的核心机制/技能/装备/天赋/避坑分析精华。"""
+    s = str(text or "")
+    for marker in ("### 🏆", "### 🛒"):
+        idx = s.find(marker)
+        if idx > 400:
+            s = s[:idx]
+    return s.strip()
+
+
+def _load_prior_bd_analysis_report(max_chars: int = 3200) -> tuple[str, str]:
+    """
+    自动读取前 4 位专家（机制 / 技能 / 装备 / 天赋树）已完成的深度 BD 拆解报告，
+    优先级：1) 当前对话历史中的最新长篇分析；2) 本地 chat_audit_log.jsonl 中最近一条 4 专家拆解报告。
+    返回 (报告精华文本, 来源标注)。
+    """
+    # 1. 当前活跃会话里的前 4 专家回复
+    ctx_rep = _strip_shopping_tail(str(getattr(_LLM_CTX, "prior_bd_report", "") or ""))
+    if len(ctx_rep) >= 500:
+        return ctx_rep[:max_chars], "当前会话 4 专家 BD 拆解报告"
+
+    # 2. 本地审计日志（chat_audit_log.jsonl -> last_chat_audit.json）
+    log_p = P2F_ROOT / "chat_audit_log.jsonl"
+    candidates: list[dict[str, Any]] = []
+    if log_p.exists():
+        try:
+            for ln in log_p.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]:
+                if ln.strip():
+                    candidates.append(json.loads(ln))
+        except Exception:
+            pass
+    last_p = P2F_ROOT / "last_chat_audit.json"
+    if not candidates and last_p.exists():
+        try:
+            candidates.append(json.loads(last_p.read_text(encoding="utf-8", errors="replace")))
+        except Exception:
+            pass
+
+    # 倒序优先找「含机制/装备专家的深度 BD 拆解报告」
+    best_text = ""
+    best_label = ""
+    for d in reversed(candidates):
+        ri = d.get("route_info") or {}
+        exps = list(ri.get("experts") or [])
+        q = str(d.get("user_question") or "")
+        rep = _strip_shopping_tail(str(d.get("reply") or ""))
+        if len(rep) < 600:
+            continue
+        is_4exp_bd = ("机制专家" in exps and ("装备 & 做装专家" in exps or "天赋树专家" in exps))
+        is_pure_bd_q = any(k in q for k in ("拆解", "核心机制", "协同", "转型", "分析"))
+        ts_s = str(d.get("ts") or "")[-8:]
+        if is_4exp_bd and is_pure_bd_q:
+            return rep[:max_chars], f"4 专家 BD 拆解报告 ({ts_s})"
+        if is_4exp_bd and not best_text:
+            best_text = rep[:max_chars]
+            best_label = f"4 专家综合报告 ({ts_s})"
+    return best_text, best_label
 
 
 def _get_llm_credentials() -> tuple[str, str, str]:
@@ -259,14 +329,15 @@ def build_rule_weight_profile(
     target_items: list[dict[str, Any]] | None = None,
     pob_data: dict[str, Any] | None = None,
     user_preference: str = "",
+    prior_bd_report: str = "",
 ) -> dict[str, Any]:
     """
-    全流派规则兜底权重生成器（完整覆盖 6 大防御体系 × 6 大输出体系）：
+    全流派规则兜底权重生成器（完整覆盖 6 大防御体系 × 6 大输出体系，并直接融合前 4 专家 BD 拆解结论）：
     - 防御：血甲格挡 / CI 1血纯盾 / 混合血盾 / MOM 心灵升华魔力流 / 闪避偏转 / 闪避+ES
     - 输出：火焰/冰霜/闪电/物理/混沌、近战/投射物/法术/召唤、暴击/非暴击、异常(点燃/流血/中毒)、百属堆叠、岩浆屏障盾甲转伤
     """
     b = pob_data if isinstance(pob_data, dict) else _read_pob_snapshot()[0]
-    parts = [str(build_name or ""), str(user_preference or "")]
+    parts = [str(build_name or ""), str(user_preference or ""), str(prior_bd_report or "")[:2400]]
     for it in (target_items or []):
         parts.append(str(it.get("name") or ""))
         parts.append(str(it.get("note") or ""))
@@ -499,8 +570,10 @@ def _synthesize_via_llm(
     pob_data: dict[str, Any],
     fallback: dict[str, Any],
     user_preference: str = "",
+    prior_bd_report: str = "",
+    prior_bd_source: str = "",
 ) -> dict[str, Any] | None:
-    """调用 P2F 已配置的 LLM 担任「⚖️ BD 权重拆解专家」，针对当前具体 BD 输出定制 JSON 权重蓝图。"""
+    """调用 P2F 已配置的 LLM 担任「⚖️ BD 权重拆解专家」，直接继承前 4 专家 BD 拆解报告 + PoB 档案输出定制 JSON 权重蓝图。"""
     base_url, api_key, model = _get_llm_credentials()
     if not (base_url and api_key and model):
         return None
@@ -550,13 +623,20 @@ def _synthesize_via_llm(
     if not url.endswith("/chat/completions"):
         url = url + "/chat/completions"
 
+    user_prompt_parts = [
+        "请基于以下【前 4 位专家已核实的 BD 拆解报告】与【PoB 构筑档案】，为这套 PoE2 1.0 构筑拆解装备采购打分权重 JSON（严禁违背前 4 专家已核实的避坑结论与机制乘区）：\n",
+        "### PoB 构筑摘要\n" + json.dumps(brief, ensure_ascii=False),
+    ]
+    if prior_bd_report:
+        user_prompt_parts.append(f"\n\n### 前 4 专家 BD 深度拆解报告（来源：{prior_bd_source}）\n{prior_bd_report}")
+
     payload = {
         "model": model,
         "temperature": 0.1,
         "max_tokens": 1200,
         "messages": [
             {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": "请为以下 PoE2 1.0 构筑拆解装备打分权重 JSON：\n" + json.dumps(brief, ensure_ascii=False)},
+            {"role": "user", "content": "\n".join(user_prompt_parts)},
         ],
     }
 
@@ -610,18 +690,20 @@ def get_or_build_weight_profile(
 ) -> dict[str, Any]:
     """
     获取当前 BD 的动态权重蓝图：
-    1) 若本地缓存 last_build_weight_profile.json 指纹匹配（或已被用户手动微调过）且非 force_rebuild，0ms 复用；
-    2) 否则优先由「⚖️ BD 权重拆解专家 (LLM)」深度拆解重构权重蓝图，离线/失败时自动用全流派规则引擎兜底并落盘。
+    1) 自动继承前 4 位专家已完成的 BD 拆解报告（当前会话历史或 chat_audit_log.jsonl）；
+    2) 若本地缓存 last_build_weight_profile.json 指纹匹配（或已被用户手动微调过）且非 force_rebuild，0ms 复用；
+    3) 否则优先由「⚖️ BD 权重拆解专家 (LLM)」基于 4 专家报告 + PoB 重构权重蓝图，离线/失败时用全流派规则引擎兜底并落盘。
     """
     pob_data, pob_fp = _read_pob_snapshot()
-    fp = _compute_fingerprint(build_name, target_items or [], pob_fp, user_pref=user_preference)
+    prior_report, prior_src = _load_prior_bd_analysis_report(max_chars=3200)
+    rep_fp = hashlib.sha1(prior_report[:600].encode("utf-8", errors="ignore")).hexdigest()[:8] if prior_report else ""
+    fp = _compute_fingerprint(build_name, target_items or [], f"{pob_fp}:{rep_fp}", user_pref=user_preference)
 
     with _PROFILE_LOCK:
         if not force_rebuild and WEIGHT_PROFILE_PATH.exists():
             try:
                 cached = json.loads(WEIGHT_PROFILE_PATH.read_text(encoding="utf-8"))
                 if isinstance(cached, dict) and isinstance(cached.get("stat_weights"), dict):
-                    # 同 PoB 指纹或用户刚手动微调过当前 PoB 时直接复用
                     if cached.get("fingerprint") == fp or (cached.get("pob_fingerprint") == pob_fp and pob_fp and cached.get("user_customized") and not user_preference):
                         return cached
             except Exception:
@@ -632,17 +714,25 @@ def get_or_build_weight_profile(
             target_items=target_items,
             pob_data=pob_data,
             user_preference=user_preference,
+            prior_bd_report=prior_report,
         )
         fallback["fingerprint"] = fp
         fallback["pob_fingerprint"] = pob_fp
 
         prof = None
         if allow_llm:
-            prof = _synthesize_via_llm(build_name, target_items or [], pob_data, fallback, user_preference=user_preference)
+            prof = _synthesize_via_llm(
+                build_name, target_items or [], pob_data, fallback,
+                user_preference=user_preference,
+                prior_bd_report=prior_report,
+                prior_bd_source=prior_src,
+            )
         if not prof:
             prof = fallback
         prof["fingerprint"] = fp
         prof["pob_fingerprint"] = pob_fp
+        prof["inherited_bd_report"] = bool(prior_report)
+        prof["inherited_bd_report_source"] = prior_src if prior_report else ""
         prof["user_customized"] = False
 
         try:
@@ -729,9 +819,10 @@ def format_weight_profile_markdown(prof: dict[str, Any]) -> str:
         "life", "es", "crit_chance", "crit_multi", "flat_phys", "inc_phys", "inc_spell", "inc_minion", "chaos_res"
     )]
     hf = prof.get("hard_floors") or {}
+    inh_s = f" ｜ **已继承**：`{prof.get('inherited_bd_report_source')}`" if prof.get("inherited_bd_report") else ""
     lines = [
         f"### ⚖️ 当前 BD 动态打分权重蓝图（`{prof.get('archetype_summary', '')}`）",
-        f"- **权重来源**：`{prof.get('source', '')}` ｜ **更新于**：`{prof.get('updated_at', '')}`",
+        f"- **权重来源**：`{prof.get('source', '')}`{inh_s} ｜ **更新于**：`{prof.get('updated_at', '')}`",
         f"- **拆解依据**：{prof.get('rationale', '')}",
         f"- **核心高权重词缀（≥0.8×）**：" + "、".join(f"**{_STAT_CN.get(k, k)}** `{v:g}×`" for k, v in top_stats[:12]),
     ]

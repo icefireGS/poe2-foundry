@@ -1773,10 +1773,11 @@ def run_optimize_budget_purchase(
 
     rem_ex = round(max(0.0, budget_ex - spent_ex), 1)
     top_w_str = wa.format_top_weights_compact(weight_profile)
+    inh_tag = f" · 已继承 `{weight_profile.get('inherited_bd_report_source')}`" if weight_profile.get("inherited_bd_report") else ""
     md_lines = [
         f"### 🏆 {build_name or '目标构筑'} · 预算内最优采购方案（权重蓝图 × 帕累托比价 × 多选背包 MCKP）",
         f"- **设定总预算**：**{budget_disp}** ｜ **最优组合实花**：**{sl._fmt_price(spent_ex, div_rate)}** ｜ **结余**：`{sl._fmt_price(rem_ex, div_rate)}`",
-        f"- **⚖️ BD 权重蓝图**：`{weight_profile.get('archetype_summary', '')}`（来源：`{weight_profile.get('source', '')}`，100% 纯 BD 实战打分，已与 P2V 市场分彻底解耦）",
+        f"- **⚖️ BD 权重蓝图**：`{weight_profile.get('archetype_summary', '')}`（来源：`{weight_profile.get('source', '')}`{inh_tag}，100% 纯 BD 实战打分，已与 P2V 市场分彻底解耦）",
         f"- **🎯 生效核心权重**：`{top_w_str}`（可随时说「调高/调低某词缀权重」即时重构）",
         f"- **国服实时汇率**：{rate_badge}",
         f"- **赛季与数据来源**：`{league}` ｜ 实盘逐件比价 `{live_queried}/{len(slot_bundles)}` 个部位（已过滤钓鱼单、溢价坑货与超等级件）",
@@ -1988,18 +1989,26 @@ def install_into_p2f() -> None:
         orig_rma_five = multi_agent.run_multi_agent
 
         def wrapped_rma_five(*args, **kwargs):
-            # 捕获当前会话的 LLM 凭据到线程上下文，供「⚖️ BD 权重拆解专家」自动复用
+            # 捕获当前会话的 LLM 凭据 + 对话历史中前 4 位专家已生成的 BD 拆解报告，供「⚖️ BD 权重拆解专家」直接继承！
             b_url = kwargs.get("base_url") or (args[2] if len(args) >= 3 else "")
             a_key = kwargs.get("api_key") or (args[3] if len(args) >= 4 else "")
             m_name = kwargs.get("model") or (args[4] if len(args) >= 5 else "")
             fm_name = kwargs.get("fast_model") or (args[6] if len(args) >= 7 else "")
-            if b_url and a_key:
-                wa.set_runtime_llm_context(str(b_url), str(a_key), str(m_name), str(fm_name))
-
-            mode_val = kwargs.get("mode", "auto")
             user_msgs = kwargs.get("user_messages")
             if user_msgs is None and len(args) >= 2:
                 user_msgs = args[1]
+            prior_rep = ""
+            if isinstance(user_msgs, list):
+                for m in reversed(user_msgs[:-1]):
+                    if isinstance(m, dict) and m.get("role") == "assistant":
+                        c = str(m.get("content") or "")
+                        if len(c) >= 600:
+                            prior_rep = c
+                            break
+            if b_url or a_key or prior_rep:
+                wa.set_runtime_llm_context(str(b_url), str(a_key), str(m_name), str(fm_name), prior_bd_report=prior_rep)
+
+            mode_val = kwargs.get("mode", "auto")
             if mode_val == "multi" and user_msgs:
                 q_last = str(user_msgs[-1].get("content") or "").lower()
                 if any(k in q_last for k in _PROC_KWS):
