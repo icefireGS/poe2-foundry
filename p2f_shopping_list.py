@@ -880,6 +880,30 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                 if isinstance(iv, dict):
                     raw_pairs.append((str(iv.get("slot") or ""), iv))
 
+        # 珠宝孔范围：只统计当前角色 / 当前 AI 天赋方案已点的天赋珠宝孔，以及目标武器上的 Bejewelled 珠宝孔。
+        # 目标满级树里尚未点的额外珠宝孔（例如 2491）不能要求用户现在就买珠宝。
+        available_jewel_nodes: set[str] = set()
+        for _jp in (P2F_ROOT / "last_ai_tree_plan.json", P2F_ROOT / "my_cn_character.json"):
+            try:
+                _jd = json.loads(_jp.read_text(encoding="utf-8"))
+                if isinstance(_jd.get("passive_tree"), dict):
+                    _jids = _jd["passive_tree"].get("node_ids") or []
+                else:
+                    _jids = _jd.get("node_ids") or []
+                available_jewel_nodes |= {str(x) for x in _jids if str(x).strip()}
+            except Exception:
+                pass
+        raw_by_slot = {str(k): v for k, v in raw_pairs}
+        target_bejewelled_weapon_groups: set[str] = set()
+        for _k, _it in raw_by_slot.items():
+            _kl = str(_k or "").lower().strip()
+            if re.match(r"weapon\s*[12]$", _kl) and isinstance(_it, dict):
+                _txt = " ".join(str(x) for x in (_it.get("props") or [])) + " " + " ".join(str(x) for x in (_it.get("mods") or []))
+                if "镶嵌宝石" in _txt or "bejewelled" in _txt.lower():
+                    _mw = re.search(r"weapon\s*(\d+)", _kl)
+                    if _mw:
+                        target_bejewelled_weapon_groups.add("weapon " + _mw.group(1))
+
         for slot_raw, it in raw_pairs:
             sl_low = slot_raw.lower()
             if any(k in sl_low for k in ("flask", "charm", "药剂", "咒符")):
@@ -888,9 +912,15 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
             is_wpn_jewel = ("jewel socket" in sl_low)
             slot_cn = _EN_SLOT_CN.get(sl_low, slot_raw or "装备")
             if is_wpn_jewel:
+                _mw = re.search(r"weapon\s*(\d+)", sl_low)
+                # 目标武器没有 Bejewelled（无珠宝孔）时，不凭空多出一个珠宝目标。
+                if target_bejewelled_weapon_groups and (not _mw or ("weapon " + _mw.group(1)) not in target_bejewelled_weapon_groups):
+                    continue
                 slot_cn = "珠宝(武器宝石孔)"
             elif sl_low.startswith("jewel"):
                 m_jid = re.search(r"(\d+)", slot_raw)
+                if available_jewel_nodes and m_jid and m_jid.group(1) not in available_jewel_nodes:
+                    continue
                 slot_cn = f"珠宝(孔{m_jid.group(1)})" if m_jid else "珠宝"
             rar = str(it.get("rarity") or "Rare").lower()
             bt_str = str(it.get("base_type") or "")

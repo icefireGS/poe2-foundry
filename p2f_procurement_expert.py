@@ -4334,6 +4334,7 @@ def run_optimize_budget_purchase(
         f"- **🎯 生效核心权重**：`{top_w_str}`（可随时说「调高/调低某词缀权重」即时重构）",
         f"- **国服实时汇率**：{rate_badge}",
         f"- **赛季与数据来源**：`{league}` ｜ 实盘逐件比价 `{live_queried}/{len(slot_bundles)}` 个部位（已过滤钓鱼单、溢价坑货与超等级件）",
+        "- **珠宝孔范围**：只统计你当前/AI 天赋树已点的珠宝孔 + 武器 Bejewelled 珠宝孔；目标满级树里尚未点的额外孔位不会要求购买。",
     ])
     if purchased_items:
         md_lines.append("")
