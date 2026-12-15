@@ -1078,8 +1078,7 @@ def _score_live_listing(
         if any(k in f"{entry.get('name', '')} {item.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权")):
             highlights.append("⚠️随机词缀暗金(买前核对词条)")
         if corrupted and socketed_names:
-            quality -= 5.0  # 已腐化且孔内已插珠宝/符文存在锁死无法拔换风险，轻微降权优先选未腐化或空孔件
-            highlights.append(f"⚠️已腐化(已插:{'/'.join(socketed_names[:2])}·慎买)")
+            highlights.append(f"已腐化·已插:{'/'.join(socketed_names[:2])}")
         elif corrupted:
             highlights.append("已腐化(空孔可插)" if sockets_n > 0 else "已腐化")
         elif socketed_names:
@@ -1145,8 +1144,7 @@ def _score_live_listing(
             highlights.extend(def_tags[:3])
             highlights.extend(off_tags[:2])
         if corrupted and socketed_names:
-            quality -= 4.0
-            highlights.append(f"⚠️已腐化(已插:{'/'.join(socketed_names[:2])})")
+            highlights.append(f"已腐化·已插:{'/'.join(socketed_names[:2])}")
         elif corrupted:
             highlights.append("已腐化(空孔)" if sockets_n > 0 else "已腐化")
         elif socketed_names:
