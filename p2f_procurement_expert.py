@@ -1175,20 +1175,47 @@ def _score_live_listing(
     }
 
 
+def _proactive_rate_limit_sleep(headers: Any) -> None:
+    """读取国服 Trade2 响应头 X-Rate-Limit-Ip / Account 状态，临近限速阈值时主动平滑退避，避免触发 429 惩罚窗。"""
+    if not headers:
+        return
+    try:
+        for rule_hdr, state_hdr in (
+            ("X-Rate-Limit-Ip", "X-Rate-Limit-Ip-State"),
+            ("X-Rate-Limit-Account", "X-Rate-Limit-Account-State"),
+        ):
+            r_str = headers.get(rule_hdr) or ""
+            s_str = headers.get(state_hdr) or ""
+            if not r_str or not s_str:
+                continue
+            for r_part, s_part in zip(r_str.split(","), s_str.split(",")):
+                rp = [int(x) for x in r_part.strip().split(":") if x.strip().isdigit()]
+                sp = [int(x) for x in s_part.strip().split(":") if x.strip().isdigit()]
+                if len(rp) >= 2 and len(sp) >= 2:
+                    max_hits, period_s = rp[0], rp[1]
+                    cur_hits = sp[0]
+                    if max_hits > 0 and cur_hits >= max_hits - 1:
+                        time.sleep(min(8.0, max(1.2, period_s * 0.35)))
+                        return
+    except Exception:
+        pass
+
+
 def _trade2_http_json(
     op: Any,
     url: str,
     headers: dict[str, str],
     body: dict[str, Any] | None = None,
-    max_retries: int = 2,
+    max_retries: int = 3,
 ) -> dict[str, Any] | None:
-    """带自动 HTTP 429 Retry-After 退避重试的国服 Trade2 请求器，防止多部位连查触限速退回预估档。"""
+    """带主动限速感知 + 真实 Retry-After 退避重试的国服 Trade2 请求器，杜绝多部位连查触 429 退回预估档。"""
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     method = "POST" if data is not None else "GET"
     for attempt in range(max_retries + 1):
         try:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            with op.open(req, timeout=14) as resp:
+            with op.open(req, timeout=16) as resp:
+                _proactive_rate_limit_sleep(resp.headers)
                 raw = resp.read().decode("utf-8", errors="replace")
                 if raw.lstrip().startswith("<"):
                     return None
@@ -1197,15 +1224,16 @@ def _trade2_http_json(
             if he.code == 429 and attempt < max_retries:
                 ra = he.headers.get("Retry-After") if he.headers else None
                 try:
-                    wait_s = min(10.0, max(2.5, float(ra) + 0.5)) if ra else (3.5 * (attempt + 1))
+                    # 严格遵守服务器返回的 Retry-After（上限放宽至 45s，绝不提前截断导致二次撞 429！）
+                    wait_s = min(45.0, max(2.5, float(ra) + 0.8)) if ra else (4.0 * (attempt + 1))
                 except Exception:
-                    wait_s = 3.5 * (attempt + 1)
+                    wait_s = 4.0 * (attempt + 1)
                 time.sleep(wait_s)
                 continue
             return None
         except Exception:
             if attempt < max_retries:
-                time.sleep(1.2)
+                time.sleep(1.5)
                 continue
             return None
     return None
@@ -1261,7 +1289,7 @@ def _fetch_and_pareto_prune(
     }
     try:
         search_url = f"{base_url}/api/trade2/search/poe2/{league_esc}"
-        sdata = _trade2_http_json(op, search_url, headers, body=payload, max_retries=2)
+        sdata = _trade2_http_json(op, search_url, headers, body=payload, max_retries=3)
         if not isinstance(sdata, dict):
             return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V预估"}
         qid = str(sdata.get("id") or "")
@@ -1277,7 +1305,7 @@ def _fetch_and_pareto_prune(
                 if relaxed is None:
                     break
                 time.sleep(1.1)
-                sdata2 = _trade2_http_json(op, search_url, headers, body=relaxed, max_retries=2)
+                sdata2 = _trade2_http_json(op, search_url, headers, body=relaxed, max_retries=3)
                 cur_payload = relaxed
                 if isinstance(sdata2, dict) and (sdata2.get("result") or []):
                     sdata = sdata2
@@ -1294,7 +1322,7 @@ def _fetch_and_pareto_prune(
             return {"url": short_url, "total": total, "listings": [], "pareto": [], "price_source": "实时市集(暂无挂单)"}
 
         time.sleep(1.05)
-        fdata = _trade2_http_json(op, f"{base_url}/api/trade2/fetch/{','.join(ids)}?query={qid}&realm=poe2", headers, body=None, max_retries=2)
+        fdata = _trade2_http_json(op, f"{base_url}/api/trade2/fetch/{','.join(ids)}?query={qid}&realm=poe2", headers, body=None, max_retries=3)
         if not isinstance(fdata, dict):
             return {"url": short_url, "total": total, "listings": [], "pareto": [], "price_source": "P2V预估"}
 
@@ -2824,6 +2852,10 @@ def run_optimize_budget_purchase(
 
             if cookie:
                 time.sleep(0.65)
+
+        # 若该部位已经拿到至少 1 条真实国服市集挂单，彻底清掉所有「📊 预估档」兜底占位，绝不混入虚拟估价！
+        if any(o.get("tier_tag") != "📊 预估档" for o in new_opts):
+            new_opts = [o for o in new_opts if o.get("tier_tag") != "📊 预估档"]
 
         if slot_key in slot_key_to_bundle:
             # 同一部位合并为同一个互斥槽位组，MCKP 数学保证绝不重复购买同一部位！
