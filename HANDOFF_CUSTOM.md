@@ -1,6 +1,6 @@
 # P2F 下游定制版 · 开发交接文档
 
-> 更新：2026-12-16 ｜ 仓库：`icefireGS/poe2-foundry`（分支 `custom`，已合并上游 `11wonder/poe2-foundry` v0.2.1）｜ 最近修复提交：`6c91e20`
+> 更新：2026-12-16 ｜ 仓库：`icefireGS/poe2-foundry`（分支 `custom`，已合并上游 `11wonder/poe2-foundry` v0.2.1）｜ 最近修复提交：`fa3cf60`
 > 上游自带的 `HANDOFF.md` 是官方版交接，本文件只描述**下游定制部分**，两者互不覆盖。
 
 ---
