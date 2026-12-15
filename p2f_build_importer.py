@@ -2250,7 +2250,7 @@ def run_plan_passive_tree_for_budget(
                 sc += 15
             if nid in target_pob_ids:
                 sc += 8
-            if sc > best_score:
+            if sc > best_score or (sc == best_score and (best_id is None or nid < best_id)):
                 best_score = sc
                 best_id = nid
         return best_id
@@ -2270,7 +2270,7 @@ def run_plan_passive_tree_for_budget(
         dist: dict[str, float] = {}
         prev: dict[str, str | None] = {}
         pq: list[tuple[float, str]] = []
-        for s_id in alloc_set:
+        for s_id in sorted(alloc_set):
             dist[s_id] = 0.0
             prev[s_id] = None
             heapq.heappush(pq, (0.0, s_id))
@@ -2358,7 +2358,7 @@ def run_plan_passive_tree_for_budget(
                 p = _shortest_path(alloc_main, cid, "main")
                 if p and 0 < len(p) <= rem:
                     # 优先选离我当前已点树更近/点数更少的顺路大点
-                    if best_pick is None or len(p) < best_pick[0]:
+                    if best_pick is None or (len(p), cid) < (best_pick[0], best_pick[1]):
                         best_pick = (len(p), cid, p)
             if best_pick is None:
                 break
@@ -2382,7 +2382,7 @@ def run_plan_passive_tree_for_budget(
             for cid in cand_small:
                 p = _shortest_path(alloc_main, cid, "main")
                 if p and 0 < len(p) <= rem:
-                    if best_small is None or len(p) < best_small[0]:
+                    if best_small is None or (len(p), cid) < (best_small[0], best_small[1]):
                         best_small = (len(p), cid, p)
             if best_small is None:
                 break
@@ -2399,7 +2399,7 @@ def run_plan_passive_tree_for_budget(
                     continue
                 p = _shortest_path(alloc_main, nid, "main")
                 if p and 0 < len(p) <= rem:
-                    if best_any is None or len(p) < best_any[0]:
+                    if best_any is None or (len(p), nid) < (best_any[0], best_any[1]):
                         best_any = (len(p), nid, p)
             if best_any is None:
                 break
@@ -2435,7 +2435,7 @@ def run_plan_passive_tree_for_budget(
             # 默认优先补上目标升华大点
             asc_list = [
                 str(nodes[nid].get("n") or "")
-                for nid in target_pob_ids
+                for nid in sorted(target_pob_ids)
                 if nodes[nid].get("asc") == chosen_asc and nodes[nid].get("t") == "升华天赋" and nodes[nid].get("s")
             ][:6]
         for raw_a in asc_list:
@@ -2466,7 +2466,7 @@ def run_plan_passive_tree_for_budget(
                 and not _is_free_asc_subchoice(nid)
             ]
             # 优先补大点（含词条最多的升华核心），再补其余升华节点
-            rem_asc_cands.sort(key=lambda nid: (0 if nodes[nid].get("t") == "升华天赋" and len(nodes[nid].get("s") or []) >= 2 else 1))
+            rem_asc_cands.sort(key=lambda nid: (0 if nodes[nid].get("t") == "升华天赋" and len(nodes[nid].get("s") or []) >= 2 else 1, nid))
             for nid in rem_asc_cands:
                 if _real_asc_cost(alloc_asc) >= asc_budget:
                     break
