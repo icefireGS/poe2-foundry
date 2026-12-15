@@ -191,7 +191,8 @@ def _load_requirements_index() -> dict[str, dict[str, Any]]:
                 if not ln.strip(): continue
                 b = json.loads(ln)
                 req = _parse_req_str(b.get("requirements", ""), b.get("req_level"), b.get("req_str"), b.get("req_dex"), b.get("req_int"))
-                rec = {**req, "mods": [], "base_type": str(b.get("name") or "")}
+                b_impls = list(b.get("implicits") or b.get("implicit_mods") or [])
+                rec = {**req, "mods": b_impls, "base_type": str(b.get("name") or "")}
                 for k in (b.get("name"), b.get("name_en")):
                     if k: idx[str(k).strip().lower()] = rec
         except Exception:
@@ -210,7 +211,8 @@ def _load_requirements_index() -> dict[str, dict[str, Any]]:
                     for rk in ("req_level", "req_str", "req_dex", "req_int"):
                         if not req[rk]:
                             req[rk] = breq[rk]
-                rec = {**req, "mods": list(u.get("explicit_mods") or u.get("mods") or []), "base_type": bt}
+                u_mods = list(u.get("implicit_mods") or []) + list(u.get("explicit_mods") or u.get("mods") or [])
+                rec = {**req, "mods": u_mods, "base_type": bt}
                 for k in (u.get("name"), u.get("english_name"), u.get("name_en")):
                     if k: idx[str(k).strip().lower()] = rec
         except Exception:
@@ -978,10 +980,12 @@ def _solve_build_constraints(
                 proj_attr[ak] = round(proj_attr[ak] - old_st[ak] + new_st[ak], 1)
         return proj_res, proj_attr, max_reqs
 
-    # 第 1 轮预核算：自动给有空筛选槽的稀有防具/饰品补入大缺口元素抗，让市集直达链接直接帮你满抗！
+    # 第 1 轮预核算：
+    # 1) 自动给有空筛选槽的稀有防具/饰品补入大缺口元素抗（>24%）；
+    # 2) 若某项三维属性缺口 > 20（超过 4 个天赋过路小点），也自动给有空槽的稀有戒指/项链/手套/头盔补入对应属性筛选！
     target_chaos = {"starter": 15.0, "mid": 35.0, "endgame": 60.0}.get(budget_tier, 35.0)
     if my_char.get("ok"):
-        p_res, _, _ = _project_stats(work)
+        p_res, p_attr, p_mreqs = _project_stats(work)
         res_cn = {"fire": "火焰抗性", "cold": "冰霜抗性", "light": "闪电抗性"}
         for rk in ("cold", "fire", "light"):
             gap = round(75.0 - p_res[rk], 1)
@@ -999,8 +1003,28 @@ def _solve_build_constraints(
                         cur_mods.append(f"{res_cn[rk]} +{need_v}%")
                         e["mods"] = cur_mods
                         auto_patches.append(f"已自动在【{e.get('slot')}】市集筛选中追加 `{res_cn[rk]} +{need_v}%` 以补平抗性缺口")
-                        p_res, _, _ = _project_stats(work)
+                        p_res, p_attr, p_mreqs = _project_stats(work)
                         break
+
+        if not active_req_mods.get("adaptive_capability"):
+            a_cn_map = {"str": ("力量", "req_str"), "dex": ("敏捷", "req_dex"), "int": ("智慧", "req_int")}
+            for ak, (acn, rkey) in a_cn_map.items():
+                agap = int(p_mreqs[rkey]) - int(round(p_attr[ak]))
+                if agap > 20:
+                    for e in work:
+                        if str(e.get("rarity") or "rare").lower() != "rare":
+                            continue
+                        _, sg, _ = _resolve_slot_info(str(e.get("slot") or ""))
+                        if sg not in ("ring", "amulet", "armour", "belt"):
+                            continue
+                        cur_mods = list(e.get("mods") or [])
+                        if len(cur_mods) < 4 and not any(acn in m for m in cur_mods):
+                            need_a = min(45, max(20, int(agap)))
+                            cur_mods.append(f"+{need_a} {acn}")
+                            e["mods"] = cur_mods
+                            auto_patches.append(f"已自动在【{e.get('slot')}】市集筛选中追加 `+{need_a} {acn}` 以补平三维缺口")
+                            p_res, p_attr, p_mreqs = _project_stats(work)
+                            break
 
     # 第 2 轮最终核算
     proj_res, proj_attr, max_reqs = _project_stats(work)
