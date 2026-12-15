@@ -1,0 +1,137 @@
+# P2F 下游定制版 · 开发交接文档
+
+> 更新：2026-12-15 ｜ 仓库：`icefireGS/poe2-foundry`（分支 `custom`，已合并上游 `11wonder/poe2-foundry` v0.2.1）｜ 最新提交：`37cf688`
+> 上游自带的 `HANDOFF.md` 是官方版交接，本文件只描述**下游定制部分**，两者互不覆盖。
+
+---
+
+## 1. 项目全貌
+
+两个本地 Agent 工作台，纯 Python 3.12 标准库，无第三方依赖：
+
+| 项目 | 端口 | 路径 | 仓库 |
+|---|---|---|---|
+| **P2F · PoE2 Foundry**（构筑分析 / 采购 / 天赋树） | `8765` | `C:\Users\11969\.gemini\antigravity\scratch\poe2-foundry` | `icefireGS/poe2-foundry`（fork，分支 `custom`） |
+| **P2V · PoE2 Vault 瓦尔克拉斯鉴宝阁**（行情 / 做装 / 利润账本） | `8766` | `C:\Users\11969\.gemini\antigravity\scratch\poe2-vault` | `icefireGS/poe2-vault`（公开，分支 `main`） |
+
+- 目标服务器：国服 `瓦尔克拉斯征服者`（PoE2 1.0），账号 `冰焰GS#3093`，角色 `IcefireJDZ`（万兵之主，Lv.62）。
+- P2F 与 P2V 共用：`poe2-vault\market_intelligence.json`（行情/材料价）、`config.json`（国服 Cookie，**不入库**）。
+
+### 1.1 硬性约束（改代码前必读）
+1. **不改上游文件**：`web_ui.html` / `multi_agent.py` / `agent_demo.py` / `web_ui.py` 等保持与上游一致，所有增强放在 `p2f_*.py` 与 `p2f-browser-ext/`，通过 `p2f_run_with_plugins.py` 零侵入挂载（monkey-patch）。这样才能无冲突合并上游。
+2. **零密钥入库**：以下文件已在 `.gitignore`，禁止提交：`config.json`、`.env`、`my_cn_character.json/.md`、`last_shopping_list.md`、`last_chat_audit.json`、`chat_audit_log.jsonl`、`last_build_weight_profile.json`、`output/runtime_settings.json`。
+3. **网络**：国服域名（`poe.game.qq.com`、`poecurrency.top`、`127.0.0.1`）一律 `ProxyHandler({})` 直连；GitHub 走 `http://127.0.0.1:7890`。
+4. Python：`C:\Users\11969\AppData\Local\Programs\Python\Python312\python.exe`，运行前设 `PYTHONUTF8=1`。
+
+### 1.2 启动方式（重要踩坑）
+- **不要**用 Antigravity 后台任务或 `Start-Process` 起服务：Antigravity 退出 / 命令结束就会被回收。
+- 正确做法：通过桌面快捷方式 `explorer.exe "C:\Users\11969\Desktop\PoE2 Foundry.lnk"`（P2V 同理 `PoE2 Vault 鉴宝阁.lnk`），进程完全独立常驻。
+- 重启 P2F：先按端口 `8765` 找到 PID `Stop-Process`，再触发快捷方式；改代码后**必须重启**才生效，浏览器 `Ctrl+F5`。
+
+---
+
+## 2. 代码地图（下游新增模块）
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `p2f_run_with_plugins.py` | — | 入口，挂载全部插件（采购专家 / 权重专家 / 导入器 / 路由） |
+| `p2f_procurement_expert.py` | ~3.5k | **核心**：国服实盘查价 → T 阶评分 → 候选池 → PoB2 批量实算 → 全局 MCKP DP → 符文规划 → 报告 + 三阶段流水线 |
+| `p2f_shopping_list.py` | ~1.9k | PoB 装备提取、Trade2 查询构造、词缀 ID 映射、穿戴约束求解（等级/三维/抗性/符文/天赋）、汇率 |
+| `p2f_weight_architect.py` | ~0.9k | 第 6 专家「BD 权重拆解」：45 维权重蓝图（LLM + 规则兜底），按 PoB 指纹缓存 |
+| `p2f_pob_calc.py` | ~1.0k | 本地 PoB2 无头引擎（lua51.dll + HeadlessWrapper），单次 What-If 与**单 VM 批量 What-If**、PoB2 增量更新 |
+| `p2f_build_importer.py` | ~3.4k | poe.ninja / PoB 码 / 扩展导入、AI 天赋树规划（`plan_passive_tree_for_budget`）、天赋树同步 API 与前端注入脚本 |
+| `p2f_wegame_importer.py` | — | 国服 WeGame 角色分享接口解析（装备/技能/天赋/`skill_overrides`） |
+| `p2f_win_launcher.py` | — | 桌面快捷方式启动器 |
+| `p2f-browser-ext/` | — | 浏览器扩展 v1.2.0（可选预算栏，一键触发 3 阶段流水线） |
+
+P2V 侧：`currency_rates.py`（国服 `poecurrency.top` 汇率与 518+ 材料价，30 分钟 TTL，P2F 共用）、`craft_engine.py`、`season_analyzer.py`、`profit_ledger.py`、`trade_engine.py`、`scoring_engine.py` 等，详见其 `DESIGN.md`。
+
+---
+
+## 3. 核心流程
+
+### 3.1 多专家三阶段流水线
+```
+阶段1（并发）机制 + 技能 + 装备 + 天赋树  →  阶段2 ⚖️权重拆解专家（读阶段1报告，重构并落盘权重蓝图）
+                                          →  阶段3 🛒采购专家（读最新蓝图，国服实盘 + DP）  →  主控汇总
+```
+- 路由：**只在用户提示文本里**匹配「预算/采购/换哪件/清单」等关键词才唤醒采购专家（会先剥离扩展自动追加的页脚，否则会误触发）。追问技能/天赋/调权重只派对应单个专家，不重跑全流程。
+
+### 3.2 采购专家 `run_optimize_budget_purchase`
+1. **提取目标装备**：`sl._extract_items_from_latest_build()`。覆盖 10 个主套部位 + 最多 5 个珠宝槽（含武器宝石孔）+ 武器组 2/3（`is_weapon_swap=True`，优先级 `P2副武器组`，不计入主套抗性/三维账）。随机词缀暗金珠宝（泉井之心等）降为 `P2后期精修`。
+2. **构造 Trade2 查询**：`sl._build_trade2_query`。词缀 ID 来自国服 `data/stats` 映射；稀有装按预算档限词缀数（开荒/中配 3 条，珠宝 2 条）；`+技能等级` 不按过渡期比例缩水；角色 ≤65 级时数值门槛 ×0.55。
+3. **每部位构建多价位候选池**（`0 号候选 = 现穿 0E`）：
+   - 基础查询 → 0 挂单自动放宽 → 超过预算 65% 自动逐级减词缀（降级过渡）；
+   - **按部位的多词缀组合补采**：国服原生 `count ≥ 2/3`（戒指/项链/手套/武器/箭袋/法器/防具/鞋/腰带各有词缀池）；
+   - **👑 顶配极品**：预算 ≥3D 且主力输出位候选最高价 <25% 预算时，用价格区间 `[25%, 90%预算]` 探针；
+   - **同款暗金升级**：已拥有的暗金也去拉高 Roll/多孔/腐化升级档；
+   - 评分用**真实 T 阶 + 区间 Roll 百分位**（`_tier_roll_multiplier`：T1 1.38× … T7+ 0.14×），防御词缀温和收敛。
+4. **PoB2 单 VM 批量实算**（≤50 候选，约 5–7 秒）得到每件的 `ΔDPS% / ΔEHP%`，中文词缀经 `_cn_mods_to_pob_lines` 转英文自定义词缀注入。
+5. **全局 MCKP DP**（`_solve_mckp_dp`，最多 400 个预算桶）：
+   - 目标：`Σ [1.15·ln(1+ΔDPS) + 0.85·ln(1+ΔEHP)]`（等价于最大化乘性总收益），叠加满抗缺口、移速/咒符位功能、穿戴门槛惩罚；
+   - 单件价格 = 挂单价 + 缺孔工匠石费；预留符文/开孔预算（≤15%）；
+   - DP 后做**三抗均衡局部置换**，减少单维抗性溢出；
+   - 无 PoB 实算的候选（如随机暗金珠宝）压到同量纲的低分，防止抢预算；`<Lv20` 技能宝石权重压到极低。
+6. **符文/灵核规划**（`p2f_shopping_list` + `_plan_bonus_socketables`）：数值取自 PoB2 `Data/ModRunes.lua`（普通三抗符文 +14%、完美 +22%、塔卡提灵核 +13% 混抗；武器孔奇塔夸雷特灵核 +40% 攻击元素伤；防具空孔佳华尼灵核 +5% 生命 / 身躯符文 +60 生命等），价格取 P2V 实时盘口。
+7. **PoB2 全局重算**：入选装备 + 符文/灵核合并注入，输出换装前后的综合 DPS / TotalEHP / Life。
+8. **报告**：表格含 `🎯 精准直达`（卖家账号 + 精确标价过滤，实测命中 1 条）+ `同类` 兜底链接；独立「保留现穿/暂缓」汇总；腐化/已插镶嵌物标注；PoB2 总览；穿戴达标核算。
+
+### 3.3 穿戴约束与抗性（`_solve_build_constraints`）
+- 能力需求：叠加瓦尔神器 −30%、多重大师 −20%、巨人之血 ×3（仅军用武器），逐件独立校验且**扣除该件自带三维**。
+- **AI 天赋树联动**：`_compute_ai_tree_attr_adjustment` 对比 `last_ai_tree_plan.json` 与当前已点天赋，计入洗点后固定三维变化与 `[+5 任意能力]` 自由池。
+- **终局抗性**：`_infer_remaining_endgame_res_penalty` 用「WeGame 面板抗性 − 主套装备抗性 − 天赋树抗性」反推面板基准，再与 1.0 终局基准（−60% 终局惩罚 + 15% 剧情永久抗性 = −45%）求差，得到还需预扣的全元素抗。
+
+### 3.4 天赋树
+- `plan_passive_tree_for_budget`：按预算限点规划；升华点若 LLM 少传目标会**自动补满到 `asc_budget`（8/8）**；免费子选项（Artefacts / Weapon Mastery / Warband）不计点。
+- `attr_choices`：每个 `+5` 能力小点标注力量/敏捷/智慧。来源优先级：PoB2 XML `AttributeOverride` > 国服 `skill_overrides` > 按目标 BD 比例补齐（`_fill_attr_choices_for_plan`），实测三套树 `缺失 0`。前端注入脚本在 `syncImportedPassiveTree` 的 3c 段改写节点名与词条。
+
+---
+
+## 4. 已知问题 / 风险（请优先核实）
+
+1. **⚠️ 终局抗性反推假设未经游戏内核实**：目前假设 WeGame 面板返回的是「不含章节惩罚的裸值」（本角色反推基准为 +15%，因此预扣 −60%）。若接口实际返回的是游戏内已扣惩罚后的真实值，则会**多扣**。建议用游戏内角色面板对照一次再信任该数值；必要时改回按「当前章节」手动传参。
+2. **全 13 部位一次跑约 3 分钟**，瓶颈是国服 Trade2 限速（已做响应头主动退避 + 遵守 `Retry-After` 至 45 秒、3 次重试）。单部位重搜很快，可通过传入单件 `items` 实现。
+3. **技能宝石权重规则目前基本不生效**：`_extract_items_from_latest_build` 并不会把技能宝石作为采购条目输出，`<Lv20` 降权只对手动传入 `rarity=gem` 的条目有效；宝石开孔费仅作为报告末尾的估算段，不进 DP。
+4. **未分配天赋点拿不到**：WeGame `GetTalentTree` 只返回已点节点（`hashes/specialisations/skill_overrides/jewel_data/quest_stats`），无剩余点字段。目前预算按已点主树节点数；建议加「手填未分配点数」入口。
+5. **符文规划是近似**：默认假设防具共 6 孔可用于补抗/生命；实际孔数以所买装备为准，未逐件核对。
+6. **同款暗金升级档、副武器组**：已接入 DP，但副武器组只做候选比价，未做「切换后抗性/需求」的独立校验。
+7. **PoB2 实算依赖词缀转英文**：`_cn_mods_to_pob_lines` 只覆盖常见词缀（点伤、技能等级、攻速、增伤、暴击、生命/护盾/魔力、护甲转元素、抗性、移速、三维），未覆盖的词缀不会进 PoB 实算，会退回启发式分。
+8. **无自动化测试**：下游模块目前全靠实盘脚本人工验证；上游 `tests/` 只覆盖官方部分。
+9. 天赋树 `unmatched_nodes = 16`（部分 1.0 新节点在本地图鉴缺失）。
+10. 仓库里 `git` 会提示 LF→CRLF 警告，无功能影响。
+
+---
+
+## 5. 常用运维命令
+
+```powershell
+# 环境
+$env:PYTHONUTF8 = "1"
+$py = "$env:LocalAppData\Programs\Python\Python312\python.exe"
+
+# 采购链路冒烟（单部位 + 2D）
+& $py -c "import p2f_shopping_list as sl, p2f_procurement_expert as pe; b,i=sl._extract_items_from_latest_build(); pe.run_optimize_budget_purchase(db=None,budget='2D',build_name=b,items=[x for x in i if x['slot'] in ('手套','左戒')],use_latest_build=False)"
+# 结果写入 last_shopping_list.md
+
+# PoB2 版本检查 / 增量更新
+& $py p2f_pob_calc.py --check-update
+& $py p2f_pob_calc.py --update
+
+# 合并上游
+git fetch upstream; git merge upstream/main   # 约束：不改上游文件即可无冲突
+# 合并后若 output/runtime_settings.json 被上游删除，需从备份恢复（已 gitignore）
+
+# 推送（走代理）
+$env:HTTP_PROXY="http://127.0.0.1:7890"; $env:HTTPS_PROXY="http://127.0.0.1:7890"; git push origin custom
+```
+
+---
+
+## 6. 建议的下一步（按价值排序）
+
+1. 游戏内核对「终局抗性」基准（风险 1），确认后固化为配置项或增加「手动指定当前章节/已扣惩罚」开关。
+2. 在 P2F 提问处支持「我还有 N 点未分配天赋」并并入天赋预算。
+3. 把技能宝石（Lv20+）真正作为采购条目输出并走 Trade2/汇率估价。
+4. 为 `_cn_mods_to_pob_lines`、`_tier_roll_multiplier`、`_solve_mckp_dp`、`_infer_remaining_endgame_res_penalty` 补单元测试（固定输入快照）。
+5. 采购提速：按部位并行排队但共享令牌桶限速，或缓存同一次会话内相同 payload 的结果。
+6. 副武器组切换校验；符文孔数按实际所买装备核对。
