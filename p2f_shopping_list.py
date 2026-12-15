@@ -1347,13 +1347,21 @@ def _solve_build_constraints(
     if ai_tree_adj.get("has_plan"):
         for ak in ("str", "dex", "int"):
             proj_attr[ak] = max(0.0, proj_attr[ak] + float((ai_tree_adj.get("fixed_delta") or {}).get(ak) or 0))
-    # 角色 < 65 级尚未进异界时，自动预扣 -10% 进异界全元素抗性惩罚，按进图后真实抗性算缺口与符文！
-    endgame_ele_pen = 10.0 if (char_lvl > 0 and char_lvl < 65) else 0.0
+    # 按角色当前等级/剧情阶段自动推算「进终局异界前还会扣除的全元素抗性」：
+    # Lv 55~62（第五章，需过第五→六章 -10% + 第六章→异界 -10%）= -20%；Lv 63~64（第六章→异界）= -10%；Lv 65+（已进异界）= 0%
+    if 0 < char_lvl <= 54:
+        endgame_ele_pen = 30.0
+    elif 55 <= char_lvl <= 62:
+        endgame_ele_pen = 20.0
+    elif 63 <= char_lvl <= 64:
+        endgame_ele_pen = 10.0
+    else:
+        endgame_ele_pen = 0.0
     endgame_pen_warn = ""
     if endgame_ele_pen > 0:
         for _ek in ("fire", "cold", "light"):
             proj_res[_ek] = round(proj_res[_ek] - endgame_ele_pen, 1)
-        endgame_pen_warn = f"（已按 Lv.{char_lvl} 尚未进异界自动预扣 -{int(endgame_ele_pen)}% 全元素抗性，以下按进图后实际抗性核算）"
+        endgame_pen_warn = f"（已按 Lv.{char_lvl} 剧情阶段自动预扣 -{int(endgame_ele_pen)}% 进异界前剩余全元素抗性损失，以下为终局异界实际抗性）"
 
     # A. 四抗缺口 + 符文/灵核插槽动态补抗建议（附国服实时盘口价与 PoB2 注入行）
     res_gaps = {

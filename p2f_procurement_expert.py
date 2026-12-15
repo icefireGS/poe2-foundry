@@ -1665,8 +1665,9 @@ def _solve_mckp_dp(
             return 0
         return int(math.ceil(price / step))
 
-    # 计算当前抗性缺口（角色 <65 级尚未进异界时自动预扣 -10% 全元素抗，即目标面板按 85% 算，进图后刚好满 75%！）
-    target_ele_res = 85.0 if (char_lvl > 0 and char_lvl < 65) else 75.0
+    # 按角色当前剧情阶段自动预扣进异界前剩余全元素抗性损失（Lv55~62 第五章 -20% → 面板目标 95%；Lv63~64 第六章 -10% → 85%；Lv65+ 75%）
+    _endgame_pen = 30.0 if (0 < char_lvl <= 54) else (20.0 if (55 <= char_lvl <= 62) else (10.0 if (63 <= char_lvl <= 64) else 0.0))
+    target_ele_res = 75.0 + _endgame_pen
     res_gaps = {
         "fire": max(0.0, target_ele_res - float(cur_res.get("fire") or 0.0)),
         "cold": max(0.0, target_ele_res - float(cur_res.get("cold") or 0.0)),
