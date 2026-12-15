@@ -7,6 +7,8 @@ const elP2VStatus = document.getElementById("p2v-status");
 const elPageTitle = document.getElementById("page-title");
 const elQuestion = document.getElementById("question");
 const elPobOpt = document.getElementById("pob-opt");
+const elBudgetOpt = document.getElementById("budget-opt");
+const elBudgetChips = document.getElementById("budget-chips");
 const elNewChat = document.getElementById("opt-newchat");
 const elAutoSend = document.getElementById("opt-autosend");
 const elCompareMyChar = document.getElementById("opt-compare-mychar");
@@ -21,15 +23,34 @@ function showMsg(kind, text) {
   elMsg.textContent = text;
 }
 
+function updateBudgetUI() {
+  if (!elBudgetOpt) return;
+  const val = (elBudgetOpt.value || "").trim();
+  if (elBudgetChips) {
+    for (const ch of elBudgetChips.querySelectorAll(".bchip")) {
+      ch.classList.toggle("active", (ch.getAttribute("data-val") || "") === val);
+    }
+  }
+  const u = (activeTab && activeTab.url) || "";
+  if (!/wegame\.com\.cn\/helper\/poe2\/.*#\/share\//i.test(u)) {
+    elBtn.textContent = val
+      ? `⚡ 一键导入：BD 拆解 → 权重 → ${val} 采购单`
+      : "⚡ 一键提取前端数据并发送到 P2F（仅拆解 BD）";
+  }
+}
+
 function loadPrefs() {
   try {
     const nc = localStorage.getItem("p2f_ext_newchat");
     const as = localStorage.getItem("p2f_ext_autosend");
     const cm = localStorage.getItem("p2f_ext_compare_mychar");
+    const bg = localStorage.getItem("p2f_ext_budget");
     if (nc !== null) elNewChat.checked = nc === "1";
     if (as !== null) elAutoSend.checked = as === "1";
     if (cm !== null) elCompareMyChar.checked = cm === "1";
+    if (bg !== null && elBudgetOpt) elBudgetOpt.value = bg;
   } catch (e) {}
+  updateBudgetUI();
 }
 
 function savePrefs() {
@@ -37,12 +58,23 @@ function savePrefs() {
     localStorage.setItem("p2f_ext_newchat", elNewChat.checked ? "1" : "0");
     localStorage.setItem("p2f_ext_autosend", elAutoSend.checked ? "1" : "0");
     localStorage.setItem("p2f_ext_compare_mychar", elCompareMyChar.checked ? "1" : "0");
+    if (elBudgetOpt) localStorage.setItem("p2f_ext_budget", (elBudgetOpt.value || "").trim());
   } catch (e) {}
+  updateBudgetUI();
 }
 
 elNewChat.addEventListener("change", savePrefs);
 elAutoSend.addEventListener("change", savePrefs);
 elCompareMyChar.addEventListener("change", savePrefs);
+if (elBudgetOpt) elBudgetOpt.addEventListener("input", savePrefs);
+if (elBudgetChips) {
+  elBudgetChips.addEventListener("click", (ev) => {
+    const t = ev.target && ev.target.closest ? ev.target.closest(".bchip") : null;
+    if (!t || !elBudgetOpt) return;
+    elBudgetOpt.value = t.getAttribute("data-val") || "";
+    savePrefs();
+  });
+}
 
 async function checkP2F() {
   try {
@@ -94,6 +126,8 @@ async function initPopup() {
     elPageTitle.title = u;
     if (isWeGame) {
       elBtn.textContent = "⚡ 同步我的国服角色到 P2F 并体检优化";
+    } else {
+      updateBudgetUI();
     }
     if (isCnTrade && elBtnCookie) {
       elBtnCookie.classList.add("highlight");
@@ -296,7 +330,15 @@ elBtn.addEventListener("click", async () => {
     if (manualPob) {
       extracted.pob_code = manualPob;
     }
-    extracted.question = (elQuestion.value || "").trim();
+    const rawQuestion = (elQuestion.value || "").trim();
+    const budgetVal = elBudgetOpt ? (elBudgetOpt.value || "").trim() : "";
+    if (budgetVal) {
+      const baseQ = rawQuestion || "请深度拆解这套 BD 的核心机制、主输出技能与辅助连线逻辑、关键暗金/装备协同、升华与天赋路线，并给出成型优先级与避坑建议";
+      extracted.question = `${baseQ}；并在拆解完成后直接按总预算【${budgetVal}】执行权重拆解与国服实盘比价，生成预算内最优采购清单与可点击市集链接！`;
+    } else {
+      extracted.question = rawQuestion;
+    }
+    extracted.budget = budgetVal;
     extracted.new_chat = elNewChat.checked;
     extracted.auto_send = elAutoSend.checked;
     extracted.compare_my_char = elCompareMyChar.checked;

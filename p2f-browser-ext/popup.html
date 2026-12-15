@@ -89,6 +89,31 @@
     }
     .opts input[type="checkbox"] { accent-color: #d4a64a; }
 
+    .budget-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 5px;
+    }
+    .bchip {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid #2c3344;
+      background: #181c24;
+      color: #a9b2c6;
+      cursor: pointer;
+      user-select: none;
+      transition: all 0.12s;
+    }
+    .bchip:hover { border-color: #d4a64a; color: #f0d084; }
+    .bchip.active {
+      background: #2b2313;
+      border-color: #d4a64a;
+      color: #f0d084;
+      font-weight: 600;
+    }
+
     .btn-main {
       width: 100%;
       border: none;
@@ -176,6 +201,17 @@
 
   <label class="field-label" for="pob-opt">附带 PoB 码（可选：若需要合并完整 114 点天赋树可粘贴在此）</label>
   <input id="pob-opt" type="text" placeholder="留空也可以！会自动读取网页前端全部装备与技能" />
+
+  <label class="field-label" for="budget-opt" style="color:#e2b866">💰 采购预算（留空 = 仅拆解 BD；填了则拆解完直出采购单）</label>
+  <input id="budget-opt" type="text" placeholder="例如：200E / 2D / 5D / 2D（不含主手）" />
+  <div class="budget-chips" id="budget-chips">
+    <span class="bchip" data-val="">仅拆解</span>
+    <span class="bchip" data-val="200E">200E</span>
+    <span class="bchip" data-val="2D">2D</span>
+    <span class="bchip" data-val="2D（除主手外）">2D(不含主手)</span>
+    <span class="bchip" data-val="5D">5D</span>
+    <span class="bchip" data-val="10D">10D</span>
+  </div>
 
   <div class="opts" style="flex-wrap:wrap;row-gap:6px">
     <label><input type="checkbox" id="opt-newchat" checked /> 自动新建对话</label>
