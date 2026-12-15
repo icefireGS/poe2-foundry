@@ -297,6 +297,7 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
                 "int": attr_nums[2] if len(attr_nums) > 2 else 0.0,
             },
             "slots": slots,
+            "passive_tree": raw.get("passive_tree") or {},
         }
     except Exception:
         return {}
@@ -754,23 +755,195 @@ def _lookup_item_reqs(entry: dict[str, Any], resolved_name: str, req_idx: dict[s
     return {"req_level": 0, "req_str": 0, "req_dex": 0, "req_int": 0, "mods": [], "base_type": str(entry.get("base_type") or "")}
 
 
+def _is_martial_weapon(slot: str, base_type: str, item_name: str) -> bool:
+    """判断装备是否属于 PoE2 军用武器（Martial Weapon：剑/斧/锤/弓/弩/矛/细杖/长棍/爪/匕/链锤，不含法杖/权杖/长杖/盾牌/防具）。"""
+    blob = f"{slot} {base_type} {item_name}".lower()
+    non_martial = (
+        "法杖", "权杖", "长杖", "盾", "塔盾", "圆盾", "法器", "箭袋", "头盔", "胸甲", "手套", "鞋子", "项链", "戒指", "腰带", "珠宝",
+        "wand", "sceptre", "staff", "shield", "buckler", "focus", "quiver", "helmet", "chest", "gloves", "boots", "amulet", "ring", "belt", "jewel",
+    )
+    if any(k in blob for k in non_martial) and not any(k in blob for k in ("细杖", "长棍", "quarterstaff")):
+        return False
+    martial = (
+        "剑", "长剑", "大剑", "双手剑", "单手剑", "细剑", "刀", "斧", "锤", "弓", "弩", "战弩", "矛", "长矛", "枪", "细杖", "长棍", "爪", "匕", "链锤",
+        "主手", "武器", "weapon", "sword", "longsword", "greatsword", "blade", "axe", "mace", "bow", "crossbow", "spear", "quarterstaff", "flail", "claw", "dagger",
+        "oro", "欧罗",
+    )
+    return any(k in blob for k in martial)
+
+
+def _extract_attr_req_modifiers(my_char: dict[str, Any], include_target_pob: bool = True) -> dict[str, Any]:
+    """
+    自动解析角色（含已绑定的国服 WeGame 角色 + 目标 PoB/AI 方案）的升华/基石/大点对装备属性需求的修正：
+      - 瓦尔神器 (Vaal Artefacts): 军用武器属性需求 -30%
+      - 多重大师 (Manifold Master): 军用武器属性需求 -20%
+      - 巨人之血 (Giant's Blood): 军用武器属性需求 ×3
+      - 其他升华/天赋的通用属性需求降低 % 与古灵军团 (Adaptive Capability) 最高属性通用判定
+    """
+    martial_red_pct = 0.0
+    global_red_pct = 0.0
+    has_giants_blood = False
+    gb_source = ""
+    adaptive_cap = False
+    sources: list[str] = []
+    seen_src: set[str] = set()
+
+    def _scan_stat_entries(entries_list: list[dict[str, Any]], tag_prefix: str) -> None:
+        nonlocal martial_red_pct, global_red_pct, has_giants_blood, gb_source, adaptive_cap
+        for nd in entries_list or []:
+            nm = str(nd.get("name") or "")
+            sts = [str(x) for x in (nd.get("stats") or [])]
+            blob = nm + " " + " ".join(sts)
+            low = blob.lower()
+            # 1. 巨人之血 (×3 军用武器属性需求)
+            if "giant's blood" in low or "巨人之血" in blob or "军用武器所需的能力值变为三倍" in blob or "triple attribute requirements of martial weapons" in low:
+                if not has_giants_blood:
+                    has_giants_blood = True
+                    gb_source = tag_prefix
+                    sources.append(f"{tag_prefix}巨人之血 (军用武器属性需求 ×3)")
+            # 2. 古灵军团 Adaptive Capability（最高属性可满足任意装备需求）
+            if "adaptive capability" in low or "适应能力" in blob or "最高能力值" in blob:
+                if not adaptive_cap:
+                    adaptive_cap = True
+                    sources.append(f"{tag_prefix}最高属性通用需求 (Adaptive Capability)")
+            # 3. 逐条词缀正则匹配 军用武器 / 全局 减需求 %
+            for st in sts:
+                st_low = st.lower()
+                m_mw = (
+                    re.search(r"减少\s*(\d+(?:\.\d+)?)%\s*(?:军用)?武器的?(?:能力值|属性)需求", st)
+                    or re.search(r"(?:军用)?武器(?:能力值|属性)需求降低\s*(\d+(?:\.\d+)?)%", st)
+                    or re.search(r"martial weapons have\s*(\d+(?:\.\d+)?)%\s*reduced attribute requirements", st_low)
+                )
+                if m_mw:
+                    v = float(m_mw.group(1))
+                    key = f"mw:{nm.split('(')[0].strip()}:{v}"
+                    if key not in seen_src:
+                        seen_src.add(key)
+                        martial_red_pct += v
+                        sources.append(f"{tag_prefix}{nm.split('→')[0].strip()} (军用武器需求 -{v:g}%)")
+                    continue
+                m_gl = (
+                    re.search(r"(?:装备|物品)?(?:能力值|属性)需求降低\s*(\d+(?:\.\d+)?)%", st)
+                    or re.search(r"减少\s*(\d+(?:\.\d+)?)%\s*(?:装备|物品)?(?:能力值|属性)需求", st)
+                    or re.search(r"(\d+(?:\.\d+)?)%\s*reduced attribute requirements", st_low)
+                )
+                if m_gl:
+                    v = float(m_gl.group(1))
+                    key = f"gl:{nm.split('(')[0].strip()}:{v}"
+                    if key not in seen_src:
+                        seen_src.add(key)
+                        global_red_pct += v
+                        sources.append(f"{tag_prefix}{nm.split('→')[0].strip()} (全局属性需求 -{v:g}%)")
+
+    # A. 扫描用户当前国服角色的真实已点升华/基石/大点
+    my_pt = (my_char.get("passive_tree") or {}) if isinstance(my_char, dict) else {}
+    _scan_stat_entries(
+        list(my_pt.get("ascendancy_nodes") or [])
+        + list(my_pt.get("keystones") or [])
+        + list(my_pt.get("notables") or []),
+        tag_prefix="[已点] ",
+    )
+
+    # B. 若用户尚未点出巨人之血或减需求升华，但目标导入 BD 带有巨人之血/减需求升华，也一并读取并标注来源
+    if include_target_pob:
+        dbg_xml = P2F_ROOT / "last_pob_debug.xml"
+        if dbg_xml.exists():
+            try:
+                raw_x = dbg_xml.read_text(encoding="utf-8")
+                # 检查目标 PoB 是否含巨人之血（节点 40026 或名称）
+                if not has_giants_blood and ("giant's blood" in raw_x.lower() or "40026" in raw_x):
+                    # 校验节点列表里确实含巨人之血
+                    gp = P2F_ROOT / "output" / "passive_tree" / "poe2_passive_graph.json"
+                    if gp.exists():
+                        import xml.etree.ElementTree as ET
+                        root = ET.fromstring(raw_x)
+                        spec = root.find(".//Tree/Spec")
+                        t_ids = {x.strip() for x in (spec.attrib.get("nodes") or "").split(",") if x.strip()} if spec is not None else set()
+                        gnodes = (json.loads(gp.read_text(encoding="utf-8")).get("nodes") or {})
+                        target_entries = [
+                            {"name": gnodes[i].get("name", ""), "stats": gnodes[i].get("stats") or []}
+                            for i in t_ids
+                            if i in gnodes and (gnodes[i].get("is_keystone") or gnodes[i].get("ascendancy"))
+                        ]
+                        _scan_stat_entries(target_entries, tag_prefix="[目标BD] ")
+            except Exception:
+                pass
+
+    martial_red_pct = min(90.0, martial_red_pct)
+    global_red_pct = min(90.0, global_red_pct)
+    martial_mult = 3.0 if has_giants_blood else 1.0
+    net_martial_factor = round(max(0.05, 1.0 - (global_red_pct + martial_red_pct) / 100.0) * martial_mult, 4)
+    net_other_factor = round(max(0.05, 1.0 - global_red_pct / 100.0), 4)
+
+    return {
+        "martial_red_pct": martial_red_pct,
+        "global_red_pct": global_red_pct,
+        "has_giants_blood": has_giants_blood,
+        "gb_source": gb_source,
+        "martial_mult": martial_mult,
+        "net_martial_factor": net_martial_factor,
+        "net_other_factor": net_other_factor,
+        "adaptive_capability": adaptive_cap,
+        "sources": sources,
+    }
+
+
+def _apply_item_req_modifiers(
+    entry: dict[str, Any],
+    resolved_name: str,
+    req_info: dict[str, Any],
+    req_mods: dict[str, Any],
+) -> dict[str, Any]:
+    """结合升华/天赋全局修正 + 装备本地「属性需求降低 X%」，计算单件装备在游戏内的真实穿戴三维门槛。"""
+    is_mw = _is_martial_weapon(
+        str(entry.get("slot") or ""),
+        str(entry.get("base_type") or req_info.get("base_type") or ""),
+        resolved_name or str(entry.get("name") or ""),
+    )
+    local_red = 0.0
+    for m in list(entry.get("mods") or []) + list(req_info.get("mods") or []):
+        ms = str(m or "")
+        lm = (
+            re.search(r"(?:属性|能力值)需求降低\s*(\d+(?:\.\d+)?)%", ms)
+            or re.search(r"(\d+(?:\.\d+)?)%\s*reduced attribute requirements", ms.lower())
+        )
+        if lm:
+            local_red += float(lm.group(1))
+    local_red = min(80.0, local_red)
+
+    base_factor = float(req_mods.get("net_martial_factor" if is_mw else "net_other_factor", 1.0))
+    eff_factor = round(base_factor * max(0.1, 1.0 - local_red / 100.0), 4)
+
+    out = dict(req_info)
+    for rk, raw_k in (("req_str", "raw_str"), ("req_dex", "raw_dex"), ("req_int", "raw_int")):
+        raw_v = int(req_info.get(rk) or 0)
+        out[raw_k] = raw_v
+        out[rk] = int(math.ceil(raw_v * eff_factor)) if raw_v > 0 else 0
+    out["is_martial"] = is_mw
+    out["effective_factor"] = eff_factor
+    out["local_red_pct"] = local_red
+    return out
+
+
 def _solve_build_constraints(
     entries: list[dict[str, Any]],
     my_char: dict[str, Any],
     req_idx: dict[str, dict[str, Any]],
     budget_tier: str,
     extra_attr_reqs: dict[str, Any] | None = None,
+    req_mods: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
     P2F v2 穿戴达标联合求解器：
       1) 预核算换装后的火/冰/电/混四抗，若某元素抗缺口 > 24%，自动把缺口抗性注入还有空位/可替换的稀有装采购词缀中！
-      2) 逐件校验需求等级 (req_level) 与三维需求 (req_str / req_dex / req_int)。
+      2) 逐件校验需求等级 (req_level) 与真实三维需求（自动叠加 瓦尔神器-30% / 多重大师-20% / 巨人之血×3 / 装备本地减需求%）。
       3) 生成最省钱的【符文插槽补抗 + PoE2 天赋 +5 属性过路小点动态切换 + 装备/涂油兜底】调平方案。
     """
     char_lvl = int(my_char.get("level") or 0)
     my_slots = my_char.get("slots") or {}
     cur_res = dict(my_char.get("res") or {"fire": 0.0, "cold": 0.0, "light": 0.0, "chaos": 0.0})
     cur_attr = dict(my_char.get("attrs") or {"str": 0.0, "dex": 0.0, "int": 0.0})
+    active_req_mods = req_mods or _extract_attr_req_modifiers(my_char)
 
     # 拷贝条目，避免修改调用方原对象
     work = [json.loads(json.dumps(e)) for e in entries]
@@ -788,7 +961,8 @@ def _solve_build_constraints(
         replaced_slots: set[str] = set()
         for e in item_list:
             _, _, wg_slot = _resolve_slot_info(str(e.get("slot") or ""))
-            req_info = _lookup_item_reqs(e, str(e.get("name") or ""), req_idx)
+            req_info_raw = _lookup_item_reqs(e, str(e.get("name") or ""), req_idx)
+            req_info = _apply_item_req_modifiers(e, str(e.get("name") or ""), req_info_raw, active_req_mods)
             for rk in ("req_level", "req_str", "req_dex", "req_int"):
                 max_reqs[rk] = max(max_reqs[rk], int(req_info.get(rk) or 0))
             new_mods = list(e.get("mods") or []) + list(req_info.get("mods") or [])
@@ -858,19 +1032,20 @@ def _solve_build_constraints(
             sockets_used += cnt
             rune_plan.append(f"补 {rk.upper()} 缺口 {g:g}% → 护甲/鞋/头插 **{cnt} 颗 {r_name}**（共 +{int(cnt*per_rune)}%）")
 
-    # B. 三维属性缺口 + PoE2 天赋 +5 过路小点动态切换建议
+    # B. 三维属性缺口 + PoE2 天赋 +5 过路小点动态切换建议（若古灵军团 Adaptive Capability 则以最高属性校验）
     attr_cn = {"str": "力量", "dex": "敏捷", "int": "智慧"}
     attr_gaps: dict[str, int] = {}
     attr_surplus: dict[str, int] = {}
+    max_proj_attr = max(int(round(proj_attr["str"])), int(round(proj_attr["dex"])), int(round(proj_attr["int"])))
     for ak, rk in (("str", "req_str"), ("dex", "req_dex"), ("int", "req_int")):
         need = int(max_reqs[rk])
-        have = int(round(proj_attr[ak]))
+        have = max_proj_attr if active_req_mods.get("adaptive_capability") else int(round(proj_attr[ak]))
         if need > have:
             attr_gaps[ak] = need - have
             attr_surplus[ak] = 0
         else:
             attr_gaps[ak] = 0
-            attr_surplus[ak] = max(0, have - need)
+            attr_surplus[ak] = max(0, int(round(proj_attr[ak])) - need)
 
     passive_plan: list[str] = []
     if any(v > 0 for v in attr_gaps.values()):
@@ -909,6 +1084,7 @@ def _solve_build_constraints(
         "current_attrs": cur_attr,
         "projected_attrs": proj_attr,
         "max_reqs": max_reqs,
+        "attr_req_modifiers": active_req_mods,
         "attr_gaps": attr_gaps,
         "auto_trade_patches": auto_patches,
         "rune_plan": rune_plan,
@@ -958,9 +1134,10 @@ def run_generate_build_shopping_list(
     my_slots = my_char.get("slots") or {}
     char_lvl = int(my_char.get("level") or 0)
 
-    # 先执行 v2 联合约束求解（含自动补抗微调采购词缀 + 满抗/等级/三维核算）
+    # 先执行 v2 联合约束求解（含升华/巨人之血/本地减需求修正 + 自动补抗微调采购词缀 + 满抗/等级/三维核算）
+    req_mods = _extract_attr_req_modifiers(my_char, include_target_pob=bool(use_latest_build))
     solved_items, constraints = _solve_build_constraints(
-        target_items[:16], my_char, req_idx, budget_tier, extra_attr_reqs=extra_attr_reqs
+        target_items[:16], my_char, req_idx, budget_tier, extra_attr_reqs=extra_attr_reqs, req_mods=req_mods
     )
     use_lvl_cap = char_lvl if (char_lvl > 0 and (enforce_wearable_now is True or (enforce_wearable_now is None and budget_tier == "starter"))) else 0
 
@@ -1007,21 +1184,29 @@ def run_generate_build_shopping_list(
             else:
                 owned_status = f"🔄 替换现穿 [{w_name[:14]}]"
 
-        rq = _lookup_item_reqs(entry, resolved_name, req_idx)
+        rq_raw = _lookup_item_reqs(entry, resolved_name, req_idx)
+        rq = _apply_item_req_modifiers(entry, resolved_name, rq_raw, req_mods)
         req_lvl = int(rq.get("req_level") or 0)
         wear_tags: list[str] = []
         if char_lvl > 0 and req_lvl > 0:
             wear_tags.append(f"✅ Lv.{req_lvl}" if req_lvl <= char_lvl else f"⏳ 需Lv.{req_lvl}")
         elif use_lvl_cap > 0:
             wear_tags.append(f"✅ ≤Lv.{use_lvl_cap}")
+        max_have_attr = max(
+            int(round((constraints.get("projected_attrs") or {}).get(k) or 0))
+            for k in ("str", "dex", "int")
+        )
         for ak, rk, cn_a in (("str", "req_str", "力"), ("dex", "req_dex", "敏"), ("int", "req_int", "智")):
             rv = int(rq.get(rk) or 0)
             if rv > 0:
-                have_v = int(round((constraints.get("projected_attrs") or {}).get(ak) or 0))
+                have_v = max_have_attr if req_mods.get("adaptive_capability") else int(round((constraints.get("projected_attrs") or {}).get(ak) or 0))
                 if my_char.get("ok") and rv > have_v:
                     wear_tags.append(f"⚠️ 需{rv}{cn_a}(差{rv-have_v})")
                 else:
                     wear_tags.append(f"{rv}{cn_a}")
+        eff_f = float(rq.get("effective_factor") or 1.0)
+        if abs(eff_f - 1.0) >= 0.02 and any(int(rq.get(k) or 0) > 0 for k in ("req_str", "req_dex", "req_int")):
+            wear_tags.append(f"(×{eff_f:g}修正)")
         wear_status = " / ".join(wear_tags) if wear_tags else "✅ 无硬门槛"
 
         total_all_ex += est_ex
@@ -1076,8 +1261,15 @@ def run_generate_build_shopping_list(
             "",
             f"### 🛡️ 穿戴达标核算与动态调平方案（基于国服角色 `{constraints['char_name']}` Lv.{constraints['char_level']}）",
             f"- **四抗变化（火/冰/电/混）**：当前 `{cr['fire']:g}% / {cr['cold']:g}% / {cr['light']:g}% / {cr['chaos']:g}%` → 换装后预计 **`{pr['fire']:g}% / {pr['cold']:g}% / {pr['light']:g}% / {pr['chaos']:g}%`** {constraints.get('endgame_penalty_warning','')}",
-            f"- **三维属性（力/敏/智）**：当前 `{int(ca['str'])} / {int(ca['dex'])} / {int(ca['int'])}` → 换装后预计 **`{int(pa['str'])} / {int(pa['dex'])} / {int(pa['int'])}`** ｜ 清单最高需求：`{mr['req_str']}力 / {mr['req_dex']}敏 / {mr['req_int']}智`",
+            f"- **三维属性（力/敏/智）**：当前 `{int(ca['str'])} / {int(ca['dex'])} / {int(ca['int'])}` → 换装后预计 **`{int(pa['str'])} / {int(pa['dex'])} / {int(pa['int'])}`** ｜ 清单修正后最高需求：`{mr['req_str']}力 / {mr['req_dex']}敏 / {mr['req_int']}智`",
         ])
+        rm = constraints.get("attr_req_modifiers") or {}
+        if rm.get("sources"):
+            md_lines.append(
+                f"- **⚙️ 升华/天赋属性需求修正（已自动纳入计算）**：{' + '.join(rm['sources'])}"
+                + f" → **军用武器综合需求倍率 `×{rm.get('net_martial_factor', 1.0):g}`**"
+                + (f"（其余部位 `×{rm.get('net_other_factor', 1.0):g}`）" if abs(float(rm.get("net_other_factor", 1.0)) - 1.0) >= 0.02 else "")
+            )
         if constraints["auto_trade_patches"]:
             md_lines.append("- **🔧 采购链接已自动微调**：" + "；".join(constraints["auto_trade_patches"]))
         if constraints["level_blocks"]:
