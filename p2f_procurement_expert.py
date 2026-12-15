@@ -2319,12 +2319,24 @@ def run_optimize_budget_purchase(
             ):
                 sw_cb, _ = _get_blueprint_weights(offense_profile)
                 sl_l = slot.lower()
+                item_blob_l = f"{slot} {entry.get('name', '')} {entry.get('base_type', '')}".lower()
                 is_ring_cb = ("戒" in slot) or ("ring" in sl_l)
                 is_amulet_cb = ("项链" in slot) or ("amulet" in sl_l)
                 is_gloves_cb = ("手套" in slot) or ("glove" in sl_l)
                 is_boots_cb = ("鞋" in slot) or ("boot" in sl_l)
                 is_belt_cb = ("腰" in slot) or ("belt" in sl_l)
-                is_def_armour_cb = any(k in sl_l for k in ("头", "胸", "甲", "盾", "副手", "helm", "chest", "body", "shield"))
+                is_quiver_cb = ("箭袋" in item_blob_l) or ("quiver" in item_blob_l)
+                is_focus_cb = ("法器" in item_blob_l) or ("focus" in item_blob_l)
+                is_shield_cb = (not is_focus_cb and not is_quiver_cb) and any(k in item_blob_l for k in ("盾", "shield", "buckler"))
+                is_weapon_cb = (not is_shield_cb and not is_focus_cb and not is_quiver_cb) and any(
+                    k in item_blob_l for k in ("武器", "主手", "weapon", "剑", "斧", "锤", "弓", "弩", "矛", "细杖", "长棍", "爪", "匕", "法杖", "长杖", "权杖", "wand", "staff", "sceptre", "sword", "axe", "mace", "bow", "crossbow", "spear")
+                )
+                is_caster_wpn_cb = is_focus_cb or (is_weapon_cb and (
+                    any(k in item_blob_l for k in ("法杖", "长杖", "权杖", "wand", "staff", "sceptre"))
+                    or float(sw_cb.get("plus_spell_lv", 0.0)) >= 1.0
+                    or float(sw_cb.get("plus_minion_lv", 0.0)) >= 1.0
+                ))
+                is_def_armour_cb = is_shield_cb or any(k in sl_l for k in ("头", "胸", "甲", "helm", "chest", "body"))
 
                 def _find_sid(tpl: str) -> str:
                     sid0 = smap.get(sl._norm_stat(tpl)) or ""
@@ -2411,6 +2423,59 @@ def run_optimize_budget_purchase(
                     if len(combo_pool) >= 2:
                         want_cnts = [2]
 
+                elif is_caster_wpn_cb:
+                    # 法杖 / 长杖 / 权杖 / 法器：法术/召唤等级 + 施速 + 增伤 + 精魂 + 暴击/护盾 多词缀组合！
+                    _CAST_SPECS = [
+                        ("plus_spell_lv", "所有法术技能等级 +#", 2.0),
+                        ("plus_minion_lv", "所有召唤物技能等级 +#", 2.0),
+                        ("cast_speed", "施法速度提高 #%", 12.0),
+                        ("inc_spell", "法术伤害提高 #%", 40.0),
+                        ("inc_fire", "火焰伤害提高 #%", 40.0),
+                        ("inc_cold", "冰霜伤害提高 #%", 40.0),
+                        ("inc_light", "闪电伤害提高 #%", 40.0),
+                        ("inc_chaos", "混沌伤害提高 #%", 40.0),
+                        ("inc_minion", "召唤物造成的伤害提高 #%", 35.0),
+                        ("spirit", "+# 精魂", 30.0),
+                        ("crit_chance", "法术暴击率提高 #%", 35.0),
+                        ("crit_multi", "暴击伤害加成 +#%", 20.0),
+                    ]
+                    if is_focus_cb:
+                        _CAST_SPECS.append(("es", "+# 最大能量护盾", 60.0))
+                    seen_cids = set()
+                    for ck, ctpl, cmin in _CAST_SPECS:
+                        if float(sw_cb.get(ck, 0.0)) >= 0.85:
+                            csid = _find_sid(ctpl)
+                            if csid and csid not in seen_cids:
+                                seen_cids.add(csid)
+                                combo_pool.append({"id": csid, "value": {"min": cmin}})
+                    if len(combo_pool) >= 2:
+                        want_cnts = ([3, 2] if (budget_ex >= 200.0 and len(combo_pool) >= 3) else [2])
+
+                elif is_weapon_cb or is_quiver_cb:
+                    # 稀有攻击武器 / 箭袋：物理/元素点伤 + 百分比增伤 + 攻速 + 技能等级 + 暴击 多词缀组合！
+                    _WPN_SPECS = [
+                        ("inc_phys", "物理伤害提高 #%", 80.0),
+                        ("flat_phys", "附加 # - # 物理伤害", 16.0),
+                        ("flat_fire", "附加 # - # 火焰伤害", 28.0 if is_weapon_cb else 16.0),
+                        ("flat_cold", "附加 # - # 冰霜伤害", 28.0 if is_weapon_cb else 16.0),
+                        ("flat_light", "附加 # - # 闪电伤害", 28.0 if is_weapon_cb else 16.0),
+                        ("inc_ele_atk", "攻击技能的元素伤害提高 #%", 35.0 if is_weapon_cb else 24.0),
+                        ("attack_speed", "攻击速度提高 #%", 12.0 if is_weapon_cb else 8.0),
+                        ("plus_melee_lv", "所有近战技能等级 +#", 2.0),
+                        ("plus_proj_lv", "所有投射物技能等级 +#", 2.0),
+                        ("crit_chance", "暴击率提高 #%", 20.0),
+                        ("crit_multi", "暴击伤害加成 +#%", 20.0),
+                    ]
+                    seen_cids = set()
+                    for ck, ctpl, cmin in _WPN_SPECS:
+                        if float(sw_cb.get(ck, 0.0)) >= 0.85:
+                            csid = _find_sid(ctpl)
+                            if csid and csid not in seen_cids:
+                                seen_cids.add(csid)
+                                combo_pool.append({"id": csid, "value": {"min": cmin}})
+                    if len(combo_pool) >= 2:
+                        want_cnts = ([3, 2] if (budget_ex >= 200.0 and len(combo_pool) >= 3) else [2])
+
                 elif is_def_armour_cb or is_belt_cb:
                     _ARM_SPECS = [
                         ("life", "+# 最大生命", 85.0),
@@ -2451,7 +2516,7 @@ def run_optimize_budget_purchase(
                         cb_added = 0
                         for po in (cb_info.get("pareto") or [])[:2]:
                             if float(po["price_ex"]) <= budget_ex * 0.75:
-                                is_off_cb = is_ring_cb or is_amulet_cb or is_gloves_cb
+                                is_off_cb = is_ring_cb or is_amulet_cb or is_gloves_cb or is_weapon_cb or is_quiver_cb or is_caster_wpn_cb
                                 tag_lbl = (
                                     ("🔥 三词缀高伤" if _cn >= 3 else "🔥 双词缀高伤")
                                     if is_off_cb
