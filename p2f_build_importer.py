@@ -2888,22 +2888,59 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     return "";
   }
 
+  function shoppingItemCore(text) {
+    let t = String(text || "");
+    const m = t.match(/\*\*(.+?)\*\*/);
+    if (m) t = m[1];
+    t = t.split("·")[0];
+    t = t.replace(/（[^）]*）|\([^)]*\)/g, "");
+    return t.replace(/[\s*`]+/g, "").toLowerCase();
+  }
+  function shoppingPriceKey(text) {
+    return String(text || "").replace(/[\s*`]+/g, "").toLowerCase();
+  }
+
   function repairShoppingMarkdownRows(md, rows) {
-    const byKey = {}, byOrder = {};
+    const byOrder = {}, bySlot = {};
     for (const row of (rows || [])) {
-      if (row.slot_key) byKey[row.slot_key] = row;
       if (row.order !== null && row.order !== undefined) byOrder[String(row.order)] = row;
+      const sk = row.slot_key || shoppingSlotKey(row.slot || "");
+      if (sk) (bySlot[sk] = bySlot[sk] || []).push(row);
     }
+    // 同一部位现在有多行（主选 + 2~3 备选），绝不能按 slot 取最后一行覆盖所有行；
+    // 主选按 #n，备选按「部位 + 装备名 + 价格」精确匹配，匹配不上就不改。
+    const matchRow = (cells) => {
+      if (cells && cells[0]) {
+        const om = String(cells[0]).match(/#\s*(\d+)/);
+        if (om && byOrder[om[1]]) return byOrder[om[1]];
+      }
+      if (!cells || cells.length < 2) return null;
+      const sk = shoppingSlotKey(cells[1]);
+      const cands = bySlot[sk] || [];
+      if (!cands.length) return null;
+      if (cands.length === 1) return cands[0];
+      const ic = shoppingItemCore(cells[2] || "");
+      const pk = shoppingPriceKey(cells[5] || "");
+      const named = cands.filter(r => ic && (r.item_core || shoppingItemCore(r.item || "")) === ic);
+      if (named.length) {
+        if (pk) {
+          const priced = named.filter(r => (r.price_key || shoppingPriceKey(r.price || "")) === pk);
+          if (priced.length) return priced[0];
+        }
+        return named[0];
+      }
+      if (pk) {
+        const priced = cands.filter(r => (r.price_key || shoppingPriceKey(r.price || "")) === pk);
+        if (priced.length === 1) return priced[0];
+      }
+      return null;
+    };
     let changed = false;
     const out = String(md || "").split("\n").map(line => {
       if (!/^\s*\|/.test(line)) return line;
       const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
       if (cells.length < 2) return line;
-      let row = byKey[shoppingSlotKey(cells[1])];
-      if (!row) {
-        const om = String(cells[0] || "").match(/#\s*(\d+)/);
-        if (om) row = byOrder[om[1]];
-      }
+      const row = matchRow(cells);
       if (!row) return line;
       return line.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, (m, label, url) => {
         let target = "";

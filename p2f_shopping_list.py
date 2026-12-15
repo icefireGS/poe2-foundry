@@ -1924,6 +1924,22 @@ def _shopping_slot_key(slot: str) -> str:
     return ""
 
 
+def _shopping_item_core(text: str) -> str:
+    """归一化装备名核心，用于把回答里的备选行精确对回权威清单行（不能只按部位，会串到同部位最后一行）。"""
+    t = str(text or "")
+    m = re.search(r"\*\*(.+?)\*\*", t)
+    if m:
+        t = m.group(1)
+    t = t.split("·")[0]
+    t = re.sub(r"（[^）]*）|\([^)]*\)", "", t)
+    t = re.sub(r"[\s*`]+", "", t)
+    return t.lower()
+
+
+def _shopping_price_key(text: str) -> str:
+    return re.sub(r"[\s*`]+", "", str(text or "")).lower()
+
+
 def _parse_shopping_links(markdown_table: str) -> list[dict[str, Any]]:
     """从购物清单 Markdown 表格提取每行的权威链接：精准直达 / 同类 / 前往采购。"""
     rows: list[dict[str, Any]] = []
@@ -1949,6 +1965,10 @@ def _parse_shopping_links(markdown_table: str) -> list[dict[str, Any]]:
             "order": int(order_match.group(1)) if order_match else None,
             "slot": slot,
             "slot_key": _shopping_slot_key(slot),
+            "item": cells[2] if len(cells) > 2 else "",
+            "item_core": _shopping_item_core(cells[2] if len(cells) > 2 else ""),
+            "price": cells[5] if len(cells) > 5 else "",
+            "price_key": _shopping_price_key(cells[5] if len(cells) > 5 else ""),
             "exact": links.get("exact", ""),
             "same": links.get("same", ""),
             "buy": links.get("buy", ""),
@@ -1961,19 +1981,48 @@ def _repair_shopping_links_text(reply: str, markdown_table: str) -> str:
     rows = _parse_shopping_links(markdown_table)
     if not rows or not reply:
         return reply
-    by_key = {r["slot_key"]: r for r in rows if r.get("slot_key")}
     by_order = {r["order"]: r for r in rows if r.get("order") is not None}
+    by_slot: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_slot.setdefault(str(r.get("slot_key") or ""), []).append(r)
+
+    def _match_row(cells: list[str]) -> dict[str, Any] | None:
+        # 1) 主选行有 #n，直接按购买顺序对；绝不能再按部位覆盖成同部位最后一行（备选）。
+        if cells:
+            om = re.search(r"#\s*(\d+)", cells[0])
+            if om and int(om.group(1)) in by_order:
+                return by_order[int(om.group(1))]
+        if len(cells) < 2:
+            return None
+        slot_key = _shopping_slot_key(cells[1])
+        cands = by_slot.get(slot_key, [])
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        item_core = _shopping_item_core(cells[2] if len(cells) > 2 else "")
+        price_key = _shopping_price_key(cells[5] if len(cells) > 5 else "")
+        named = [r for r in cands if item_core and r.get("item_core") == item_core]
+        if named:
+            if price_key:
+                priced = [r for r in named if r.get("price_key") == price_key]
+                if priced:
+                    return priced[0]
+            return named[0]
+        # 名称对不上但同部位只有一条同价格时，用价格兜底；否则宁可不改，不能张冠李戴。
+        if price_key:
+            priced = [r for r in cands if r.get("price_key") == price_key]
+            if len(priced) == 1:
+                return priced[0]
+        return None
+
     out_lines: list[str] = []
     for line in str(reply).splitlines():
         if not line.lstrip().startswith("|"):
             out_lines.append(line)
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        row = by_key.get(_shopping_slot_key(cells[1])) if len(cells) >= 2 else None
-        if row is None and cells:
-            order_match = re.search(r"#\s*(\d+)", cells[0])
-            if order_match:
-                row = by_order.get(int(order_match.group(1)))
+        row = _match_row(cells)
         if row is None:
             out_lines.append(line)
             continue
