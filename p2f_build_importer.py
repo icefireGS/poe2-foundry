@@ -462,7 +462,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
             s_containers = [skills_el]
 
         for s_container in s_containers:
-            for sk in s_container.findall("Skill"):
+            for raw_sk_idx, sk in enumerate(s_container.findall("Skill"), 1):
                 sk_enabled = sk.attrib.get("enabled", "true").lower() != "false"
                 source_attr = sk.attrib.get("source", "")
                 gems = []
@@ -487,6 +487,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
                     })
                 if gems or source_attr or sk.attrib.get("label"):
                     skill_groups.append({
+                        "pob_group_idx": raw_sk_idx,
                         "slot": sk.attrib.get("slot", ""),
                         "label": sk.attrib.get("label", ""),
                         "source": source_attr,
@@ -715,7 +716,8 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
         has_skill_warn = any("技能" in w for w in (parsed.get("export_warnings") or []))
         lines.append("\n#### 2. 全部技能组与辅助宝石连线")
         for idx, sg in enumerate(sgs, 1):
-            slot = sg.get("slot") or sg.get("label") or sg.get("source") or f"技能组{idx}"
+            g_no = sg.get("pob_group_idx") or idx
+            slot = sg.get("slot") or sg.get("label") or sg.get("source") or f"技能组{g_no}"
             is_fe = sg.get("source") == "frontend"
             role_tag = str(sg.get("role_tag") or "").strip()
             if role_tag:
@@ -723,7 +725,7 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
             else:
                 main_tag = (
                     ("（PoB默认选中，但DPS=0，非主输出）" if (has_skill_warn and not is_fe) else "【主技能】")
-                    if (main_sg and str(idx) == main_sg)
+                    if (main_sg and str(g_no) == main_sg)
                     else ""
                 )
             status_tag = "" if sg.get("enabled", True) else "[未激活/切换态]"
