@@ -2331,9 +2331,9 @@ def run_optimize_budget_purchase(
                         )
                         hi_pareto = hi_info.get("pareto") or []
                         for po in hi_pareto[:2]:
-                            if float(po["price_ex"]) <= budget_ex * 0.75:
+                            if float(po["price_ex"]) <= budget_ex * 0.90:
                                 po["name"] = resolved_name
-                                po["tier_tag"] = "🔥 高T精选"
+                                po["tier_tag"] = "👑 顶配极品" if float(po["price_ex"]) >= budget_ex * 0.45 else "🔥 高T精选"
                                 po["price_source"] = f"高T实盘({hi_info.get('total', 0)}条)"
                                 new_opts.append(po)
 
@@ -2371,6 +2371,8 @@ def run_optimize_budget_purchase(
                         sid0, _ = sl._match_stat_id_and_val(tpl.replace("#", "20"), smap, 1.0)
                     return sid0
 
+                # 按总预算动态缩放词缀门槛（开荒 <1D 温和 0.85x，中配 1~8D 基准 1.0x，高预算 8D+ 自动拉高到 1.18x 顶配档）
+                b_scale = 1.18 if budget_ex >= div_rate * 8.0 else (0.85 if budget_ex < div_rate else 1.0)
                 combo_pool: list[dict[str, Any]] = []
                 must_and: list[dict[str, Any]] = []
                 want_cnts: list[int] = []
@@ -2542,13 +2544,16 @@ def run_optimize_budget_purchase(
                         )
                         cb_added = 0
                         for po in (cb_info.get("pareto") or [])[:2]:
-                            if float(po["price_ex"]) <= budget_ex * 0.75:
+                            if float(po["price_ex"]) <= budget_ex * 0.90:
                                 is_off_cb = is_ring_cb or is_amulet_cb or is_gloves_cb or is_weapon_cb or is_quiver_cb or is_caster_wpn_cb
-                                tag_lbl = (
-                                    ("🔥 三词缀高伤" if _cn >= 3 else "🔥 双词缀高伤")
-                                    if is_off_cb
-                                    else ("🛡️ 多词缀高防" if _cn >= 3 else "🛡️ 双防精选")
-                                )
+                                if float(po["price_ex"]) >= budget_ex * 0.45:
+                                    tag_lbl = "👑 顶配极品"
+                                else:
+                                    tag_lbl = (
+                                        ("🔥 三词缀高伤" if _cn >= 3 else "🔥 双词缀高伤")
+                                        if is_off_cb
+                                        else ("🛡️ 多词缀高防" if _cn >= 3 else "🛡️ 双防精选")
+                                    )
                                 po["name"] = f"{resolved_name}·{tag_lbl.split(' ')[1]}"
                                 po["tier_tag"] = tag_lbl
                                 po["price_source"] = f"组合实盘({cb_info.get('total', 0)}条)"
@@ -2556,6 +2561,47 @@ def run_optimize_budget_purchase(
                                 cb_added += 1
                         if cb_added > 0:
                             break
+
+                    # 👑 顶配档专属探针（上限放宽至总预算 90%）：
+                    # 当总预算 >= 3D 且核心输出/主力部位当前候选最高价仍 < 25% 预算时，
+                    # 主动用国服 Trade2 原生价格区间 [25%预算 ~ 90%预算] 抓取真正“一件顶全身”的极品档送进 PoB2 + 全局 DP 竞标！
+                    is_apex_slot = is_weapon_cb or is_caster_wpn_cb or is_quiver_cb or is_gloves_cb or is_ring_cb or is_amulet_cb
+                    cur_max_p = max((float(o.get("price_ex") or 0.0) for o in new_opts), default=0.0)
+                    if is_apex_slot and budget_ex >= div_rate * 3.0 and cur_max_p < budget_ex * 0.25:
+                        apex_min_d = max(1.0, round((budget_ex * 0.25) / max(1.0, div_rate), 1))
+                        apex_max_d = max(apex_min_d + 0.5, round((budget_ex * 0.90) / max(1.0, div_rate), 1))
+                        apex_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+                        apex_stats: list[dict[str, Any]] = []
+                        if must_and:
+                            apex_stats.append({"type": "and", "filters": must_and})
+                        # 顶配档把词缀阈值按 b_scale 抬高，且尽量要求更多词缀同时命中
+                        apex_pool = []
+                        for cf in combo_pool:
+                            cf2 = json.loads(json.dumps(cf, ensure_ascii=False))
+                            v_cf = (cf2.get("value") or {}).get("min")
+                            if isinstance(v_cf, (int, float)) and float(v_cf) >= 6.0:
+                                cf2["value"]["min"] = round(float(v_cf) * max(1.15, b_scale), 1)
+                            apex_pool.append(cf2)
+                        apex_cnt = min(len(apex_pool), 3 if not must_and else 2)
+                        apex_stats.append({"type": "count", "value": {"min": max(1, apex_cnt)}, "filters": apex_pool})
+                        apex_payload["query"]["stats"] = apex_stats
+                        tf = apex_payload["query"].setdefault("filters", {}).setdefault("trade_filters", {"disabled": False, "filters": {}})
+                        tf.setdefault("filters", {})["price"] = {"min": apex_min_d, "max": apex_max_d, "option": "divine"}
+                        time.sleep(0.65)
+                        apex_info = _fetch_and_pareto_prune(
+                            apex_payload, entry, base_url, league, cookie, div_rate,
+                            rates=currency_rates,
+                            offense_profile=offense_profile,
+                            req_mods=req_mods,
+                            char_lvl=char_lvl,
+                            enforce_wearable_now=enforce_wearable_now,
+                        )
+                        for po in (apex_info.get("pareto") or [])[:2]:
+                            if float(po["price_ex"]) <= budget_ex * 0.90:
+                                po["name"] = f"{resolved_name}·顶配极品"
+                                po["tier_tag"] = "👑 顶配极品"
+                                po["price_source"] = f"顶配实盘({apex_info.get('total', 0)}条)"
+                                new_opts.append(po)
 
             # 买成品 vs P2V 自己做装对比（针对稀有装）
             craft_ex = _estimate_p2v_craft_cost_ex(entry, div_rate)
