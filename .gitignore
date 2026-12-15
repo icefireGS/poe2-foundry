@@ -13,6 +13,7 @@ last_ai_tree_plan.json
 last_shopping_list.md
 last_chat_audit.json
 chat_audit_log.jsonl
+last_build_weight_profile.json
 output/runtime_settings.json
 __pycache__/
 *.pyc

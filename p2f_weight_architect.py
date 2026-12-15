@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""
+P2F 第 6 位专职专家：⚖️ BD 权重拆解专家（Weight Architect）
+- 职责：深度拆解当前导入的 PoB / 目标 BD 机制，动态重构「全维度装备打分权重蓝图 (Weight Blueprint JSON)」；
+- 解决硬编码规则无法覆盖全职业 / 奇葩 1.0 暗金联动流派（如 CI 纯盾、MOM 大法师魔力流、闪避偏转游侠、召唤狱火师、百属古灵、荆棘反伤、欧罗火之化身等）的问题；
+- 按 PoB 指纹自动缓存到 last_build_weight_profile.json（同一 BD 只调 1 次模型，后续采购 0ms 复用；换 BD 自动重算，用户也可一句话微调任意词缀权重）；
+- 内置完整的 6 大防御/输出流派兜底引擎（血甲 / CI纯盾 / MOM魔力 / 闪避偏转 / 召唤 / 百属），即使离线或模型超时也能稳健输出准确权重。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+P2F_ROOT = Path(__file__).resolve().parent
+P2V_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault")
+WEIGHT_PROFILE_PATH = P2F_ROOT / "last_build_weight_profile.json"
+
+WEIGHT_BUILD_TOOL_NAME = "analyze_build_scoring_weights"
+WEIGHT_UPDATE_TOOL_NAME = "update_build_weight_profile"
+
+_LLM_CTX = threading.local()
+_PROFILE_LOCK = threading.Lock()
+
+# 全部标准权重字段（范围 0.0 ~ 2.5，1.0 = 常规标准权重，0.0 = 完全忽略/屏蔽）
+DEFAULT_STAT_WEIGHTS: dict[str, float] = {
+    # 生存端
+    "life": 1.0,
+    "es": 0.2,
+    "mana": 0.15,
+    "mana_regen": 0.25,
+    "armour": 0.5,
+    "evasion": 0.3,
+    "armour_to_ele": 0.6,
+    "block": 0.4,
+    "deflect": 0.3,
+    "resists": 1.0,
+    "chaos_res": 1.0,
+    # 伤害点伤
+    "flat_fire": 0.4,
+    "flat_cold": 0.4,
+    "flat_light": 0.4,
+    "flat_phys": 0.4,
+    "flat_chaos": 0.2,
+    # 百分比增伤
+    "inc_fire": 0.4,
+    "inc_cold": 0.4,
+    "inc_light": 0.4,
+    "inc_phys": 0.4,
+    "inc_chaos": 0.2,
+    "inc_ele_atk": 0.5,
+    "inc_melee": 0.4,
+    "inc_spell": 0.3,
+    "inc_minion": 0.0,
+    # 速度与技能等级
+    "attack_speed": 0.6,
+    "cast_speed": 0.2,
+    "plus_melee_lv": 0.5,
+    "plus_spell_lv": 0.3,
+    "plus_proj_lv": 0.3,
+    "plus_minion_lv": 0.0,
+    # 暴击与异常
+    "crit_chance": 0.4,
+    "crit_multi": 0.4,
+    "ignite_mag": 0.2,
+    "bleed_mag": 0.2,
+    "poison_mag": 0.2,
+    # 功能、续航、堆叠与特殊联动
+    "accuracy": 0.3,
+    "spirit": 0.7,
+    "mana_on_kill": 0.4,
+    "str_stack": 0.25,
+    "dex_stack": 0.25,
+    "int_stack": 0.25,
+    "boots_ms": 1.2,
+    "belt_charm_slots": 1.1,
+    "shield_armour_to_dmg": 0.0,
+}
+
+DEFAULT_SLOT_OFFENSE_RATIO: dict[str, float] = {
+    "weapon": 0.85,
+    "quiver": 0.78,
+    "focus": 0.74,
+    "gloves": 0.65,
+    "ring": 0.64,
+    "amulet": 0.64,
+    "shield": 0.22,
+    "helmet": 0.24,
+    "chest": 0.22,
+    "boots": 0.18,
+    "belt": 0.24,
+}
+
+WEIGHT_BUILD_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": WEIGHT_BUILD_TOOL_NAME,
+        "description": (
+            "【BD 权重拆解与打分蓝图重构】深度分析当前导入的 PoB / 目标 BD 机制（含血甲/CI纯盾/MOM大法师魔力/闪避偏转/召唤/百属等全流派），"
+            "输出并落盘一份透明的《动态装备打分权重蓝图》（各词缀 0~2.5 权重、各部位攻防占比、屏蔽无效词缀清单、护符/移速/精魂底线），"
+            "供采购专家执行 100% 纯 BD 实战打分与帕累托背包优化！当用户询问「这套BD装备词缀权重怎么定」「帮我拆解打分权重」「换了新流派重构采购权重」时调用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "build_name": {"type": "string", "description": "目标 BD 名称"},
+                "force_rebuild": {"type": "boolean", "description": "是否强制重新用 AI 拆解重构权重（默认 false，若同 BD 已有蓝图则直接读取）"},
+                "user_preference": {"type": "string", "description": "可选：用户额外偏好说明，如 '更重生存' / '走CI纯盾' / '多堆魔力和击杀回蓝'"},
+            },
+        },
+    },
+}
+
+WEIGHT_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": WEIGHT_UPDATE_TOOL_NAME,
+        "description": (
+            "【手动微调当前 BD 打分权重蓝图】当用户明确要求调整某些词缀或部位权重"
+            "（例如「把击杀回蓝和精魂权重调高到 1.5」「关闭暴击权重」「改成 CI 纯盾把生命置 0 护盾拉到 2.0」「腰带强制 3 咒符位」）时调用，"
+            "立即修改并持久化 last_build_weight_profile.json，后续采购立即按新权重执行。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "stat_overrides": {
+                    "type": "object",
+                    "description": "要修改的词缀权重字典，如 {'mana_on_kill': 1.5, 'es': 2.0, 'life': 0.0, 'crit_chance': 0.0}",
+                },
+                "slot_offense_overrides": {
+                    "type": "object",
+                    "description": "可选：修改某些部位的伤害占比 (0.0~0.95)，如 {'shield': 0.45, 'gloves': 0.78}",
+                },
+                "hard_floor_overrides": {
+                    "type": "object",
+                    "description": "可选：修改硬底线，如 {'min_boots_ms': 30, 'min_belt_charm_slots': 3, 'target_chaos_res': 40}",
+                },
+                "note": {"type": "string", "description": "本次调整原因"},
+            },
+        },
+    },
+}
+
+
+def set_runtime_llm_context(base_url: str = "", api_key: str = "", model: str = "", fast_model: str = "") -> None:
+    """记录当前 P2F 会话的 LLM 配置到线程上下文，供权重拆解专家自动复用（无需重复配置 Key）。"""
+    _LLM_CTX.base_url = (base_url or "").strip()
+    _LLM_CTX.api_key = (api_key or "").strip()
+    _LLM_CTX.model = (fast_model or model or "").strip()
+
+
+def _get_llm_credentials() -> tuple[str, str, str]:
+    b = str(getattr(_LLM_CTX, "base_url", "") or "").strip()
+    k = str(getattr(_LLM_CTX, "api_key", "") or "").strip()
+    m = str(getattr(_LLM_CTX, "model", "") or "").strip()
+    if b and k and m:
+        return b, k, m
+    # 兜底：尝试读 P2V 的 config.json（若启用了 DeepSeek/OpenAI 兼容接口）
+    try:
+        cfg_p = P2V_ROOT / "config.json"
+        if cfg_p.exists():
+            c = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+            llm = c.get("llm") or {}
+            if llm.get("enabled") and llm.get("api_url") and llm.get("api_key"):
+                return str(llm["api_url"]).strip(), str(llm["api_key"]).strip(), str(llm.get("model") or "deepseek-chat").strip()
+    except Exception:
+        pass
+    return "", "", ""
+
+
+def _read_pob_snapshot() -> tuple[dict[str, Any], str]:
+    """读取最近导入的 PoB 结构化摘要与内容指纹（用于缓存失效判定）。"""
+    xml_p = P2F_ROOT / "last_pob_debug.xml"
+    if not xml_p.exists():
+        return {}, ""
+    try:
+        raw_xml = xml_p.read_text(encoding="utf-8", errors="replace")
+        fp = hashlib.sha1(raw_xml.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        import p2f_build_importer as _bi
+        b = getattr(_bi, "_LAST_PARSED_BUILD", None)
+        if not isinstance(b, dict):
+            b = _bi._parse_pob_xml(raw_xml, None)
+        if isinstance(b, dict):
+            return b, fp
+    except Exception:
+        pass
+    return {}, ""
+
+
+def _compute_fingerprint(build_name: str, target_items: list[dict[str, Any]], pob_fp: str, user_pref: str = "") -> str:
+    raw = json.dumps({
+        "pob": pob_fp,
+        "bn": (build_name or "").strip().lower(),
+        "items": [str(x.get("name") or "") for x in (target_items or [])[:8]],
+        "pref": (user_pref or "").strip().lower(),
+    }, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _sanitize_profile(raw: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    """确保任何模型输出或手动编辑的权重蓝图字段完整、数值合法在 [0.0, 2.5]。"""
+    out = dict(fallback)
+    for k in ("build_name", "archetype_summary", "defense_archetype", "offense_archetype", "rationale", "source", "fingerprint"):
+        if raw.get(k):
+            out[k] = str(raw[k])
+
+    sw = dict(fallback.get("stat_weights") or DEFAULT_STAT_WEIGHTS)
+    in_sw = raw.get("stat_weights")
+    if isinstance(in_sw, dict):
+        for k, v in in_sw.items():
+            if k in DEFAULT_STAT_WEIGHTS:
+                try:
+                    sw[k] = round(max(0.0, min(2.5, float(v))), 2)
+                except Exception:
+                    pass
+    out["stat_weights"] = sw
+
+    sr = dict(fallback.get("slot_offense_ratio") or DEFAULT_SLOT_OFFENSE_RATIO)
+    in_sr = raw.get("slot_offense_ratio")
+    if isinstance(in_sr, dict):
+        for k, v in in_sr.items():
+            if k in DEFAULT_SLOT_OFFENSE_RATIO:
+                try:
+                    sr[k] = round(max(0.05, min(0.95, float(v))), 2)
+                except Exception:
+                    pass
+    out["slot_offense_ratio"] = sr
+
+    if isinstance(raw.get("anti_mods"), list) and raw["anti_mods"]:
+        clean_anti = []
+        for a in raw["anti_mods"][:8]:
+            if isinstance(a, dict) and a.get("mod"):
+                clean_anti.append({"mod": str(a["mod"]), "reason": str(a.get("reason") or "")})
+            elif isinstance(a, str) and a.strip():
+                clean_anti.append({"mod": a.strip(), "reason": ""})
+        if clean_anti:
+            out["anti_mods"] = clean_anti
+
+    hf = dict(fallback.get("hard_floors") or {"min_boots_ms": 25, "min_belt_charm_slots": 2, "target_chaos_res": 25})
+    if isinstance(raw.get("hard_floors"), dict):
+        for k in ("min_boots_ms", "min_belt_charm_slots", "target_chaos_res"):
+            if k in raw["hard_floors"]:
+                try:
+                    hf[k] = int(round(float(raw["hard_floors"][k])))
+                except Exception:
+                    pass
+    out["hard_floors"] = hf
+    out["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    return out
+
+
+def build_rule_weight_profile(
+    build_name: str = "",
+    target_items: list[dict[str, Any]] | None = None,
+    pob_data: dict[str, Any] | None = None,
+    user_preference: str = "",
+) -> dict[str, Any]:
+    """
+    全流派规则兜底权重生成器（完整覆盖 6 大防御体系 × 6 大输出体系）：
+    - 防御：血甲格挡 / CI 1血纯盾 / 混合血盾 / MOM 心灵升华魔力流 / 闪避偏转 / 闪避+ES
+    - 输出：火焰/冰霜/闪电/物理/混沌、近战/投射物/法术/召唤、暴击/非暴击、异常(点燃/流血/中毒)、百属堆叠、岩浆屏障盾甲转伤
+    """
+    b = pob_data if isinstance(pob_data, dict) else _read_pob_snapshot()[0]
+    parts = [str(build_name or ""), str(user_preference or "")]
+    for it in (target_items or []):
+        parts.append(str(it.get("name") or ""))
+        parts.append(str(it.get("note") or ""))
+        parts.extend(str(m) for m in (it.get("mods") or []))
+
+    pob_crit: float | None = None
+    pob_life = 0.0
+    pob_es = 0.0
+    pob_mana = 0.0
+    pob_armour = 0.0
+    pob_evasion = 0.0
+    if isinstance(b, dict) and b:
+        st = b.get("stats") or {}
+        for k, target_var in (("CritChance", "crit"), ("EffectiveCritChance", "crit")):
+            if st.get(k) is not None and pob_crit is None:
+                try:
+                    pob_crit = float(st[k])
+                except Exception:
+                    pass
+        for k, nm in (("Life", "life"), ("EnergyShield", "es"), ("Mana", "mana"), ("Armour", "armour"), ("Evasion", "evasion")):
+            if st.get(k) is not None:
+                try:
+                    v = float(st[k])
+                    if nm == "life": pob_life = v
+                    elif nm == "es": pob_es = v
+                    elif nm == "mana": pob_mana = v
+                    elif nm == "armour": pob_armour = v
+                    elif nm == "evasion": pob_evasion = v
+                except Exception:
+                    pass
+        ov = b.get("overview") or {}
+        parts.extend([str(ov.get("class") or ""), str(ov.get("ascendancy") or "")])
+        for u in (b.get("uniques_used") or []):
+            u_slot = str(u.get("slot") or "").lower()
+            if any(k in u_slot for k in ("flask", "charm", "药剂", "咒符")):
+                continue
+            parts.append(str(u.get("name") or ""))
+            parts.extend(str(m) for m in (u.get("mods") or [])[:8])
+        pt = b.get("passive_tree") or {}
+        parts.extend(str(x) for x in (pt.get("keystones") or []))
+        parts.extend(str(x) for x in (pt.get("notables") or [])[:16])
+        for sg in (b.get("skill_groups") or []):
+            for gm in (sg.get("gems") or [])[:4]:
+                parts.append(str(gm.get("name") or ""))
+
+    blob = " ".join(parts)
+    low = blob.lower()
+
+    sw = dict(DEFAULT_STAT_WEIGHTS)
+    sr = dict(DEFAULT_SLOT_OFFENSE_RATIO)
+    anti_mods: list[dict[str, str]] = []
+
+    # --- 1. 防御体系判定 ---
+    is_ci = any(k in low for k in ("chaos inoculation", "异灵之体", "ci纯盾", "1血纯盾")) or (pob_life == 1.0 and pob_es >= 1500)
+    is_mom = any(k in low for k in ("mind over matter", "心灵升华", "archmage", "大法师", "eldritch battery", "异能魔力", "魔力堆叠")) or (pob_mana >= 3000 and pob_mana > pob_life * 1.4)
+    is_es_heavy = is_ci or (pob_es >= 2000 and pob_es >= pob_life * 1.1) or any(k in low for k in ("纯盾", "护盾流", "能量护盾流"))
+    is_evasion = (pob_evasion >= 4000 and pob_evasion > pob_armour * 1.3) or any(k in low for k in ("闪避流", "偏转", "acrobatics", "杂技", "幽灵舞步", "游侠", "锐眼", "追猎", "武僧"))
+    is_armour = (pob_armour >= 3500 and pob_armour >= pob_evasion) or any(k in low for k in ("护甲", "塔盾", "巨人之血", "万兵之主", "泰坦", "战争使者", "铁匠"))
+    has_block = any(k in low for k in ("塔盾", "圆盾", "格挡", "shield", "block", "五芒屏障", "chernobog"))
+
+    if is_ci:
+        def_arch = "ci_es"
+        sw.update({"life": 0.0, "es": 2.1, "chaos_res": 0.0, "armour": 0.1, "armour_to_ele": 0.0, "evasion": 0.3})
+        anti_mods.append({"mod": "最大生命 / 混沌抗性", "reason": "CI 异灵之体免疫混沌且生命锁 1，生命与混抗词缀零收益"})
+    elif is_mom:
+        def_arch = "mom_mana"
+        sw.update({"mana": 2.0, "mana_regen": 1.7, "es": 1.3, "life": 0.4, "int_stack": 1.2, "armour": 0.1, "armour_to_ele": 0.0})
+    elif is_es_heavy and is_evasion:
+        def_arch = "evasion_es"
+        sw.update({"es": 1.6, "evasion": 1.4, "deflect": 1.2, "life": 0.5, "armour": 0.1, "armour_to_ele": 0.0})
+    elif is_es_heavy:
+        def_arch = "hybrid_life_es"
+        sw.update({"es": 1.7, "life": 0.7, "armour": 0.2, "armour_to_ele": 0.1})
+    elif is_evasion and not is_armour:
+        def_arch = "evasion"
+        sw.update({"life": 1.2, "evasion": 1.5, "deflect": 1.3, "armour": 0.1, "armour_to_ele": 0.1, "es": 0.3})
+    else:
+        def_arch = "life_armour"
+        sw.update({"life": 1.3, "armour": 0.9, "armour_to_ele": 1.4, "block": 1.1 if has_block else 0.3, "es": 0.05, "evasion": 0.1, "deflect": 0.1})
+
+    # --- 2. 伤害体系判定 ---
+    no_phys = any(k in low for k in ("欧罗", "oro's sacrifice", "火之化身", "avatar of fire", "no physical damage", "没有物理伤害"))
+    is_minion = any(k in low for k in ("召唤", "仆从", "骷髅", "minion", "skeleton", "zombie", "spectre", "幽魂"))
+    is_spell = (not is_minion) and any(k in low for k in ("法术", "施法", "法杖", "咒术", "spell", "spark", "comet", "arc", "fireball", "stormweaver", "风暴编织者", "巫妖", "血法师")) and not any(k in low for k in ("近战", "剔骨", "剑", "斧", "锤", "弓", "弩", "eviscerate", "melee", "attack"))
+    is_melee = (not is_spell and not is_minion) and any(k in low for k in ("近战", "剔骨", "双手剑", "单手剑", "斧", "锤", "矛", "盾击", "eviscerate", "melee", "sword", "mace", "axe", "oro"))
+    is_proj = (not is_melee and not is_minion) and any(k in low for k in ("投射物", "弓", "弩", "箭袋", "projectile", "bow", "crossbow", "quiver", "锐眼", "deadeye"))
+    is_attr_stack = any(k in low for k in ("百属", "属性堆叠", "力智", "敏智", "attr stack", "stat stack", "astramentis", "星芒", "手脚", "howa", "pillar of the caged god"))
+    uses_shield_dmg = any(k in low for k in ("岩浆屏障", "magma barrier", "盾击", "shield charge", "resonating shield", "共鸣之盾"))
+
+    elem_scores = {
+        "fire": sum(1 for k in ("火焰", "火伤", "点燃", "欧罗", "索伏", "火之化身", "oro", "xoph", "ignite", "fire", "infernal", "immolate", "molten") if k in low),
+        "cold": sum(1 for k in ("冰霜", "冰伤", "冻结", "冰缓", "cold", "freeze", "chill", "frost", "comet") if k in low),
+        "lightning": sum(1 for k in ("闪电", "电伤", "感电", "lightning", "shock", "spark", "arc", "archmage") if k in low),
+        "chaos": sum(1 for k in ("混沌", "中毒", "毒伤", "chaos", "poison", "wither", "contagion", "hexblast") if k in low),
+        "phys": sum(1 for k in ("纯物理", "流血", "穿刺", "bleed", "impale", "brutality") if k in low),
+    }
+    if no_phys:
+        elem_scores["fire"] += 5
+        elem_scores["phys"] = 0
+    best_elem, best_es = max(elem_scores.items(), key=lambda x: x[1])
+    primary_elem = best_elem if best_es > 0 else "any"
+
+    # 暴击判定
+    if pob_crit is not None and pob_crit > 0:
+        uses_crit = pob_crit >= 20.0
+    else:
+        uses_crit = any(k in low for k in ("暴击流", "满暴", "暴伤", "crit", "blood mage", "血法师", "祈求者")) and not any(k in low for k in ("不堆暴击", "非暴击", "坚毅之心", "resolute technique"))
+    if any(k in low for k in ("坚毅之心", "resolute technique", "不堆暴击", "非暴击")):
+        uses_crit = False
+
+    # 重置伤害端权重并按画像精准赋权
+    for k in ("flat_fire", "flat_cold", "flat_light", "flat_phys", "flat_chaos",
+              "inc_fire", "inc_cold", "inc_light", "inc_phys", "inc_chaos",
+              "inc_ele_atk", "inc_melee", "inc_spell", "inc_minion",
+              "attack_speed", "cast_speed", "plus_melee_lv", "plus_spell_lv", "plus_proj_lv", "plus_minion_lv",
+              "crit_chance", "crit_multi", "ignite_mag", "bleed_mag", "poison_mag"):
+        sw[k] = 0.0
+
+    if is_minion:
+        sw.update({"plus_minion_lv": 2.0, "inc_minion": 1.6, "spirit": 1.9, "accuracy": 0.0})
+        sr.update({"helmet": 0.55, "amulet": 0.72, "weapon": 0.85, "shield": 0.40})
+        anti_mods.append({"mod": "角色自身点伤 / 攻速 / 命中", "reason": "召唤流不吃角色自身攻击点伤与攻速，全力堆 +召唤等级/精魂/召唤伤"})
+    elif is_spell:
+        sw.update({"plus_spell_lv": 1.8, "inc_spell": 1.2, "cast_speed": 1.3, "accuracy": 0.0})
+        if primary_elem in ("fire", "cold", "lightning", "chaos", "phys"):
+            sw[f"inc_{primary_elem}"] = 1.3
+        sr.update({"focus": 0.78, "weapon": 0.88, "amulet": 0.72})
+        anti_mods.append({"mod": "攻击附加点伤 / 攻击速度 / 命中值", "reason": "法术流派不吃攻击点伤、攻速与命中"})
+    else:
+        # 攻击流（近战 / 投射物）
+        sw.update({"attack_speed": 1.25, "accuracy": 0.55})
+        if is_melee:
+            sw["plus_melee_lv"] = 1.65
+            sw["inc_melee"] = 1.1
+        elif is_proj:
+            sw["plus_proj_lv"] = 1.70
+        else:
+            sw["plus_melee_lv"] = 1.0
+            sw["plus_proj_lv"] = 1.0
+        if primary_elem in ("fire", "cold", "lightning"):
+            sw[f"flat_{primary_elem}"] = 1.45
+            sw[f"inc_{primary_elem}"] = 1.25
+            sw["inc_ele_atk"] = 1.35
+            for other in ("fire", "cold", "lightning"):
+                if other != primary_elem:
+                    sw[f"flat_{other}"] = 0.25 if not no_phys else 0.1
+        elif primary_elem == "phys":
+            sw["flat_phys"] = 1.5
+            sw["inc_phys"] = 1.3
+        elif primary_elem == "chaos":
+            sw["flat_chaos"] = 1.4
+            sw["inc_chaos"] = 1.3
+        else:
+            sw.update({"flat_fire": 0.8, "flat_cold": 0.8, "flat_light": 0.8, "flat_phys": 0.8, "inc_ele_atk": 1.0})
+
+    if no_phys:
+        sw["flat_phys"] = 0.0
+        sw["inc_phys"] = 0.0
+        anti_mods.append({"mod": "附加物理伤害 / 物理伤害提高 / 物理偷取", "reason": "欧罗/火之化身体系无物理伤害，物理点伤与物理偷取失效"})
+
+    if uses_crit:
+        sw["crit_chance"] = 1.35
+        sw["crit_multi"] = 1.35
+    else:
+        sw["crit_chance"] = 0.0
+        sw["crit_multi"] = 0.0
+        anti_mods.append({"mod": "暴击率 / 暴击伤害加成", "reason": "非暴击流派（面板暴击低），暴击词缀溢价零收益"})
+
+    # 异常状态
+    ailment = ""
+    if any(k in low for k in ("点燃", "献祭", "欧罗", "ignite", "immolate", "flammability", "易燃", "oro's sacrifice")):
+        ailment = "ignite"
+        sw["ignite_mag"] = 1.15
+    elif any(k in low for k in ("流血", "bleed")) and not no_phys:
+        ailment = "bleed"
+        sw["bleed_mag"] = 1.25
+    elif primary_elem == "chaos" and any(k in low for k in ("中毒", "poison")):
+        ailment = "poison"
+        sw["poison_mag"] = 1.25
+
+    if uses_shield_dmg:
+        sw["shield_armour_to_dmg"] = 1.3
+        sr["shield"] = 0.42
+
+    if is_attr_stack:
+        sw.update({"str_stack": 1.6, "dex_stack": 1.6, "int_stack": 1.6})
+
+    if any(k in low for k in ("剔骨", "eviscerate", "高蓝耗", "击杀回蓝", "蓝耗")):
+        sw["mana_on_kill"] = 1.05
+        sw["mana_regen"] = max(sw["mana_regen"], 0.6)
+
+    def_cn = {
+        "ci_es": "CI 1血纯盾",
+        "mom_mana": "MOM 心灵升华魔力流",
+        "evasion_es": "闪避+ES 双防",
+        "hybrid_life_es": "血盾混合",
+        "evasion": "高闪避偏转",
+        "life_armour": "血甲格挡" if has_block else "血量护甲",
+    }[def_arch]
+    elem_cn = {"fire": "火焰", "cold": "冰霜", "lightning": "闪电", "chaos": "混沌", "phys": "物理", "any": "综合"}[primary_elem]
+    style_cn = "召唤" if is_minion else ("法术" if is_spell else ("近战" if is_melee else ("投射物" if is_proj else "攻击")))
+    off_arch = f"{primary_elem}_{'minion' if is_minion else ('spell' if is_spell else ('melee' if is_melee else 'attack'))}"
+    ail_cn = {"ignite": "点燃", "bleed": "流血", "poison": "中毒", "": ""}[ailment]
+    crit_cn = "暴击流" if uses_crit else "非暴击流"
+    sh_cn = " · 盾甲转火伤" if uses_shield_dmg else ""
+
+    return {
+        "fingerprint": "",
+        "source": "rule_engine",
+        "build_name": build_name or "当前构筑",
+        "archetype_summary": f"{def_cn} · {elem_cn}{style_cn}{ail_cn}{sh_cn} · {crit_cn}",
+        "defense_archetype": def_arch,
+        "offense_archetype": off_arch,
+        "stat_weights": sw,
+        "slot_offense_ratio": sr,
+        "anti_mods": anti_mods,
+        "hard_floors": {
+            "min_boots_ms": 25,
+            "min_belt_charm_slots": 2,
+            "target_chaos_res": 0 if is_ci else 25,
+        },
+        "rationale": f"按 {def_cn} + {elem_cn}{style_cn}{ail_cn}（{crit_cn}）自动构建的 45 维打分权重蓝图",
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _synthesize_via_llm(
+    build_name: str,
+    target_items: list[dict[str, Any]],
+    pob_data: dict[str, Any],
+    fallback: dict[str, Any],
+    user_preference: str = "",
+) -> dict[str, Any] | None:
+    """调用 P2F 已配置的 LLM 担任「⚖️ BD 权重拆解专家」，针对当前具体 BD 输出定制 JSON 权重蓝图。"""
+    base_url, api_key, model = _get_llm_credentials()
+    if not (base_url and api_key and model):
+        return None
+
+    # 压缩 PoB 上下文到 ~1200 字以内，保证 <4s 极速返回
+    ov = (pob_data or {}).get("overview") or {}
+    st = (pob_data or {}).get("stats") or {}
+    pt = (pob_data or {}).get("passive_tree") or {}
+    uniques = [
+        f"{u.get('slot')}:{u.get('name')}({'; '.join((u.get('mods') or [])[:4])})"
+        for u in ((pob_data or {}).get("uniques_used") or [])[:6]
+        if not any(k in str(u.get("slot") or "").lower() for k in ("flask", "charm"))
+    ]
+    skills = [
+        "+".join(str(g.get("name") or "") for g in (sg.get("gems") or [])[:6])
+        for sg in ((pob_data or {}).get("skill_groups") or [])[:8]
+    ]
+    brief = {
+        "build_name": build_name or f"{ov.get('ascendancy') or ov.get('class') or ''} Lv.{ov.get('level') or ''}",
+        "overview": ov,
+        "pob_stats": {k: st.get(k) for k in ("TotalDPS", "CombinedDPS", "CritChance", "Life", "EnergyShield", "Mana", "Armour", "Evasion") if st.get(k) is not None},
+        "keystones": (pt.get("keystones") or [])[:6],
+        "ascendancies": (pt.get("ascendancy_nodes") or [])[:8],
+        "core_uniques": uniques,
+        "skill_groups": skills,
+        "user_preference": user_preference,
+    }
+
+    sys_prompt = (
+        "你是《流放之路2》（PoE2 1.0）**⚖️ BD 权重拆解专家**。\n"
+        "你的唯一任务：阅读下面这份 PoB 构筑档案，分析它的防御体系、伤害乘区、机制陷阱（失效词缀）与功能刚需，"
+        "严格输出一个合法 JSON 对象（不要任何 Markdown 代码块以外的多余说明）来重构装备采购打分权重！\n"
+        "JSON 字段要求：\n"
+        "- archetype_summary: 简短中文流派标签（如 '血甲格挡 · 火焰近战点燃 · 盾甲转火伤 · 非暴击流'）\n"
+        "- defense_archetype: 枚举 'life_armour' | 'ci_es' | 'hybrid_life_es' | 'mom_mana' | 'evasion' | 'evasion_es'\n"
+        "- stat_weights: 仅输出需要调整或关键的词缀权重（范围 0.0~2.5；0.0=完全屏蔽，1.0=常规，1.5~2.2=核心刚需），合法键名："
+        + ", ".join(DEFAULT_STAT_WEIGHTS.keys())
+        + "\n- slot_offense_ratio: 各部位伤害权重占比 (0.1~0.9)，键名：weapon, quiver, focus, gloves, ring, amulet, shield, helmet, chest, boots, belt\n"
+        "- anti_mods: 数组 [{'mod': '词缀名', 'reason': '为什么对这套BD无效/陷阱'}]\n"
+        "- hard_floors: {'min_boots_ms': 25, 'min_belt_charm_slots': 2, 'target_chaos_res': 30}\n"
+        "- rationale: 1~2 句精炼中文说明核心权重拆解依据\n"
+        "注意：CI 纯盾必须设 life=0, chaos_res=0, es>=2.0；非暴击流必须设 crit_chance=0, crit_multi=0；欧罗/火之化身必须设 flat_phys=0, inc_phys=0；"
+        "带岩浆屏障必须设 shield_armour_to_dmg>=1.2；高蓝耗近战技能（如剔骨）应拉高 mana_on_kill。"
+    )
+
+    url = base_url.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = url + "/chat/completions"
+
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 1200,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "请为以下 PoE2 1.0 构筑拆解装备打分权重 JSON：\n" + json.dumps(brief, ensure_ascii=False)},
+        ],
+    }
+
+    try:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "P2F-WeightArchitect/1.0",
+            },
+            method="POST",
+        )
+        # 优先系统默认网络（允许走代理访问海外 API），失败时试直连
+        raw_text = ""
+        for op in (urllib.request.build_opener(), urllib.request.build_opener(urllib.request.ProxyHandler({}))):
+            try:
+                with op.open(req, timeout=22) as resp:
+                    raw_text = resp.read().decode("utf-8", errors="replace")
+                if raw_text:
+                    break
+            except Exception:
+                continue
+        if not raw_text:
+            return None
+        resp_j = json.loads(raw_text)
+        content = (((resp_j.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if not content:
+            return None
+        # 提取 JSON 主体（兼容 ```json ... ``` 包裹）
+        m = re.search(r"\{[\s\S]*\}", content)
+        if not m:
+            return None
+        parsed = json.loads(m.group(0))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("stat_weights"), dict):
+            return None
+        parsed["source"] = f"llm_weight_architect ({model})"
+        return _sanitize_profile(parsed, fallback)
+    except Exception:
+        return None
+
+
+def get_or_build_weight_profile(
+    build_name: str = "",
+    target_items: list[dict[str, Any]] | None = None,
+    force_rebuild: bool = False,
+    allow_llm: bool = True,
+    user_preference: str = "",
+) -> dict[str, Any]:
+    """
+    获取当前 BD 的动态权重蓝图：
+    1) 若本地缓存 last_build_weight_profile.json 指纹匹配（或已被用户手动微调过）且非 force_rebuild，0ms 复用；
+    2) 否则优先由「⚖️ BD 权重拆解专家 (LLM)」深度拆解重构权重蓝图，离线/失败时自动用全流派规则引擎兜底并落盘。
+    """
+    pob_data, pob_fp = _read_pob_snapshot()
+    fp = _compute_fingerprint(build_name, target_items or [], pob_fp, user_pref=user_preference)
+
+    with _PROFILE_LOCK:
+        if not force_rebuild and WEIGHT_PROFILE_PATH.exists():
+            try:
+                cached = json.loads(WEIGHT_PROFILE_PATH.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and isinstance(cached.get("stat_weights"), dict):
+                    # 同 PoB 指纹或用户刚手动微调过当前 PoB 时直接复用
+                    if cached.get("fingerprint") == fp or (cached.get("pob_fingerprint") == pob_fp and pob_fp and cached.get("user_customized") and not user_preference):
+                        return cached
+            except Exception:
+                pass
+
+        fallback = build_rule_weight_profile(
+            build_name=build_name,
+            target_items=target_items,
+            pob_data=pob_data,
+            user_preference=user_preference,
+        )
+        fallback["fingerprint"] = fp
+        fallback["pob_fingerprint"] = pob_fp
+
+        prof = None
+        if allow_llm:
+            prof = _synthesize_via_llm(build_name, target_items or [], pob_data, fallback, user_preference=user_preference)
+        if not prof:
+            prof = fallback
+        prof["fingerprint"] = fp
+        prof["pob_fingerprint"] = pob_fp
+        prof["user_customized"] = False
+
+        try:
+            WEIGHT_PROFILE_PATH.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        return prof
+
+
+def update_weight_profile(
+    stat_overrides: dict[str, Any] | None = None,
+    slot_offense_overrides: dict[str, Any] | None = None,
+    hard_floor_overrides: dict[str, Any] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """根据用户明确指令微调并持久化当前 BD 权重蓝图。"""
+    cur = get_or_build_weight_profile(allow_llm=False)
+    sw = dict(cur.get("stat_weights") or DEFAULT_STAT_WEIGHTS)
+    changed: list[str] = []
+    for k, v in (stat_overrides or {}).items():
+        if k in DEFAULT_STAT_WEIGHTS:
+            try:
+                nv = round(max(0.0, min(2.5, float(v))), 2)
+                sw[k] = nv
+                changed.append(f"`{k}={nv:g}`")
+            except Exception:
+                pass
+    sr = dict(cur.get("slot_offense_ratio") or DEFAULT_SLOT_OFFENSE_RATIO)
+    for k, v in (slot_offense_overrides or {}).items():
+        if k in DEFAULT_SLOT_OFFENSE_RATIO:
+            try:
+                nv = round(max(0.05, min(0.95, float(v))), 2)
+                sr[k] = nv
+                changed.append(f"`部位.{k}伤害占比={int(nv*100)}%`")
+            except Exception:
+                pass
+    hf = dict(cur.get("hard_floors") or {"min_boots_ms": 25, "min_belt_charm_slots": 2, "target_chaos_res": 25})
+    for k, v in (hard_floor_overrides or {}).items():
+        if k in ("min_boots_ms", "min_belt_charm_slots", "target_chaos_res"):
+            try:
+                hf[k] = int(round(float(v)))
+                changed.append(f"`底线.{k}={hf[k]}`")
+            except Exception:
+                pass
+
+    cur["stat_weights"] = sw
+    cur["slot_offense_ratio"] = sr
+    cur["hard_floors"] = hf
+    cur["user_customized"] = True
+    cur["source"] = f"{cur.get('source', 'rule_engine')} + 用户微调"
+    if note:
+        cur["rationale"] = f"{cur.get('rationale', '')}｜用户微调：{note}".strip("｜")
+    cur["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    with _PROFILE_LOCK:
+        WEIGHT_PROFILE_PATH.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"ok": True, "changed": changed, "profile": cur, "markdown": format_weight_profile_markdown(cur)}
+
+
+_STAT_CN: dict[str, str] = {
+    "life": "最大生命", "es": "能量护盾", "mana": "最大魔力", "mana_regen": "魔力回复",
+    "armour": "护甲", "evasion": "闪避", "armour_to_ele": "护甲转元素", "block": "格挡",
+    "deflect": "偏转", "resists": "元素抗性", "chaos_res": "混沌抗性",
+    "flat_fire": "火焰点伤", "flat_cold": "冰霜点伤", "flat_light": "闪电点伤",
+    "flat_phys": "物理点伤", "flat_chaos": "混沌点伤",
+    "inc_fire": "火焰增伤", "inc_cold": "冰霜增伤", "inc_light": "闪电增伤",
+    "inc_phys": "物理增伤", "inc_chaos": "混沌增伤", "inc_ele_atk": "攻击元素伤(WED)",
+    "inc_melee": "近战增伤", "inc_spell": "法术增伤", "inc_minion": "召唤物伤",
+    "attack_speed": "攻击速度", "cast_speed": "施法速度",
+    "plus_melee_lv": "+近战技能等级", "plus_spell_lv": "+法术技能等级",
+    "plus_proj_lv": "+投射物技能等级", "plus_minion_lv": "+召唤技能等级",
+    "crit_chance": "暴击率", "crit_multi": "暴击伤害",
+    "ignite_mag": "点燃/易燃幅度", "bleed_mag": "流血幅度", "poison_mag": "中毒幅度",
+    "accuracy": "命中值", "spirit": "精魂", "mana_on_kill": "击杀回蓝",
+    "str_stack": "力量堆叠", "dex_stack": "敏捷堆叠", "int_stack": "智慧堆叠",
+    "boots_ms": "鞋子移速", "belt_charm_slots": "腰带咒符栏位", "shield_armour_to_dmg": "盾甲转伤害",
+}
+
+
+def format_weight_profile_markdown(prof: dict[str, Any]) -> str:
+    """将权重蓝图渲染成清晰可读的 Markdown 透明报告（方便用户审核与微调）。"""
+    sw = prof.get("stat_weights") or {}
+    top_stats = sorted(((k, float(v)) for k, v in sw.items() if float(v) >= 0.8), key=lambda x: -x[1])
+    zero_stats = [(_STAT_CN.get(k, k)) for k, v in sw.items() if float(v) <= 0.01 and k in (
+        "life", "es", "crit_chance", "crit_multi", "flat_phys", "inc_phys", "inc_spell", "inc_minion", "chaos_res"
+    )]
+    hf = prof.get("hard_floors") or {}
+    lines = [
+        f"### ⚖️ 当前 BD 动态打分权重蓝图（`{prof.get('archetype_summary', '')}`）",
+        f"- **权重来源**：`{prof.get('source', '')}` ｜ **更新于**：`{prof.get('updated_at', '')}`",
+        f"- **拆解依据**：{prof.get('rationale', '')}",
+        f"- **核心高权重词缀（≥0.8×）**：" + "、".join(f"**{_STAT_CN.get(k, k)}** `{v:g}×`" for k, v in top_stats[:12]),
+    ]
+    if zero_stats:
+        lines.append(f"- **已屏蔽/置零词缀（0× 防花冤枉钱）**：" + "、".join(f"`{x}`" for x in zero_stats[:10]))
+    if prof.get("anti_mods"):
+        lines.append("- **🚫 机制陷阱避坑**：" + "；".join(f"**{a['mod']}**（{a['reason']}）" for a in prof["anti_mods"][:4]))
+    lines.append(
+        f"- **功能与生存底线**：鞋子移速 ≥ `{hf.get('min_boots_ms', 25)}%` ｜ 腰带咒符位 ≥ `{hf.get('min_belt_charm_slots', 2)}` 槽 ｜ 混抗目标 `{hf.get('target_chaos_res', 25)}%`"
+    )
+    return "\n".join(lines)
+
+
+def format_top_weights_compact(prof: dict[str, Any]) -> str:
+    """单行摘要，用于采购报告抬头透明展示当前采用的核心权重。"""
+    sw = prof.get("stat_weights") or {}
+    top = sorted(((k, float(v)) for k, v in sw.items() if float(v) >= 1.0), key=lambda x: -x[1])[:7]
+    zeros = [_STAT_CN.get(k, k) for k in ("life", "es", "crit_chance", "flat_phys", "chaos_res") if float(sw.get(k, 1.0)) <= 0.01]
+    t_str = " / ".join(f"{_STAT_CN.get(k, k)} {v:g}×" for k, v in top)
+    z_str = f" ｜ 0×屏蔽: {'/'.join(zeros)}" if zeros else ""
+    return f"{t_str}{z_str}"
+
+
+def install_into_p2f() -> None:
+    """零侵入挂载第 6 位专职专家「⚖️ BD 权重拆解专家」与权重工具到 P2F。"""
+    import agent_demo
+    import multi_agent
+
+    for schema in (WEIGHT_BUILD_TOOL_SCHEMA, WEIGHT_UPDATE_TOOL_SCHEMA):
+        tname = schema["function"]["name"]
+        if not any(t.get("function", {}).get("name") == tname for t in agent_demo.TOOLS):
+            agent_demo.TOOLS.append(schema)
+        multi_agent.TOOLS_BY_NAME[tname] = schema
+
+    if "weight_architect" not in multi_agent.EXPERT_META:
+        want = [WEIGHT_BUILD_TOOL_NAME, WEIGHT_UPDATE_TOOL_NAME, "get_my_cn_character", "calc_pob_dps", "search_keywords"]
+        multi_agent.EXPERT_META["weight_architect"] = {
+            "label": "⚖️ BD 权重拆解专家",
+            "tools": [t for t in want if t in multi_agent.TOOLS_BY_NAME],
+        }
+    # 同时允许采购专家调用权重工具，方便采购前按用户要求临时调权
+    if "procurement" in multi_agent.EXPERT_META:
+        for tname in (WEIGHT_BUILD_TOOL_NAME, WEIGHT_UPDATE_TOOL_NAME):
+            if tname not in multi_agent.EXPERT_META["procurement"]["tools"]:
+                multi_agent.EXPERT_META["procurement"]["tools"].append(tname)
+
+    if not getattr(multi_agent.build_expert_prompt, "_p2f_wa_wrapped", False):
+        orig_bep = multi_agent.build_expert_prompt
+
+        def wrapped_bep_wa(expert_key: str, concise: bool = True, for_multi: bool = False) -> str:
+            if expert_key == "weight_architect":
+                return (
+                    "你是《流放之路2》（PoE2 1.0）**⚖️ BD 权重拆解专家**（第 6 位专职专家）。\n"
+                    "你的职责是深度拆解当前 BD 的防御体系（血甲/CI纯盾/MOM大法师/闪避偏转/血盾）与伤害乘区（主元素/物理/召唤/暴击/非暴击/异常/百属/盾甲转伤），"
+                    "重构一份透明可审核的动态装备打分权重蓝图供采购专家执行。\n"
+                    "1. 拆解或查看权重时必须调用 `analyze_build_scoring_weights`；用户要求修改某些词缀权重时必须调用 `update_build_weight_profile`。\n"
+                    "2. 完整输出权重蓝图中的核心高权重词缀、已屏蔽的 0× 无效词缀及原因、功能底线，告知用户随时可一句话微调。\n"
+                    "3. 严禁提及 PoE1，严禁编造数据。"
+                )
+            return orig_bep(expert_key, concise=concise, for_multi=for_multi)
+
+        wrapped_bep_wa._p2f_wa_wrapped = True  # type: ignore[attr-defined]
+        multi_agent.build_expert_prompt = wrapped_bep_wa
+
+    if not getattr(multi_agent.local_route_query, "_p2f_wa_wrapped", False):
+        orig_route = multi_agent.local_route_query
+
+        def wrapped_route_wa(user_messages: list) -> dict:
+            q = (user_messages[-1]["content"] if user_messages else "").strip().lower()
+            wa_kws = ("权重", "打分权重", "重构权重", "调高权重", "调低权重", "权重蓝图", "屏蔽暴击", "词缀权重")
+            if any(k in q for k in wa_kws) and not any(k in q for k in ("采购清单", "购物清单", "买哪件", "多少钱")):
+                return {
+                    "route": "single",
+                    "expert": "weight_architect",
+                    "reason": "本地规则路由 → ⚖️ BD 权重拆解专家（重构/微调当前 BD 装备打分权重蓝图）",
+                }
+            return orig_route(user_messages)
+
+        wrapped_route_wa._p2f_wa_wrapped = True  # type: ignore[attr-defined]
+        multi_agent.local_route_query = wrapped_route_wa
+
+    if not getattr(agent_demo.dispatch_tool, "_p2f_wa_wrapped", False):
+        orig_dispatch = agent_demo.dispatch_tool
+
+        def wrapped_dispatch_wa(db: Any, name: str, args: dict) -> str:
+            a = args or {}
+            if name == WEIGHT_BUILD_TOOL_NAME:
+                prof = get_or_build_weight_profile(
+                    build_name=str(a.get("build_name") or ""),
+                    force_rebuild=bool(a.get("force_rebuild", False)),
+                    allow_llm=True,
+                    user_preference=str(a.get("user_preference") or ""),
+                )
+                return json.dumps({
+                    "ok": True,
+                    "profile": prof,
+                    "markdown": format_weight_profile_markdown(prof),
+                }, ensure_ascii=False)
+            if name == WEIGHT_UPDATE_TOOL_NAME:
+                res = update_weight_profile(
+                    stat_overrides=a.get("stat_overrides"),
+                    slot_offense_overrides=a.get("slot_offense_overrides"),
+                    hard_floor_overrides=a.get("hard_floor_overrides"),
+                    note=str(a.get("note") or ""),
+                )
+                return json.dumps(res, ensure_ascii=False)
+            return orig_dispatch(db, name, args)
+
+        wrapped_dispatch_wa._p2f_wa_wrapped = True  # type: ignore[attr-defined]
+        agent_demo.dispatch_tool = wrapped_dispatch_wa
+        multi_agent.dispatch_tool = wrapped_dispatch_wa
