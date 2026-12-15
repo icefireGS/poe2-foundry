@@ -218,6 +218,26 @@ _EXT_LATEST: dict[str, Any] | None = None
 _EXT_TREE_PLAN_SEQ = 0
 _EXT_TREE_PLAN_LATEST: dict[str, Any] | None = None
 
+
+def _hydrate_saved_tree_plan_for_inbox() -> None:
+    """P2F 重启后把已落盘的 AI 天赋方案重新挂到扩展通道，避免网页恢复本地旧树（如 78 点）。"""
+    global _EXT_TREE_PLAN_SEQ, _EXT_TREE_PLAN_LATEST
+    if _EXT_TREE_PLAN_LATEST is not None:
+        return
+    try:
+        ap = Path(__file__).resolve().parent / "last_ai_tree_plan.json"
+        if not ap.exists():
+            return
+        d = json.loads(ap.read_text(encoding="utf-8"))
+        if not isinstance(d, dict) or not d.get("node_ids"):
+            return
+        seq = max(int(_EXT_TREE_PLAN_SEQ or 0), int(time.time()))
+        _EXT_TREE_PLAN_SEQ = seq
+        _EXT_TREE_PLAN_LATEST = {"seq": seq, "ts": time.time(), **d}
+    except Exception:
+        return
+
+
 # 严格匹配连续 Base64 字符（绝不包含空白字符，避免把后面的空格和 "BD" 等字吞进去导致解码失败！）
 POB_CODE_RE = re.compile(r"(?<![A-Za-z0-9\-_+=/])(e[JNA][A-Za-z0-9\-_+=/]{80,})")
 POB_URL_RE = re.compile(r"https?://[^\s]*(?:pobb\.in/[A-Za-z0-9_\-]+|poe\.ninja/(?:poe2/)?pob/[A-Za-z0-9_\-]+)", re.IGNORECASE)
@@ -3201,7 +3221,11 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       }
       if (data.tree_plan && data.tree_plan.seq > lastPlanSeq) {
         lastPlanSeq = data.tree_plan.seq;
-        syncImportedPassiveTree(data.tree_plan, false);
+        const _planMain = Number(data.tree_plan.spent_main || 0);
+        const _curMain = (typeof treeSpent === "function" && typeof TREE !== "undefined" && TREE.points && TREE.loaded) ? treeSpent("main") : 0;
+        // 服务重启/页面刷新后，若本地恢复的旧树点数少于 AI 方案，自动同步当前 79 点方案；
+        // 若本地树已有多点（例如手动调整），不强行覆盖。
+        if (!_planMain || _curMain < _planMain) syncImportedPassiveTree(data.tree_plan, false);
       }
     } catch (e) {}
   }
@@ -3663,6 +3687,7 @@ def install_into_p2f() -> None:
                     after_plan = int((qs.get("after_plan", ["0"])[0] or "0").strip())
                 except ValueError:
                     after_plan = 0
+                _hydrate_saved_tree_plan_for_inbox()
                 with _EXT_LOCK:
                     item = _EXT_LATEST if (_EXT_LATEST and _EXT_LATEST.get("id", 0) > after_id) else None
                     latest_id = _EXT_SEQ
