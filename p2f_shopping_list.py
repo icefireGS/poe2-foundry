@@ -29,6 +29,8 @@ LAST_SHOPPING_MD_PATH = P2F_ROOT / "last_shopping_list.md"
 
 _SHOPPING_LOCK = threading.Lock()
 _LAST_SHOPPING_CAPTURE: dict[str, Any] = {"ts": 0.0, "markdown": ""}
+# PoE2 1.0 主线任务永久提供的额外咒符位（与腰带本体「具有 N 个咒符位」叠加计算）
+PERMANENT_CHARM_SLOTS = 1
 
 SHOPPING_TOOL_NAME = "generate_build_shopping_list"
 
@@ -337,6 +339,8 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
             "slots": slots,
             "charms": charms,
             "belt_charm_slots": belt_charm_slots,
+            "permanent_charm_slots": PERMANENT_CHARM_SLOTS,
+            "total_charm_slots": belt_charm_slots + PERMANENT_CHARM_SLOTS,
             "passive_tree": raw.get("passive_tree") or {},
         }
     except Exception:

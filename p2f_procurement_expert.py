@@ -429,7 +429,7 @@ def _extract_defensive_properties(item_obj: dict[str, Any]) -> dict[str, float]:
 
 
 def _parse_charm_slots(mod_texts: list[str], item_obj: dict[str, Any] | None = None) -> int:
-    """解析腰带的咒符/护符栏位数（同时读 properties 与 implicit/explicit 词缀；1~3 槽，默认 1）。"""
+    """解析腰带本体（物品自身）的咒符/护符栏位数（同时读 properties 与 implicit/explicit 词缀；1~4 槽，默认 1）。"""
     found: list[int] = []
     if isinstance(item_obj, dict):
         for p in item_obj.get("properties") or []:
@@ -456,6 +456,15 @@ def _parse_charm_slots(mod_texts: list[str], item_obj: dict[str, Any] | None = N
     return max(found) if found else 1
 
 
+def _total_charm_slots(belt_slots: int) -> int:
+    """角色实际可用咒符位 = 腰带本体咒符位 + 主线任务永久 +1（PoE2 1.0）。"""
+    try:
+        base = int(belt_slots or 0)
+    except Exception:
+        base = 0
+    return max(0, base) + int(sl.PERMANENT_CHARM_SLOTS)
+
+
 def _boots_ms_utility(ms_val: float) -> float:
     """鞋子移动速度功能端专属阶梯高权重（30/35% 移速高加分，0% 无移速强惩罚）。"""
     if ms_val >= 35:
@@ -476,9 +485,16 @@ def _evaluate_charm_survival(
     bought_belt_opt: dict[str, Any] | None,
     proj_res: dict[str, float],
 ) -> dict[str, Any]:
-    """将腰带咒符栏位 + 角色已装备护符/咒符纳入生存端综合评估（覆盖率检查、栏位防降级告警、缺口建议）。"""
-    cur_slots = int(my_char.get("belt_charm_slots") or 1)
-    post_slots = int(bought_belt_opt.get("charm_slots") or cur_slots) if (bought_belt_opt and not bought_belt_opt.get("is_keep")) else cur_slots
+    """将「腰带本体咒符位 + 主线永久 +1」与角色已装备护符/咒符纳入生存端综合评估（总栏位防降级告警、缺口建议）。"""
+    permanent_slots = int(sl.PERMANENT_CHARM_SLOTS)
+    cur_belt_slots = int(my_char.get("belt_charm_slots") or 1)
+    post_belt_slots = (
+        int(bought_belt_opt.get("charm_slots") or cur_belt_slots)
+        if (bought_belt_opt and not bought_belt_opt.get("is_keep"))
+        else cur_belt_slots
+    )
+    cur_slots = _total_charm_slots(cur_belt_slots)
+    post_slots = _total_charm_slots(post_belt_slots)
     charms = list(my_char.get("charms") or [])
 
     covered: set[str] = set()
@@ -511,19 +527,38 @@ def _evaluate_charm_survival(
     warnings: list[str] = []
     recs: list[str] = []
     if post_slots < cur_slots:
-        warnings.append(f"⚠️ 新腰带仅 **{post_slots} 咒符位**（低于你现穿腰带的 {cur_slots} 咒符位，会少戴 {cur_slots - post_slots} 个保命护符！）")
+        warnings.append(
+            f"⚠️ 新腰带总咒符位仅 **{post_slots}**（腰带本体 {post_belt_slots} + 主线永久 {permanent_slots}；"
+            f"低于当前 {cur_slots}，会少戴 {cur_slots - post_slots} 个保命护符！）"
+        )
     if len(charms) > post_slots:
-        warnings.append(f"⚠️ 你已配 {len(charms)} 个护符，但换装后腰带仅 {post_slots} 栏位（建议优先找 **2~3 咒符位腰带**）")
+        need_belt = max(2, len(charms) - permanent_slots)
+        warnings.append(
+            f"⚠️ 你已配 {len(charms)} 个护符，但换装后总咒符位仅 {post_slots}"
+            f"（腰带本体 {post_belt_slots} + 主线永久 {permanent_slots}），会少戴 {len(charms) - post_slots} 个"
+            f"（建议优先找 **腰带本体 {need_belt} 咒符位**，含主线永久 +{permanent_slots} 共 {need_belt + permanent_slots} 位）"
+        )
     if "freeze" not in covered:
         recs.append("缺**解冻结**护符 → 必补 `融冰咒符` / `新生希望`（防异界冰冻秒杀）")
     if "poison" not in covered and float(proj_res.get("chaos") or 0) < 40.0:
         recs.append(f"混抗仅 {float(proj_res.get('chaos') or 0):g}% 且缺**解中毒**护符 → 强烈建议配 `解毒咒符` / `阿拉卡力的礼物`")
     if post_slots >= 3 and "bleed" not in covered and "stun" not in covered:
         recs.append("第 3 栏位建议补 **解流血 / 防眩晕** 咒符进一步兜底")
-    elif post_slots < 2:
-        recs.append("腰带建议优先升级到 **2~3 咒符位**，同时兼顾「解冻结 + 解中毒 + 功能产球」")
+    elif len(charms) > post_slots:
+        need_belt = max(2, len(charms) - permanent_slots)
+        recs.append(
+            f"腰带建议优先升级到 **腰带本体 {need_belt} 咒符位**（含主线永久 +{permanent_slots} 共 {need_belt + permanent_slots} 位），"
+            "避免换装后少戴护符，同时兼顾「解冻结 + 解中毒 + 功能产球」"
+        )
+    elif post_slots < 3:
+        recs.append(
+            f"腰带建议优先找 **腰带本体 2 咒符位**（含主线永久 +{permanent_slots} 共 3 位），给功能护符留冗余"
+        )
 
     return {
+        "permanent_slots": permanent_slots,
+        "cur_belt_slots": cur_belt_slots,
+        "post_belt_slots": post_belt_slots,
         "cur_slots": cur_slots,
         "post_slots": post_slots,
         "charm_tags": charm_tags,
@@ -959,6 +994,7 @@ def _score_live_listing(
     dps, sk_lv = _extract_weapon_dps_and_skill_lv(item)
     def_props = _extract_defensive_properties(item)
     charm_slots = _parse_charm_slots(mod_texts, item) if is_belt else 0
+    total_charm_slots = _total_charm_slots(charm_slots) if is_belt else 0
     live_reqs = _extract_live_item_requirements(item, entry, req_mods)
     req_tag = _format_req_tag(live_reqs, char_lvl=char_lvl)
     parsed_st = sl._parse_mods_res_and_attrs(mod_texts)
@@ -1074,7 +1110,7 @@ def _score_live_listing(
         if sockets_n > 0:
             highlights.append(f"{sockets_n}孔")
         if is_belt and charm_slots >= 1:
-            highlights.append(f"{charm_slots}咒符位")
+            highlights.append(f"腰带{charm_slots}咒符位(总{total_charm_slots})")
         if any(k in f"{entry.get('name', '')} {item.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权")):
             highlights.append("⚠️随机词缀暗金(买前核对词条)")
         if corrupted and socketed_names:
@@ -1118,7 +1154,7 @@ def _score_live_listing(
         elif ms_val >= 15:
             def_tags.append(f"{int(round(ms_val))}%移速")
         if is_belt and charm_slots >= 1:
-            def_tags.append(f"{charm_slots}咒符位")
+            def_tags.append(f"腰带{charm_slots}咒符位(总{total_charm_slots})")
         if is_shield and def_props["block"] >= 20:
             def_tags.append(f"格挡{int(round(def_props['block']))}%")
         if es_total_val >= 120 and float(sw.get("es", 0.0)) >= 0.8:
@@ -1181,6 +1217,7 @@ def _score_live_listing(
         "defense_score": defense_score,
         "ms_val": ms_val,
         "charm_slots": charm_slots,
+        "total_charm_slots": total_charm_slots,
         "res": {k: round(parsed_st[k], 1) for k in ("fire", "cold", "light", "chaos")},
         "attrs": {k: round(parsed_st[k], 1) for k in ("str", "dex", "int")},
         "mods": mod_texts,
@@ -1464,6 +1501,7 @@ def _score_worn_item(
     is_boots = (sg_w == "boots") or ("鞋" in slot_label) or ("boot" in slot_label.lower())
     is_belt = (sg_w == "belt") or ("腰" in slot_label) or ("belt" in slot_label.lower())
     charm_slots = _parse_charm_slots(mods) if is_belt else 0
+    total_charm_slots = _total_charm_slots(charm_slots) if is_belt else 0
     prof = offense_profile or {"primary_elem": "any", "is_attack": True, "uses_crit": False}
     off_s, _ = _parse_offense_mods(mods, prof)
     ms_pts = _boots_ms_utility(ms_val) if is_boots else 0.0
@@ -1473,7 +1511,7 @@ def _score_worn_item(
         q = min(75.0, 18.0 + 0.58 * off_s + 0.32 * def_s + (6.0 if str(worn.get("rarity", "")).lower() == "unique" else 0.0))
     else:
         q = min(75.0, 20.0 + 0.25 * off_s + 0.65 * def_s + (6.0 if str(worn.get("rarity", "")).lower() == "unique" else 0.0))
-    extra_tag = f" / {charm_slots}咒符位" if (is_belt and charm_slots >= 1) else (f" / {int(round(ms_val))}%移速" if (is_boots and ms_val > 0) else "")
+    extra_tag = f" / 腰带{charm_slots}咒符位(总{total_charm_slots})" if (is_belt and charm_slots >= 1) else (f" / {int(round(ms_val))}%移速" if (is_boots and ms_val > 0) else "")
     return {
         "tier_tag": "🛡️ 保留现穿",
         "name": str(worn.get("name") or "现穿装备"),
@@ -1484,6 +1522,7 @@ def _score_worn_item(
         "defense_score": def_s,
         "ms_val": ms_val,
         "charm_slots": charm_slots,
+        "total_charm_slots": total_charm_slots,
         "res": {k: round(st[k], 1) for k in ("fire", "cold", "light", "chaos")},
         "attrs": {k: round(st[k], 1) for k in ("str", "dex", "int")},
         "req_tag": "现穿",
@@ -3204,7 +3243,10 @@ def run_optimize_budget_purchase(
         # 护符/咒符 + 腰带咒符栏位生存端综合评估
         bought_belt = next((r["picked"] for r in buy_rows if "腰" in r["slot"] or "belt" in r["slot"].lower()), None)
         ch_eval = _evaluate_charm_survival(my_char, bought_belt, pr)
-        ch_parts = [f"腰带咒符位 `{ch_eval['cur_slots']} → {ch_eval['post_slots']}`"]
+        ch_parts = [
+            f"腰带总咒符位 `{ch_eval['cur_slots']} → {ch_eval['post_slots']}`"
+            f"（腰带本体 `{ch_eval['cur_belt_slots']} → {ch_eval['post_belt_slots']}` + 主线永久 +{ch_eval['permanent_slots']}）"
+        ]
         if ch_eval["charm_tags"]:
             ch_parts.append("已装：" + "、".join(ch_eval["charm_tags"]))
         if ch_eval["warnings"]:

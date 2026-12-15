@@ -122,7 +122,7 @@ WEIGHT_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
         "name": WEIGHT_UPDATE_TOOL_NAME,
         "description": (
             "【手动微调当前 BD 打分权重蓝图】当用户明确要求调整某些词缀或部位权重"
-            "（例如「把击杀回蓝和精魂权重调高到 1.5」「关闭暴击权重」「改成 CI 纯盾把生命置 0 护盾拉到 2.0」「腰带强制 3 咒符位」）时调用，"
+            "（例如「把击杀回蓝和精魂权重调高到 1.5」「关闭暴击权重」「改成 CI 纯盾把生命置 0 护盾拉到 2.0」「腰带本体强制 3 咒符位」）时调用，"
             "立即修改并持久化 last_build_weight_profile.json，后续采购立即按新权重执行。"
         ),
         "parameters": {
@@ -825,7 +825,7 @@ _STAT_CN: dict[str, str] = {
     "ignite_mag": "点燃/易燃幅度", "bleed_mag": "流血幅度", "poison_mag": "中毒幅度",
     "accuracy": "命中值", "spirit": "精魂", "mana_on_kill": "击杀回蓝",
     "str_stack": "力量堆叠", "dex_stack": "敏捷堆叠", "int_stack": "智慧堆叠",
-    "boots_ms": "鞋子移速", "belt_charm_slots": "腰带咒符栏位", "shield_armour_to_dmg": "盾甲转伤害",
+    "boots_ms": "鞋子移速", "belt_charm_slots": "腰带本体咒符栏位", "shield_armour_to_dmg": "盾甲转伤害",
 }
 
 
@@ -849,7 +849,7 @@ def format_weight_profile_markdown(prof: dict[str, Any]) -> str:
     if prof.get("anti_mods"):
         lines.append("- **🚫 机制陷阱避坑**：" + "；".join(f"**{a['mod']}**（{a['reason']}）" for a in prof["anti_mods"][:4]))
     lines.append(
-        f"- **功能与生存底线**：鞋子移速 ≥ `{hf.get('min_boots_ms', 25)}%` ｜ 腰带咒符位 ≥ `{hf.get('min_belt_charm_slots', 2)}` 槽 ｜ 混抗目标 `{hf.get('target_chaos_res', 25)}%`"
+        f"- **功能与生存底线**：鞋子移速 ≥ `{hf.get('min_boots_ms', 25)}%` ｜ 腰带本体咒符位 ≥ `{hf.get('min_belt_charm_slots', 2)}` 槽（主线永久 +1 另计，共 {int(hf.get('min_belt_charm_slots', 2)) + 1} 位） ｜ 混抗目标 `{hf.get('target_chaos_res', 25)}%`"
     )
     return "\n".join(lines)
 

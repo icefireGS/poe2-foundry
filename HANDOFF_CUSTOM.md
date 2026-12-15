@@ -79,6 +79,7 @@ P2V 侧：`currency_rates.py`（国服 `poecurrency.top` 汇率与 518+ 材料�
 
 ### 3.3 穿戴约束与抗性（`_solve_build_constraints`）
 - 能力需求：叠加瓦尔神器 −30%、多重大师 −20%、巨人之血 ×3（仅军用武器），逐件独立校验且**扣除该件自带三维**。
+- **咒符位**：`PERMANENT_CHARM_SLOTS = 1`（PoE2 1.0 主线任务永久 +1）。腰带本体咒符位由 `_parse_charm_slots` 解析，角色实际总位 = 腰带本体 + 1；`_evaluate_charm_survival` 用总位做降级/护符数校验，购物清单、候选摘要和现穿摘要显示 `腰带N咒符位(总N+1)`（2026-12-15 修复把 `1+1=2` 误报成只有 1 位的问题）。
 - **AI 天赋树联动**：`_compute_ai_tree_attr_adjustment` 对比 `last_ai_tree_plan.json` 与当前已点天赋，计入洗点后固定三维变化与 `[+5 任意能力]` 自由池。
 - **终局抗性**：`_infer_remaining_endgame_res_penalty` 用「WeGame 面板抗性 − 主套装备抗性 − 天赋树抗性」反推面板基准，再与 1.0 终局基准（−60% 终局惩罚 + 15% 剧情永久抗性 = −45%）求差，得到还需预扣的全元素抗。
 
