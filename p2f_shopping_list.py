@@ -31,6 +31,24 @@ _SHOPPING_LOCK = threading.Lock()
 _LAST_SHOPPING_CAPTURE: dict[str, Any] = {"ts": 0.0, "markdown": ""}
 # PoE2 1.0 主线任务永久提供的额外咒符位（与腰带本体「具有 N 个咒符位」叠加计算）
 PERMANENT_CHARM_SLOTS = 1
+_WISDOM_OF_MAJI_NODE_ID = "42253"
+
+
+def _is_bonded_mod_text(text: str) -> bool:
+    """符文/魔偶的羁绊（Bonded）词缀仅在萨满「圣贤智慧」等显式效果下生效。"""
+    return bool(re.search(r"羁绊|Bonded\s*:", str(text or ""), re.I))
+
+
+def _character_has_wisdom_of_the_maji(raw: dict[str, Any]) -> bool:
+    pt = raw.get("passive_tree") or {}
+    ids = {str(x) for x in (pt.get("node_ids") or [])}
+    if _WISDOM_OF_MAJI_NODE_ID in ids:
+        return True
+    for n in pt.get("ascendancy_nodes") or []:
+        nm = str(n.get("name") or "")
+        if "Wisdom of the Maji" in nm or "圣贤智慧" in nm:
+            return True
+    return False
 
 SHOPPING_TOOL_NAME = "generate_build_shopping_list"
 
@@ -302,6 +320,7 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
         raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
         ov = raw.get("overview") or {}
         st = raw.get("stats") or {}
+        bonded_active = _character_has_wisdom_of_the_maji(raw)
         res_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(st.get("抗性(火/冰/电/混)") or ""))]
         attr_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(st.get("属性(力/敏/智)") or ""))]
         slots: dict[str, dict[str, Any]] = {}
@@ -311,8 +330,12 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
             sl = str(eq.get("slot") or "")
             nm = str(eq.get("name") or "")
             mods = list(eq.get("mods") or [])
+            if not bonded_active:
+                mods = [m for m in mods if not _is_bonded_mod_text(m)]
             if sl:
-                slots[sl] = eq
+                eq_view = dict(eq)
+                eq_view["mods"] = mods
+                slots[sl] = eq_view
             if "腰带" in sl or "belt" in sl.lower():
                 for m in mods:
                     mc = re.search(r"(?:具有|拥有|has)\s*(\d+)\s*(?:个)?(?:咒符|护符|charm)", str(m), re.I)
@@ -341,6 +364,7 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
             "belt_charm_slots": belt_charm_slots,
             "permanent_charm_slots": PERMANENT_CHARM_SLOTS,
             "total_charm_slots": belt_charm_slots + PERMANENT_CHARM_SLOTS,
+            "bonded_mods_active": bonded_active,
             "passive_tree": raw.get("passive_tree") or {},
         }
     except Exception:

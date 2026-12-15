@@ -25,6 +25,25 @@ ROOT_DIR = Path(__file__).resolve().parent
 MY_CHAR_FILE = ROOT_DIR / "my_cn_character.json"
 MY_CHAR_MD_FILE = ROOT_DIR / "my_cn_character.md"
 
+_WISDOM_OF_MAJI_NODE_ID = "42253"
+
+
+def _is_bonded_mod_text(text: str) -> bool:
+    """符文/魔偶的羁绊（Bonded）词缀仅在萨满「圣贤智慧」等显式效果下生效。"""
+    return bool(re.search(r"羁绊|Bonded\s*:", str(text or ""), re.I))
+
+
+def _has_wisdom_of_the_maji(node_ids: list[str] | set[str] | None, passive_map: dict[str, Any] | None = None) -> bool:
+    ids = {str(x) for x in (node_ids or [])}
+    if _WISDOM_OF_MAJI_NODE_ID in ids:
+        return True
+    for nid in ids:
+        nm = str(((passive_map or {}).get(nid) or {}).get("name") or "")
+        if "Wisdom of the Maji" in nm or "圣贤智慧" in nm:
+            return True
+    return False
+
+
 SLOT_CN_MAP = {
     "Weapon": "主手武器",
     "Offhand": "副手",
@@ -327,6 +346,20 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
             except Exception:
                 passive_map = {}
 
+    # 符文羁绊（Bonded）只在萨满「圣贤智慧」等显式效果下生效；未激活时从装备词缀中移除，
+    # 既与游戏内 tooltip 一致，也避免下游把 +20 生命/魔力误当成真实面板。
+    bonded_mods_active = _has_wisdom_of_the_maji(hashes, passive_map)
+    ignored_bonded_mods: list[str] = []
+    if not bonded_mods_active:
+        for eq in equipped_list:
+            kept: list[str] = []
+            for m in eq.get("mods") or []:
+                if _is_bonded_mod_text(m):
+                    ignored_bonded_mods.append(str(m))
+                else:
+                    kept.append(m)
+            eq["mods"] = kept
+
     asc_nodes: list[dict[str, Any]] = []
     keystones: list[dict[str, Any]] = []
     notables: list[dict[str, Any]] = []
@@ -441,6 +474,8 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         "source_type": "wegame_cn_share",
         "overview": overview,
         "stats": stats,
+        "bonded_mods_active": bonded_mods_active,
+        "ignored_bonded_mods": ignored_bonded_mods,
         "ingame_dps": ingame_dps,
         "equipped_items": equipped_list,
         "skill_groups": skill_groups,
@@ -499,6 +534,12 @@ def format_wegame_character_markdown(parsed: dict[str, Any]) -> str:
             p_str = (" [" + ", ".join(props) + "]") if props else ""
             m_str = " ; ".join(mods)
             lines.append(f"- **{it.get('slot','')}** {tag} **{it.get('name','')}**{p_str}" + (f"：{m_str}" if m_str else ""))
+        ignored_bonded = parsed.get("ignored_bonded_mods") or []
+        if ignored_bonded:
+            lines.append(
+                "- **已忽略未生效符文羁绊**（需萨满升华「圣贤智慧」Wisdom of the Maji）："
+                + " ; ".join(ignored_bonded)
+            )
 
     jewels = parsed.get("jewels") or []
     if jewels:

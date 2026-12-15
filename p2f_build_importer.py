@@ -305,6 +305,19 @@ def _fetch_remote_pob_raw(url: str) -> str:
     raise ValueError(f"远程拉取 PoB 代码失败 ({last_err})")
 
 
+_WISDOM_OF_MAJI_NODE_ID = "42253"
+
+
+def _is_bonded_mod_text(text: str) -> bool:
+    """识别符文/魔偶的羁绊（Bonded）词缀；它们仅在萨满「圣贤智慧」等显式生效时才算激活。"""
+    return bool(re.search(r"羁绊|Bonded\s*:", str(text or ""), re.I))
+
+
+def _has_wisdom_of_the_maji(node_ids: list[str] | set[str] | None) -> bool:
+    """判断角色/构筑是否点了萨满升华「圣贤智慧」（Wisdom of the Maji），从而激活符文羁绊。"""
+    return _WISDOM_OF_MAJI_NODE_ID in {str(x) for x in (node_ids or [])}
+
+
 def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
     lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
     rarity = "Rare"
@@ -552,6 +565,20 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
                 elif pnode.get("is_notable") or ntype == "核心天赋":
                     notables.append(entry)
 
+    # 符文羁绊（Bonded）仅在萨满「圣贤智慧」等显式效果下生效；普通构筑导入时剔除未激活的羁绊词缀，
+    # 避免把游戏里不显示的 +20 生命/魔力当成真实面板属性。
+    bonded_mods_active = _has_wisdom_of_the_maji(node_ids)
+    ignored_bonded_mods: list[str] = []
+    if not bonded_mods_active:
+        for _it in items_by_id.values():
+            _kept: list[str] = []
+            for _m in _it.get("mods") or []:
+                if _is_bonded_mod_text(_m):
+                    ignored_bonded_mods.append(str(_m))
+                else:
+                    _kept.append(_m)
+            _it["mods"] = _kept
+
     # 提取核心暗金清单便于 AI 快速聚焦
     uniques_used = [
         {"slot": sl, "name": it["name"], "mods": it["mods"][:6]}
@@ -576,6 +603,8 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
         "source_type": "pob_code",
         "overview": overview,
         "stats": stats,
+        "bonded_mods_active": bonded_mods_active,
+        "ignored_bonded_mods": ignored_bonded_mods,
         "export_warnings": export_warnings,
         "uniques_used": uniques_used,
         "equipped_items": equipped,
@@ -708,6 +737,12 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
             mod_summary = " ; ".join(mods)
             tag = "[暗金]" if rar.upper() == "UNIQUE" else f"[{rar}]"
             lines.append(f"- **{slot}** {tag} **{nm}**{prop_str}" + (f"：{mod_summary}" if mod_summary else ""))
+        ignored_bonded = parsed.get("ignored_bonded_mods") or []
+        if ignored_bonded:
+            lines.append(
+                "- **已忽略未生效符文羁绊**（需萨满升华「圣贤智慧」Wisdom of the Maji）："
+                + " ; ".join(ignored_bonded)
+            )
 
     # 技能连线
     sgs = parsed.get("skill_groups") or []

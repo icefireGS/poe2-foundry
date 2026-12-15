@@ -59,6 +59,11 @@ def _first_capture(match: re.Match[str] | None) -> str:
     return ""
 
 
+def _is_bonded_mod_text(text: str) -> bool:
+    """符文/魔偶的羁绊（Bonded）词缀；未点萨满「圣贤智慧」时必须从实盘/评分中剔除。"""
+    return bool(re.search(r"羁绊|Bonded\s*:", str(text or ""), re.I))
+
+
 BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -207,7 +212,10 @@ def _tier_roll_multiplier(tier_num: int | None, roll_pct: float | None = None) -
     return t_mult * r_mult
 
 
-def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], list[float], list[dict[str, Any]]]:
+def _extract_mod_texts_and_rolls(
+    item_obj: dict[str, Any],
+    bonded_active: bool = False,
+) -> tuple[list[str], list[float], list[dict[str, Any]]]:
     """从国服 Trade2 fetch 的 item JSON 提取全部清洗后中文词缀、全局 Roll 百分位，以及每条词缀对应的真实 T 阶(P1/S1->1)与单条 Roll 百分位！"""
     mod_texts: list[str] = []
     roll_pcts: list[float] = []
@@ -218,6 +226,8 @@ def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], l
         for m in arr:
             if isinstance(m, str):
                 t = _strip_cn_markup(m)
+                if t and (not bonded_active) and _is_bonded_mod_text(t):
+                    continue
                 if t:
                     mod_texts.append(t)
                     mod_metas.append({"tier_num": None, "tier_raw": "", "roll_pct": None, "field": field})
@@ -226,6 +236,8 @@ def _extract_mod_texts_and_rolls(item_obj: dict[str, Any]) -> tuple[list[str], l
                 continue
             desc = _strip_cn_markup(m.get("description") or "")
             if not desc:
+                continue
+            if (not bonded_active) and _is_bonded_mod_text(desc):
                 continue
             mod_texts.append(desc)
 
@@ -1041,7 +1053,8 @@ def _score_live_listing(
     is_shield = (not offense_slot) and any(k in f"{slot_str} {entry.get('name','')} {entry.get('base_type','')}".lower() for k in ("盾", "副手", "shield", "offhand", "buckler"))
     prof = offense_profile or {"primary_elem": "any", "is_attack": True, "uses_crit": False}
 
-    mod_texts, roll_pcts, mod_metas = _extract_mod_texts_and_rolls(item)
+    bonded_active = bool((req_mods or {}).get("_bonded_mods_active"))
+    mod_texts, roll_pcts, mod_metas = _extract_mod_texts_and_rolls(item, bonded_active=bonded_active)
     dps, sk_lv = _extract_weapon_dps_and_skill_lv(item)
     def_props = _extract_defensive_properties(item)
     charm_slots = _parse_charm_slots(mod_texts, item) if is_belt else 0
@@ -2579,6 +2592,8 @@ def run_optimize_budget_purchase(
     budget_tier = "starter" if budget_ex < div_rate * 1.5 else ("mid" if budget_ex < div_rate * 12 else "endgame")
     # 始终读取目标 PoB 的巨人之血/升华需求修正（防止手传 items 时漏算巨人之血 ×3！）
     req_mods = sl._extract_attr_req_modifiers(my_char, include_target_pob=True)
+    req_mods = dict(req_mods or {})
+    req_mods["_bonded_mods_active"] = bool(my_char.get("bonded_mods_active"))
     # 调用「⚖️ BD 权重拆解专家」获取或生成当前 BD 专属 45 维打分权重蓝图（按 PoB 指纹自动缓存，换 BD 自动重算！）
     weight_profile = wa.get_or_build_weight_profile(
         build_name=build_name,
