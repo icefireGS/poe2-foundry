@@ -1148,6 +1148,8 @@ def _score_live_listing(
     corrupted_missing_sockets = missing_sockets if (missing_sockets > 0 and corrupted) else 0
     return {
         "price_ex": round(price_ex, 1),
+        "price_amount": amt,
+        "price_currency": cur,
         "socket_craft_ex": socket_craft_ex,
         "effective_price_ex": round(price_ex + socket_craft_ex, 1),
         "max_sockets": max_sockets,
@@ -1359,22 +1361,39 @@ def _fetch_and_pareto_prune(
                 frontier.append(item)
                 best_q = item["quality"]
 
-        # 3. 从帕累托前沿提炼最多 3 档代表候选（地板 / 甜点性价比 / 高Roll精选）
+        # 3. 从帕累托前沿提炼最多 3 档代表候选（地板 / 甜点性价比 / 高Roll精选），并为每件生成「卖家+精确标价」精准直达链接！
+        def _make_exact_url(it_obj: dict[str, Any]) -> str:
+            acc_n = str(it_obj.get("account") or "").strip()
+            if not acc_n:
+                return ""
+            try:
+                ep = json.loads(json.dumps(cur_payload if ("cur_payload" in locals() and cur_payload) else payload, ensure_ascii=False))
+                tf = ep.setdefault("query", {}).setdefault("filters", {}).setdefault("trade_filters", {"disabled": False, "filters": {}})
+                tff = tf.setdefault("filters", {})
+                tff["account"] = {"input": acc_n}
+                p_amt = it_obj.get("price_amount")
+                p_cur = str(it_obj.get("price_currency") or "").strip()
+                if p_amt and p_cur:
+                    tff["price"] = {"min": p_amt, "max": p_amt, "option": p_cur}
+                return sl._make_direct_trade_url(base_url, league, ep)
+            except Exception:
+                return ""
+
         picks: list[dict[str, Any]] = []
         if frontier:
-            floor_it = dict(frontier[0], tier_tag="💰 地板价", trade_url=short_url)
+            floor_it = dict(frontier[0], tier_tag="💰 地板价", trade_url=short_url, exact_trade_url=_make_exact_url(frontier[0]))
             picks.append(floor_it)
 
             # 甜点性价比：综合 (品质分 + 15) / sqrt(价格 + 18) 最大（兼顾加少量预算换大幅品质/伤害跃迁）
             sweet_it = max(frontier, key=lambda x: (x["quality"] + 15.0) / math.sqrt(x["price_ex"] + 18.0))
             if sweet_it is not frontier[0]:
-                picks.append(dict(sweet_it, tier_tag="🏆 甜点性价比", trade_url=short_url))
+                picks.append(dict(sweet_it, tier_tag="🏆 甜点性价比", trade_url=short_url, exact_trade_url=_make_exact_url(sweet_it)))
             else:
                 picks[0]["tier_tag"] = "🏆 地板即高性价比"
 
             top_it = frontier[-1]
             if top_it is not frontier[0] and top_it is not sweet_it and top_it["quality"] >= sweet_it["quality"] + 5.0:
-                picks.append(dict(top_it, tier_tag="💎 高配/高Roll精选", trade_url=short_url))
+                picks.append(dict(top_it, tier_tag="💎 高配/高Roll精选", trade_url=short_url, exact_trade_url=_make_exact_url(top_it)))
 
         return {
             "url": short_url,
@@ -3023,8 +3042,10 @@ def run_optimize_budget_purchase(
         if pk.get("pob_net_ehp_pct") is not None and abs(float(pk["pob_net_ehp_pct"])) >= 0.3:
             pob_parts.append(f"EHP {float(pk['pob_net_ehp_pct']):+.1f}%")
         gain_cell = (f"**{' / '.join(pob_parts)}** (+{r['dq']:g}分)" if pob_parts else f"+{r['dq']:g}分 (ROI {r['roi']:g})")
+        ex_url = str(pk.get("exact_trade_url") or "").strip()
+        link_cell = (f"[🎯 精准直达]({ex_url}) · [同类]({r['trade_url']})" if ex_url else f"[🛒 前往采购]({r['trade_url']})")
         md_lines.append(
-            f"| #{order_no} ({r['priority'][:2]}) | {r['slot']} | **{pk['name']}** · {pk['summary']} | {rq_tag} | {pk['tier_tag']} | {gain_cell} | **{pk['price_display']}** ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
+            f"| #{order_no} ({r['priority'][:2]}) | {r['slot']} | **{pk['name']}** · {pk['summary']} | {rq_tag} | {pk['tier_tag']} | {gain_cell} | **{pk['price_display']}** ({r['price_source']}) | {link_cell} |"
         )
     for r in keep_rows:
         pk = r["picked"]
