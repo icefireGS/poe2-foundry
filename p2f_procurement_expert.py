@@ -940,6 +940,12 @@ def _score_live_listing(
     ilvl = int(item.get("ilvl") or 0)
     corrupted = bool(item.get("corrupted"))
     sockets_n = len(item.get("sockets") or [])
+    socketed_names: list[str] = []
+    for _si in (item.get("socketedItems") or []):
+        if isinstance(_si, dict):
+            _sn = _strip_cn_markup(_si.get("name") or _si.get("baseType") or _si.get("typeLine") or "")
+            if _sn:
+                socketed_names.append(_sn)
     rarity_want = str(entry.get("rarity") or "rare").lower()
     slot_str = str(entry.get("slot") or "")
     _, sg_slot, _ = sl._resolve_slot_info(slot_str)
@@ -1071,8 +1077,15 @@ def _score_live_listing(
             highlights.append(f"{charm_slots}咒符位")
         if any(k in f"{entry.get('name', '')} {item.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权")):
             highlights.append("⚠️随机词缀暗金(买前核对词条)")
-        if corrupted:
-            highlights.append("已腐化")
+        if corrupted and socketed_names:
+            quality -= 5.0  # 已腐化且孔内已插珠宝/符文存在锁死无法拔换风险，轻微降权优先选未腐化或空孔件
+            highlights.append(f"⚠️已腐化(已插:{'/'.join(socketed_names[:2])}·慎买)")
+        elif corrupted:
+            highlights.append("已腐化(空孔可插)" if sockets_n > 0 else "已腐化")
+        elif socketed_names:
+            highlights.append(f"未腐化·已插:{'/'.join(socketed_names[:2])}")
+        elif sockets_n > 0:
+            highlights.append(f"未腐化·{sockets_n}空孔")
     else:
         # 彻底解耦：
         # 1) P2F 买货排序 100% 由「权重拆解蓝图」计算的 BD 实战分决定（不再混入市场热门分，避免花冤枉钱买非本BD热门词缀！）
@@ -1131,6 +1144,13 @@ def _score_live_listing(
         else:
             highlights.extend(def_tags[:3])
             highlights.extend(off_tags[:2])
+        if corrupted and socketed_names:
+            quality -= 4.0
+            highlights.append(f"⚠️已腐化(已插:{'/'.join(socketed_names[:2])})")
+        elif corrupted:
+            highlights.append("已腐化(空孔)" if sockets_n > 0 else "已腐化")
+        elif socketed_names:
+            highlights.append(f"已插:{'/'.join(socketed_names[:2])}")
 
     quality = round(max(10.0, min(99.0, quality)), 1)
     wearable_lvl_ok = (char_lvl <= 0) or (int(live_reqs.get("req_level") or 0) <= char_lvl)
@@ -1172,8 +1192,9 @@ def _score_live_listing(
         "ilvl": ilvl,
         "corrupted": corrupted,
         "sockets": sockets_n,
+        "socketed_items": socketed_names,
         "account": acc,
-        "summary": " / ".join(highlights[:5]) if highlights else f"iLvl {ilvl}",
+        "summary": " / ".join(highlights[:6]) if highlights else f"iLvl {ilvl}",
     }
 
 
