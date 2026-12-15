@@ -419,7 +419,8 @@ def build_rule_weight_profile(
         sw.update({"life": 1.3, "armour": 0.9, "armour_to_ele": 1.4, "block": 1.1 if has_block else 0.3, "es": 0.05, "evasion": 0.1, "deflect": 0.1})
 
     # --- 2. 伤害体系判定 ---
-    no_phys = any(k in low for k in ("欧罗", "oro's sacrifice", "火之化身", "avatar of fire", "no physical damage", "没有物理伤害"))
+    has_avatar_of_fire = any(k in low for k in ("火之化身", "avatar of fire", "索伏之血", "xoph's blood", "xoph"))
+    no_phys = has_avatar_of_fire or any(k in low for k in ("欧罗", "oro's sacrifice", "no physical damage", "没有物理伤害"))
     is_minion = any(k in low for k in ("召唤", "仆从", "骷髅", "minion", "skeleton", "zombie", "spectre", "幽魂"))
     is_spell = (not is_minion) and any(k in low for k in ("法术", "施法", "法杖", "咒术", "spell", "spark", "comet", "arc", "fireball", "stormweaver", "风暴编织者", "巫妖", "血法师")) and not any(k in low for k in ("近战", "剔骨", "剑", "斧", "锤", "弓", "弩", "eviscerate", "melee", "attack"))
     is_melee = (not is_spell and not is_minion) and any(k in low for k in ("近战", "剔骨", "双手剑", "单手剑", "斧", "锤", "矛", "盾击", "eviscerate", "melee", "sword", "mace", "axe", "oro"))
@@ -456,14 +457,15 @@ def build_rule_weight_profile(
               "crit_chance", "crit_multi", "ignite_mag", "bleed_mag", "poison_mag"):
         sw[k] = 0.0
 
+    _EL_KEY = {"fire": "fire", "cold": "cold", "lightning": "light", "chaos": "chaos", "phys": "phys"}
     if is_minion:
         sw.update({"plus_minion_lv": 2.0, "inc_minion": 1.6, "spirit": 1.9, "accuracy": 0.0})
         sr.update({"helmet": 0.55, "amulet": 0.72, "weapon": 0.85, "shield": 0.40})
         anti_mods.append({"mod": "角色自身点伤 / 攻速 / 命中", "reason": "召唤流不吃角色自身攻击点伤与攻速，全力堆 +召唤等级/精魂/召唤伤"})
     elif is_spell:
         sw.update({"plus_spell_lv": 1.8, "inc_spell": 1.2, "cast_speed": 1.3, "accuracy": 0.0})
-        if primary_elem in ("fire", "cold", "lightning", "chaos", "phys"):
-            sw[f"inc_{primary_elem}"] = 1.3
+        if primary_elem in _EL_KEY:
+            sw[f"inc_{_EL_KEY[primary_elem]}"] = 1.3
         sr.update({"focus": 0.78, "weapon": 0.88, "amulet": 0.72})
         anti_mods.append({"mod": "攻击附加点伤 / 攻击速度 / 命中值", "reason": "法术流派不吃攻击点伤、攻速与命中"})
     else:
@@ -478,12 +480,13 @@ def build_rule_weight_profile(
             sw["plus_melee_lv"] = 1.0
             sw["plus_proj_lv"] = 1.0
         if primary_elem in ("fire", "cold", "lightning"):
-            sw[f"flat_{primary_elem}"] = 1.45
-            sw[f"inc_{primary_elem}"] = 1.25
+            ek = _EL_KEY[primary_elem]
+            sw[f"flat_{ek}"] = 1.45
+            sw[f"inc_{ek}"] = 1.25
             sw["inc_ele_atk"] = 1.35
-            for other in ("fire", "cold", "lightning"):
-                if other != primary_elem:
-                    sw[f"flat_{other}"] = 0.25 if not no_phys else 0.1
+            for other in ("fire", "cold", "light"):
+                if other != ek:
+                    sw[f"flat_{other}"] = 0.40
         elif primary_elem == "phys":
             sw["flat_phys"] = 1.5
             sw["inc_phys"] = 1.3
@@ -493,10 +496,25 @@ def build_rule_weight_profile(
         else:
             sw.update({"flat_fire": 0.8, "flat_cold": 0.8, "flat_light": 0.8, "flat_phys": 0.8, "inc_ele_atk": 1.0})
 
-    if no_phys:
+    if has_avatar_of_fire and not is_minion and not is_spell:
+        # PoE2 火之化身(Avatar of Fire)：75% 伤害转火、不造成非火伤！
+        # -> 火焰点伤 100%(1.45x)，冰/电/物理点伤 75% 转火(1.08x)，但转化前百分比增伤(inc_phys/cold/light)与物理偷取无效(0x)！
+        sw["flat_fire"] = 1.45
+        sw["flat_cold"] = 1.08
+        sw["flat_light"] = 1.08
+        sw["flat_phys"] = 1.08
+        sw["flat_chaos"] = 0.0
+        sw["inc_phys"] = 0.0
+        sw["inc_cold"] = 0.0
+        sw["inc_light"] = 0.0
+        anti_mods.append({
+            "mod": "物理/冰/电百分比增伤 / 物理偷取",
+            "reason": "火之化身下，物理/冰/电【点伤】75%转火有效(1.08×)，但转化前百分比增伤与物理偷取失效",
+        })
+    elif no_phys:
         sw["flat_phys"] = 0.0
         sw["inc_phys"] = 0.0
-        anti_mods.append({"mod": "附加物理伤害 / 物理伤害提高 / 物理偷取", "reason": "欧罗/火之化身体系无物理伤害，物理点伤与物理偷取失效"})
+        anti_mods.append({"mod": "物理伤害提高 / 物理偷取", "reason": "欧罗无物理基础伤，物理百分比增伤与物理偷取失效"})
 
     if uses_crit:
         sw["crit_chance"] = 1.35

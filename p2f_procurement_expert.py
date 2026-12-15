@@ -667,8 +667,8 @@ def _parse_offense_mods(
     acc_val = 0.0
     mana_off = 0.0
 
-    best_flat_tag = ""
-    best_flat_score = -1.0
+    flat_entries: list[tuple[float, str]] = []
+    strong_off_mods = 0
     best_core_tier: int | None = None
     best_lv = 0
     best_spd = 0.0
@@ -708,11 +708,11 @@ def _parse_offense_mods(
                 cur_pts = avg_d * 0.90 * w * tr_mult
                 flat_pts += cur_pts
                 _rec_tier(t_num)
-                if cur_pts >= best_flat_score:
-                    best_flat_score = cur_pts
-                    el_short = {"fire": "火", "cold": "冰", "light": "电", "phys": "物", "chaos": "混"}.get(el_key, "")
-                    t_badge = f"(T{t_num})" if (t_num and t_num <= 5) else (f"(T{t_num}·低T)" if t_num else "")
-                    best_flat_tag = f"附{el_short}{int(float(mf.group(1)))}-{int(float(mf.group(2)))}{t_badge}"
+                if cur_pts >= 9.0:
+                    strong_off_mods += 1
+                el_short = {"fire": "火", "cold": "冰", "light": "电", "phys": "物", "chaos": "混"}.get(el_key, "")
+                t_badge = f"(T{t_num})" if (t_num and t_num <= 5) else (f"(T{t_num}·低T)" if t_num else "")
+                flat_entries.append((cur_pts, f"附{el_short}{int(float(mf.group(1)))}-{int(float(mf.group(2)))}{t_badge}"))
             continue
 
         # 2. +技能等级（按蓝图 plus_melee_lv / plus_spell_lv / plus_proj_lv / plus_minion_lv 赋权）
@@ -860,13 +860,27 @@ def _parse_offense_mods(
             if mmn and "%" not in s:
                 mana_off += float(mmn.group(1) or mmn.group(2)) * tr_mult
 
+    # 多进攻词缀组合协同加分（双/三点伤、点伤+增伤/攻速/技能等级等叠加总 DPS 跃迁！）
+    if best_lv > 0:
+        strong_off_mods += 1
+    if best_spd >= 6:
+        strong_off_mods += 1
+    if total_inc_disp >= 14:
+        strong_off_mods += 1
+    if total_ail_disp >= 12:
+        strong_off_mods += 1
+    if total_crit_disp >= 18:
+        strong_off_mods += 1
+    combo_bonus = 12.0 if strong_off_mods >= 3 else (6.0 if strong_off_mods == 2 else 0.0)
+
     off_score = (
         min(40.0, lv_pts)
-        + min(42.0, flat_pts)
-        + min(28.0, inc_pts)
-        + min(22.0, spd_pts)
+        + min(74.0, flat_pts)
+        + min(30.0, inc_pts)
+        + min(24.0, spd_pts)
         + min(16.0, ail_pts)
         + min(26.0, crit_pts)
+        + combo_bonus
         + min(22.0, spirit_val * 0.42 * float(sw.get("spirit", 0.7)))
         + min(14.0, mana_kill * 0.45 * float(sw.get("mana_on_kill", 0.4)))
         + min(12.0, acc_val * 0.025 * float(sw.get("accuracy", 0.3)))
@@ -877,8 +891,12 @@ def _parse_offense_mods(
     tags: list[str] = []
     if best_lv > 0:
         tags.append(f"+{best_lv}技能")
-    if best_flat_tag:
-        tags.append(best_flat_tag)
+    if flat_entries:
+        flat_entries.sort(key=lambda x: -x[0])
+        if len(flat_entries) >= 2 and flat_entries[1][0] >= 8.0:
+            tags.append(f"{flat_entries[0][1]}+{flat_entries[1][1]}")
+        else:
+            tags.append(flat_entries[0][1])
     if best_spd >= 5:
         tags.append(f"+{int(round(best_spd))}%{best_spd_kind}")
     if total_inc_disp >= 12:
@@ -2060,6 +2078,55 @@ def run_optimize_budget_purchase(
                                 po["tier_tag"] = "🔥 高T精选"
                                 po["price_source"] = f"高T实盘({hi_info.get('total', 0)}条)"
                                 new_opts.append(po)
+
+                # 戒指专属「多进攻词缀组合 (count >= 2/3)」补采：直接用国服 Trade2 原生 count 搜双点伤/三进攻词缀高伤戒指！
+                if is_ring_slot and budget_ex >= 40.0:
+                    combo_pool: list[dict[str, Any]] = []
+                    _COMBO_SPECS = [
+                        ("flat_fire", "攻击附加 # 到 # 基础火焰伤害", 19.0),
+                        ("flat_cold", "攻击附加 # 到 # 基础冰霜伤害", 19.0),
+                        ("flat_light", "攻击附加 # 到 # 基础闪电伤害", 19.0),
+                        ("flat_phys", "攻击附加 # 到 # 基础物理伤害", 14.0),
+                        ("inc_fire", "火焰伤害提高 #%", 24.0),
+                        ("inc_cold", "冰霜伤害提高 #%", 24.0),
+                        ("inc_light", "闪电伤害提高 #%", 24.0),
+                        ("inc_ele_atk", "攻击技能的元素伤害提高 #%", 24.0),
+                    ]
+                    seen_cids: set[str] = set()
+                    for ck, ctpl, cmin in _COMBO_SPECS:
+                        if float(sw_hi.get(ck, 0.0)) >= 0.85:
+                            csid = smap.get(sl._norm_stat(ctpl)) or ""
+                            if not csid:
+                                csid, _ = sl._match_stat_id_and_val(ctpl.replace("#", "20"), smap, 1.0)
+                            if csid and csid not in seen_cids:
+                                seen_cids.add(csid)
+                                combo_pool.append({"id": csid, "value": {"min": cmin}})
+                    if len(combo_pool) >= 2:
+                        # 预算 >= 200E 时优先试探 count>=3（双点伤+增伤 / 三点伤），无货或超预算再退回 count>=2
+                        want_cnts = ([3, 2] if (budget_ex >= 200.0 and len(combo_pool) >= 3) else [2])
+                        for _cn in want_cnts:
+                            cb_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+                            cb_payload["query"]["stats"] = [{"type": "count", "value": {"min": _cn}, "filters": combo_pool}]
+                            time.sleep(0.95)
+                            cb_info = _fetch_and_pareto_prune(
+                                cb_payload, entry, base_url, league, cookie, div_rate,
+                                rates=currency_rates,
+                                offense_profile=offense_profile,
+                                req_mods=req_mods,
+                                char_lvl=char_lvl,
+                                enforce_wearable_now=enforce_wearable_now,
+                            )
+                            cb_added = 0
+                            for po in (cb_info.get("pareto") or [])[:2]:
+                                if float(po["price_ex"]) <= budget_ex * 0.75:
+                                    tag_lbl = "🔥 三词缀高伤" if _cn >= 3 else "🔥 双词缀高伤"
+                                    po["name"] = f"{resolved_name}·{tag_lbl.split(' ')[1]}"
+                                    po["tier_tag"] = tag_lbl
+                                    po["price_source"] = f"组合实盘({cb_info.get('total', 0)}条)"
+                                    new_opts.append(po)
+                                    cb_added += 1
+                            if cb_added > 0:
+                                break
 
             # 买成品 vs P2V 自己做装对比（针对稀有装）
             craft_ex = _estimate_p2v_craft_cost_ex(entry, div_rate)
