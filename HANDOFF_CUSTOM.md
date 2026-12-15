@@ -83,7 +83,8 @@ P2V 侧：`currency_rates.py`（国服 `poecurrency.top` 汇率与 518+ 材料�
 
 ### 3.4 天赋树
 - `plan_passive_tree_for_budget`：按预算限点规划；升华点若 LLM 少传目标会**自动补满到 `asc_budget`（8/8）**；免费子选项（Artefacts / Weapon Mastery / Warband）不计点。
-- `attr_choices`：每个 `+5` 能力小点标注力量/敏捷/智慧。来源优先级：PoB2 XML `AttributeOverride` > 国服 `skill_overrides` > 按目标 BD 比例补齐（`_fill_attr_choices_for_plan`），实测三套树 `缺失 0`。前端注入脚本在 `syncImportedPassiveTree` 的 3c 段改写节点名与词条。
+- `attr_choices`：每个 `+5` 能力小点标注力量/敏捷/智慧。来源优先级：PoB2 XML `AttributeOverride` > 国服 `skill_overrides` > 按目标 BD 比例补齐（`_fill_attr_choices_for_plan`）。`get_saved_tree_sync_payload` 为 `ai_plan` / `target` / `mine` 三套树统一补齐，实测 `缺失 0`。
+- 前端注入脚本用 `applyAttrChoicesOverlay` / `applyAscChoicesOverlay` 改写节点名与词条；`applyClassSwitchableOverridesForCurrentTree` 的 40ms 职业覆盖重置回调末尾必须重新叠加这两类覆盖，否则 `+5 力量/敏捷/智慧` 会被还原成 `Attribute(能力)` / `任何能力值+5`（2026-12-15 修复）。以后新增其他非职业节点覆盖时，也要在该回调末尾重放。
 
 ---
 

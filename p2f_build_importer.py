@@ -2569,7 +2569,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
     if ai_plan is not None and not ai_plan.get("asc_choices") and ai_plan.get("node_ids"):
         ai_plan["asc_choices"] = _extract_asc_choices(ai_plan["node_ids"])
 
-    # 为 target / ai_plan 自动补齐每个 +5 能力小点所选属性（力量/敏捷/智慧）
+    # 为 target / ai_plan / mine 自动补齐每个 +5 能力小点所选属性（力量/敏捷/智慧），任何视图都不再残留「任何能力值」
     pob_attr_map: dict[str, str] = {}
     dbg_xml_p = base_dir / "last_pob_debug.xml"
     if dbg_xml_p.exists():
@@ -2578,17 +2578,26 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
         except Exception:
             pass
     mine_attr_map = dict((mine or {}).get("attr_choices") or {})
-    if target is not None and pob_attr_map:
-        t_ids = {str(x) for x in (target.get("node_ids") or [])}
-        target["attr_choices"] = {k: v for k, v in pob_attr_map.items() if k in t_ids}
+    g_nodes = (_load_local_passive_graph() or {}).get("nodes") or {}
+    if target is not None and target.get("node_ids"):
+        t_ids = [str(x) for x in (target.get("node_ids") or [])]
+        t_filled = _fill_attr_choices_for_plan(t_ids, g_nodes, pob_attr_map, mine_attr_map)
+        t_filled.update({k: v for k, v in (target.get("attr_choices") or {}).items() if v in ("str", "dex", "int")})
+        if t_filled:
+            target["attr_choices"] = t_filled
     if ai_plan is not None and ai_plan.get("node_ids"):
         a_ids = [str(x) for x in (ai_plan.get("node_ids") or [])]
-        g_nodes = (_load_local_passive_graph() or {}).get("nodes") or {}
         filled = _fill_attr_choices_for_plan(a_ids, g_nodes, pob_attr_map, mine_attr_map)
         merged_a = dict(filled)
         merged_a.update({k: v for k, v in (ai_plan.get("attr_choices") or {}).items() if v in ("str", "dex", "int")})
         if merged_a:
             ai_plan["attr_choices"] = merged_a
+    if mine is not None and mine.get("node_ids"):
+        m_ids = [str(x) for x in (mine.get("node_ids") or [])]
+        m_filled = _fill_attr_choices_for_plan(m_ids, g_nodes, mine_attr_map, pob_attr_map)
+        m_filled.update({k: v for k, v in (mine.get("attr_choices") or {}).items() if v in ("str", "dex", "int")})
+        if m_filled:
+            mine["attr_choices"] = m_filled
 
     for obj in (ai_plan, target, mine):
         if isinstance(obj, dict):
@@ -2650,12 +2659,53 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     return h === n || h.includes(n) || n.includes(h);
   }
 
+  function captureTreeNodeOrig(id) {
+    window.__P2F_ORIG_NODE_PROPS = window.__P2F_ORIG_NODE_PROPS || {};
+    const key = String(id);
+    const nd = TREE.nodes[key];
+    if (!nd) return null;
+    if (!window.__P2F_ORIG_NODE_PROPS[key]) {
+      window.__P2F_ORIG_NODE_PROPS[key] = { n: nd.n, s: Array.isArray(nd.s) ? [...nd.s] : [] };
+    }
+    return nd;
+  }
+
+  function applyAscChoicesOverlay(ascChoices) {
+    for (const ch of (Array.isArray(ascChoices) ? ascChoices : [])) {
+      const pid = String(ch.parent_id || "");
+      const pnd = captureTreeNodeOrig(pid);
+      if (!pnd) continue;
+      const origN = window.__P2F_ORIG_NODE_PROPS[pid].n;
+      pnd.n = `${origN} → [已选: ${ch.choice}]`;
+      pnd.s = Array.isArray(ch.stats) && ch.stats.length ? [...ch.stats] : [`已选分支：${ch.choice}`];
+    }
+  }
+
+  function applyAttrChoicesOverlay(attrChoices) {
+    const attrCnMap = { str: "力量", dex: "敏捷", int: "智慧" };
+    for (const [rawId, rawKey] of Object.entries(attrChoices || {})) {
+      const aid = String(rawId);
+      const acn = attrCnMap[String(rawKey || "").toLowerCase()];
+      const and = TREE.nodes[aid];
+      if (!and || !acn) continue;
+      captureTreeNodeOrig(aid);
+      and.n = `+5 ${acn}（能力小点）`;
+      and.s = [`+5 ${acn}`];
+    }
+  }
+
   async function syncImportedPassiveTree(ts, openTreeTab) {
     try {
       if (!ts || !Array.isArray(ts.node_ids) || !ts.node_ids.length) return false;
       if (typeof ensureTreeLoaded !== "function" || typeof TREE === "undefined") return false;
       if (openTreeTab && typeof switchLeftTab === "function") switchLeftTab("tree");
       await ensureTreeLoaded();
+
+      // 保存本次同步的多选分支 / +5 能力小点覆盖，供职业切换覆盖重置后重新叠加。
+      const ascChoices = Array.isArray(ts.asc_choices) ? ts.asc_choices : [];
+      const attrChoices = (ts.attr_choices && typeof ts.attr_choices === "object") ? ts.attr_choices : {};
+      window.__P2F_LAST_ASC_CHOICES = ascChoices;
+      window.__P2F_ATTR_CHOICES = attrChoices;
 
       // 1. 清除残留的旧 AI 局部路线与预览线，彻底杜绝新旧路线叠成乱线三角！
       if (typeof clearTreeAiPath === "function") {
@@ -2736,31 +2786,9 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
         }
       }
       // 3b. 升华多选分支覆盖（如 成长岁月→角斗士、防御架势→丰饶）
-      const ascChoices = Array.isArray(ts.asc_choices) ? ts.asc_choices : [];
-      for (const ch of ascChoices) {
-        const pid = String(ch.parent_id || "");
-        const pnd = TREE.nodes[pid];
-        if (!pnd) continue;
-        if (!window.__P2F_ORIG_NODE_PROPS[pid]) {
-          window.__P2F_ORIG_NODE_PROPS[pid] = { n: pnd.n, s: Array.isArray(pnd.s) ? [...pnd.s] : [] };
-        }
-        const origN = window.__P2F_ORIG_NODE_PROPS[pid].n;
-        pnd.n = `${origN} → [已选: ${ch.choice}]`;
-        pnd.s = Array.isArray(ch.stats) && ch.stats.length ? [...ch.stats] : [`已选分支：${ch.choice}`];
-      }
+      applyAscChoicesOverlay(ascChoices);
       // 3c. +5 过路能力小点具体选择覆盖（力量 / 敏捷 / 智慧，同时更新鼠标悬停提示与右侧已激活加成汇总！）
-      const attrChoices = (ts.attr_choices && typeof ts.attr_choices === "object") ? ts.attr_choices : {};
-      const attrCnMap = { str: "力量", dex: "敏捷", int: "智慧" };
-      for (const [aid, ak] of Object.entries(attrChoices)) {
-        const and = TREE.nodes[String(aid)];
-        const acn = attrCnMap[String(ak || "").toLowerCase()];
-        if (!and || !acn) continue;
-        if (!window.__P2F_ORIG_NODE_PROPS[aid]) {
-          window.__P2F_ORIG_NODE_PROPS[aid] = { n: and.n, s: Array.isArray(and.s) ? [...and.s] : [] };
-        }
-        and.n = `+5 ${acn}（能力小点）`;
-        and.s = [`+5 ${acn}`];
-      }
+      applyAttrChoicesOverlay(attrChoices);
 
       let mainAdded = 0, ascAdded = 0;
       const anointCandidates = [];
@@ -2957,6 +2985,10 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
         cnd.n = cv.name;
         if (Array.isArray(cv.stats) && cv.stats.length) cnd.s = [...cv.stats];
       }
+      // 职业切换覆盖重置会把所有非职业覆盖节点还原为原始「Attribute(能力)」，
+      // 必须在 40ms 回调结束后重新叠加多选分支与 +5 力量/敏捷/智慧，否则悬停提示和右侧汇总会退回「任何能力值」。
+      applyAscChoicesOverlay(window.__P2F_LAST_ASC_CHOICES || []);
+      applyAttrChoicesOverlay(window.__P2F_ATTR_CHOICES || {});
       if (typeof renderTreeSide === "function") renderTreeSide();
       if (typeof requestTreeRender === "function") requestTreeRender();
     } catch (e) {}
