@@ -428,6 +428,12 @@ def _extract_defensive_properties(item_obj: dict[str, Any]) -> dict[str, float]:
     return out
 
 
+def _live_item_label(cand: dict[str, Any], fallback: str, suffix: str = "") -> str:
+    """实盘候选显示名：优先使用交易行实际挂单的底材/稀有名，避免把目标配装名当成已选在售件。"""
+    base = str(cand.get("live_display_name") or "").strip() or str(fallback or "").strip()
+    return f"{base}·{suffix}" if (base and suffix) else base
+
+
 def _parse_charm_slots(mod_texts: list[str], item_obj: dict[str, Any] | None = None) -> int:
     """解析腰带本体（物品自身）的咒符/护符栏位数（同时读 properties 与 implicit/explicit 词缀；1~4 槽，默认 1）。"""
     found: list[int] = []
@@ -977,6 +983,19 @@ def _score_live_listing(
         return None
 
     acc = str((listing.get("account") or {}).get("name") or "")
+    live_item_name = _strip_cn_markup(item.get("name") or "")
+    live_base = _strip_cn_markup(item.get("baseType") or "")
+    live_type_line = _strip_cn_markup(item.get("typeLine") or "")
+    live_rarity = str(item.get("rarity") or "").lower()
+    if live_rarity == "rare":
+        live_display = (
+            f"{live_base}「{live_item_name}」"
+            if (live_base and live_item_name and live_base != live_item_name)
+            else (live_base or live_item_name or live_type_line)
+        )
+    else:
+        live_display = live_item_name or live_base or live_type_line
+    listing_id = str(row.get("id") or item.get("id") or "").strip()
     ilvl = int(item.get("ilvl") or 0)
     corrupted = bool(item.get("corrupted"))
     sockets_n = len(item.get("sockets") or [])
@@ -1003,7 +1022,6 @@ def _score_live_listing(
     live_reqs = _extract_live_item_requirements(item, entry, req_mods)
     req_tag = _format_req_tag(live_reqs, char_lvl=char_lvl)
     parsed_st = sl._parse_mods_res_and_attrs(mod_texts)
-    res_total = parsed_st["fire"] + parsed_st["cold"] + parsed_st["light"] + parsed_st["chaos"] * 1.5
     attr_total = parsed_st["str"] + parsed_st["dex"] + parsed_st["int"]
 
     life_val = 0.0
@@ -1168,8 +1186,13 @@ def _score_live_listing(
             def_tags.append(f"+{int(round(mana_val))}魔力")
         if life_val >= 40 and float(sw.get("life", 1.0)) >= 0.3:
             def_tags.append(f"+{int(round(life_val))}命")
-        if res_total >= 20:
-            def_tags.append(f"{int(round(res_total))}%总抗")
+        res_parts: list[str] = []
+        for _rk, _rcn in (("fire", "火抗"), ("cold", "冰抗"), ("light", "电抗"), ("chaos", "混抗")):
+            _rv = float(parsed_st.get(_rk) or 0.0)
+            if _rv >= 1.0:
+                res_parts.append(f"{_rcn}+{int(round(_rv))}%")
+        if res_parts:
+            def_tags.append("/".join(res_parts[:4]))
         if armour_to_ele >= 15 and float(sw.get("armour_to_ele", 0.6)) >= 0.3:
             def_tags.append(f"{int(round(armour_to_ele))}%护甲转元素")
         if attr_total >= 15:
@@ -1234,6 +1257,10 @@ def _score_live_listing(
         "sockets": sockets_n,
         "socketed_items": socketed_names,
         "account": acc,
+        "listing_id": listing_id,
+        "live_item_name": live_item_name,
+        "live_base_type": live_base,
+        "live_display_name": live_display,
         "summary": " / ".join(highlights[:6]) if highlights else f"iLvl {ilvl}",
     }
 
@@ -1649,7 +1676,7 @@ def _make_transitional_rare_option(
                 within = [x for x in pareto if float(x["price_ex"]) <= slot_budget_cap]
                 chosen = dict(within[-1] if within else pareto[0])
                 chosen["tier_tag"] = tier_label
-                chosen["name"] = f"过渡稀有{slot}（替代高价 {entry.get('name')}）"
+                chosen["name"] = _live_item_label(chosen, f"过渡稀有{slot}", "过渡替代")
                 chosen["price_source"] = tl.get("price_source") or "实时市集"
                 chosen["is_keep"] = False
                 chosen["is_transitional"] = True
@@ -1943,7 +1970,67 @@ def _solve_mckp_dp(
             break
         chosen_idxs[best_swap[0]] = best_swap[1]
 
-    return chosen_idxs, round(_total_spent(chosen_idxs), 1), round(max(0.0, best_u), 1)
+    # 跨槽位去重：左/右戒可能共享同一条 broad combo 查询，DP 会把同一挂单选两次；同一挂单不能买两次。
+    # 保留先出现的槽位，后续冲突槽位改选同预算内、未被其他槽位占用的最高收益候选；没有合适替代则保留现穿。
+    def _cand_listing_id(cand: dict[str, Any]) -> str:
+        if not isinstance(cand, dict) or cand.get("is_keep"):
+            return ""
+        return str(cand.get("listing_id") or "").strip()
+
+    for _dedup_round in range(n_slots):
+        used: dict[str, int] = {}
+        dup_id = ""
+        for k, j in enumerate(chosen_idxs):
+            lid = _cand_listing_id(slot_bundles[k]["options"][j])
+            if not lid:
+                continue
+            if lid in used:
+                dup_id = lid
+                break
+            used[lid] = k
+        if not dup_id:
+            break
+        keep_slot = used[dup_id]
+        cur_total = _total_spent(chosen_idxs)
+        changed = False
+        for k in range(keep_slot + 1, n_slots):
+            cur_j = chosen_idxs[k]
+            cur_cand = slot_bundles[k]["options"][cur_j]
+            if _cand_listing_id(cur_cand) != dup_id:
+                continue
+            occupied = {
+                _cand_listing_id(slot_bundles[kk]["options"][chosen_idxs[kk]])
+                for kk in range(n_slots) if kk != k
+            }
+            occupied.discard("")
+            old_p = float(cur_cand["price_ex"])
+            best_j = 0
+            best_u = 0.0
+            for alt_j, alt in enumerate(slot_bundles[k]["options"]):
+                if alt_j == cur_j:
+                    continue
+                alt_lid = _cand_listing_id(alt)
+                if alt_lid and alt_lid in occupied:
+                    continue
+                alt_p = float(alt["price_ex"])
+                if cur_total - old_p + alt_p > budget_ex + 1e-6:
+                    continue
+                alt_u = _cand_utility(slot_bundles[k], alt)
+                if alt_u > best_u + 1e-9:
+                    best_u = alt_u
+                    best_j = alt_j
+            chosen_idxs[k] = best_j
+            cur_total = _total_spent(chosen_idxs)
+            changed = True
+        if not changed:
+            break
+
+    final_spent = round(_total_spent(chosen_idxs), 1)
+    final_u = sum(
+        _cand_utility(slot_bundles[k], slot_bundles[k]["options"][j])
+        for k, j in enumerate(chosen_idxs)
+    )
+    return chosen_idxs, final_spent, round(max(0.0, final_u), 1)
 
 
 def _cn_mods_to_pob_lines(mod_texts: list[str]) -> list[str]:
@@ -2533,7 +2620,7 @@ def run_optimize_budget_purchase(
                 live_queried += 1
                 for po in live_info["pareto"][:2]:
                     if float(po["price_ex"]) <= budget_ex * 0.90:
-                        po["name"] = f"{resolved_name}·高Roll升级"
+                        po["name"] = _live_item_label(po, resolved_name, "高Roll升级")
                         po["tier_tag"] = "👑 同款暗金升级"
                         po["price_source"] = f"升级实盘({live_info.get('total', 0)}条)"
                         new_opts.append(po)
@@ -2550,7 +2637,7 @@ def run_optimize_budget_purchase(
             if live_info.get("pareto"):
                 live_queried += 1
                 for po in live_info["pareto"]:
-                    po["name"] = resolved_name
+                    po["name"] = _live_item_label(po, resolved_name)
                     po["price_source"] = live_info.get("price_source") or "实时市集"
                     new_opts.append(po)
                 if len(live_info["pareto"]) >= 2:
@@ -2632,7 +2719,7 @@ def run_optimize_budget_purchase(
                             rel_pareto = rel_info.get("pareto") or []
                             if rel_pareto and float(rel_pareto[0]["price_ex"]) <= budget_ex * 0.65:
                                 for po in rel_pareto[:2]:
-                                    po["name"] = f"{resolved_name}·降级过渡"
+                                    po["name"] = _live_item_label(po, resolved_name, "降级过渡")
                                     po["tier_tag"] = "🔄 降级过渡"
                                     po["is_transitional"] = True
                                     po["price_source"] = f"降级实盘({rel_info.get('total', 0)}条)"
@@ -2714,8 +2801,9 @@ def run_optimize_budget_purchase(
                         hi_pareto = hi_info.get("pareto") or []
                         for po in hi_pareto[:2]:
                             if float(po["price_ex"]) <= budget_ex * 0.90:
-                                po["name"] = resolved_name
-                                po["tier_tag"] = "👑 顶配极品" if float(po["price_ex"]) >= budget_ex * 0.45 else "🔥 高T精选"
+                                _hi_tag = "👑 顶配极品" if float(po["price_ex"]) >= budget_ex * 0.45 else "🔥 高T精选"
+                                po["name"] = _live_item_label(po, resolved_name, _hi_tag.split(" ")[1])
+                                po["tier_tag"] = _hi_tag
                                 po["price_source"] = f"高T实盘({hi_info.get('total', 0)}条)"
                                 new_opts.append(po)
 
@@ -2936,7 +3024,7 @@ def run_optimize_budget_purchase(
                                         if is_off_cb
                                         else ("🛡️ 多词缀高防" if _cn >= 3 else "🛡️ 双防精选")
                                     )
-                                po["name"] = f"{resolved_name}·{tag_lbl.split(' ')[1]}"
+                                po["name"] = _live_item_label(po, resolved_name, tag_lbl.split(" ")[1])
                                 po["tier_tag"] = tag_lbl
                                 po["price_source"] = f"组合实盘({cb_info.get('total', 0)}条)"
                                 new_opts.append(po)
@@ -2980,7 +3068,7 @@ def run_optimize_budget_purchase(
                         )
                         for po in (apex_info.get("pareto") or [])[:2]:
                             if float(po["price_ex"]) <= budget_ex * 0.90:
-                                po["name"] = f"{resolved_name}·顶配极品"
+                                po["name"] = _live_item_label(po, resolved_name, "顶配极品")
                                 po["tier_tag"] = "👑 顶配极品"
                                 po["price_source"] = f"顶配实盘({apex_info.get('total', 0)}条)"
                                 new_opts.append(po)
@@ -3179,6 +3267,13 @@ def run_optimize_budget_purchase(
             f"| 保留 | {r['slot']} | {pk['summary']} | 现穿 | {status} | 0 | 0 E | [🛒 查看市集]({r['trade_url']}) |"
         )
 
+    if any(str((r.get("picked") or {}).get("live_display_name") or "").strip() for r in buy_rows):
+        md_lines.append("")
+        md_lines.append(
+            "> 注：实盘装备名称/底材/词缀均按实际挂单展示（如 `珠玉戒指「颅祭 灵指」`）；"
+            "若与目标配装名不同，以实际挂单为准，并在方案说明中明确标注差异。"
+        )
+
     if keep_rows:
         md_lines.append("")
         md_lines.append(f"### 🛡️ 本次保留现穿 / 暂缓购买部位（共 {len(keep_rows)} 项，0 E）")
@@ -3348,7 +3443,8 @@ def install_into_p2f() -> None:
                     "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
                     "3. **三层配装与槽位分工铁律**：① 生存承载槽（头/胸/鞋/腰/盾）主扛满三抗 + 生命 + 护甲转元素；② 进攻主力槽（武器/手套/戒指/项链/箭袋）在满足基础生存后必须优先放 **BD 匹配的高伤害词缀**（如火焰近战放 `+2近战技能等级`、`攻击附加基础火焰伤害`、`攻击速度提高`、`火焰/攻击元素增伤`），严禁把所有戒指/手套都搜成纯抗性砖头；③ 严禁为非暴击流买暴击词缀，严禁为欧罗/火之化身买物理点伤或物理偷取！\n"
                     "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
-                    "5. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🛒 前往采购](https://...)` 链接**，严禁删改或截断 URL！\n"
+                    "5. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接**，严禁删改或截断 URL！"
+                    "**实盘稀有装实际挂单的底材/名称/词缀必须以工具返回为准（如 `珠玉戒指「颅祭 灵指」`）；目标配装里的理想名称（如 `棱镜戒指…`）只是需求描述，严禁把它当成在售件名称；实际与目标明显不符时必须如实点明差异。**\n"
                     "6. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱伤害分或 Roll 跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 逐件穿戴门槛有无超标及下一步攒钱最先升哪一件。\n"
                     "7. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
                     f"{logic_block}"
@@ -3357,6 +3453,33 @@ def install_into_p2f() -> None:
 
         wrapped_bep._p2f_proc_wrapped = True  # type: ignore[attr-defined]
         multi_agent.build_expert_prompt = wrapped_bep
+
+    # 3b. 包装主控汇总器：实盘稀有装必须使用实际挂单名称，禁止把目标配装名当成在售件。
+    if hasattr(multi_agent, "synthesize_reports") and not getattr(multi_agent.synthesize_reports, "_p2f_proc_synth_wrapped", False):
+        orig_synth = multi_agent.synthesize_reports
+
+        def wrapped_synth(user_messages, expert_results, base_url, api_key, model, concise=True):
+            try:
+                has_shop = any(
+                    ("采购" in str(r.get("label") or "")) or ("精准直达" in str(r.get("reply") or ""))
+                    for r in (expert_results or [])
+                )
+                if has_shop and user_messages:
+                    msgs = list(user_messages)
+                    last = dict(msgs[-1])
+                    last["content"] = str(last.get("content") or "") + (
+                        "\n\n【采购清单校对规则】实盘稀有装必须使用采购报告中工具返回的实际挂单底材/稀有名与实际词缀"
+                        "（例如 `珠玉戒指「颅祭 灵指」`），不得把目标配装里的理想名称（例如 `棱镜戒指`）当作实际在售件；"
+                        "实际挂单与目标需求明显不符时必须明确说明差异，不得冒充。"
+                    )
+                    msgs[-1] = last
+                    return orig_synth(msgs, expert_results, base_url, api_key, model, concise=concise)
+            except Exception:
+                pass
+            return orig_synth(user_messages, expert_results, base_url, api_key, model, concise=concise)
+
+        wrapped_synth._p2f_proc_synth_wrapped = True  # type: ignore[attr-defined]
+        multi_agent.synthesize_reports = wrapped_synth
 
     # 4. 包装 local_route_query & run_multi_agent：
     #    - 自动模式：纯采购/预算问题直达第 5 专家；综合 BD+采购并发拉入第 5 专家；
