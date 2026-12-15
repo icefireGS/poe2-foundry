@@ -329,7 +329,24 @@ def _load_vault_config() -> dict[str, Any]:
     return {}
 
 
-def _load_intel_economy() -> dict[str, Any]:
+def _load_intel_economy(auto_refresh: bool = True, max_age_sec: int = 1800) -> dict[str, Any]:
+    """
+    读取国服通货实时汇率：默认采购前自动检查 30 分钟保鲜期，
+    超过 30 分钟则通过 P2V 的 currency_rates 模块 0.3s 同步 poecurrency.top 国服 1.0 真实盘口并落盘共享；
+    远程不可达时自动回退至本地缓存。
+    """
+    if auto_refresh:
+        try:
+            if str(P2V_ROOT) not in sys.path:
+                sys.path.insert(0, str(P2V_ROOT))
+            import currency_rates as _cr
+            res = _cr.sync_cn_currency_rates(max_age_sec=max_age_sec, force=False, save=True)
+            eco = res.get("economy")
+            if isinstance(eco, dict) and eco.get("divine_to_exalted"):
+                return eco
+        except Exception:
+            pass
+
     p = P2V_ROOT / "market_intelligence.json"
     if p.exists():
         try:
@@ -337,7 +354,37 @@ def _load_intel_economy() -> dict[str, Any]:
             return d.get("economy") or {"divine_to_exalted": 120.0}
         except Exception:
             pass
-    return {"divine_to_exalted": 120.0}
+    return {"divine_to_exalted": 120.0, "chaos_to_exalted": 2.0, "annul_to_exalted": 15.0, "vaal_to_exalted": 1.5}
+
+
+def _build_currency_rates(eco: dict[str, Any] | None) -> dict[str, float]:
+    try:
+        if str(P2V_ROOT) not in sys.path:
+            sys.path.insert(0, str(P2V_ROOT))
+        import currency_rates as _cr
+        return _cr.build_trade_currency_map(eco)
+    except Exception:
+        e = eco or {}
+        div_r = float(e.get("divine_to_exalted") or 120.0)
+        return {
+            "exalted": 1.0,
+            "divine": div_r,
+            "chaos": float(e.get("chaos_to_exalted") or 2.0),
+            "vaal": float(e.get("vaal_to_exalted") or 1.5),
+            "annul": float(e.get("annul_to_exalted") or 15.0),
+            "regal": float(e.get("regal_to_exalted") or 0.35),
+        }
+
+
+def _format_rate_badge(eco: dict[str, Any] | None) -> str:
+    try:
+        if str(P2V_ROOT) not in sys.path:
+            sys.path.insert(0, str(P2V_ROOT))
+        import currency_rates as _cr
+        return _cr.format_rate_badge(eco)
+    except Exception:
+        div_r = float((eco or {}).get("divine_to_exalted") or 120.0)
+        return f"`1D = {div_r:g}E`"
 
 
 def _get_p2v_scorer() -> Any:
@@ -604,6 +651,7 @@ def _live_cn_price_and_short_url(
     league: str,
     cookie: str,
     div_rate: float,
+    rates: dict[str, float] | None = None,
 ) -> dict[str, Any] | None:
     if not cookie or "在这里填入" in cookie:
         return None
@@ -645,7 +693,7 @@ def _live_cn_price_and_short_url(
         )
         with op.open(f_req, timeout=14) as fr:
             fdata = json.loads(fr.read().decode("utf-8", errors="replace"))
-        rates = {"exalted": 1.0, "divine": div_rate, "chaos": 2.0, "vaal": 1.5, "annul": 15.0}
+        rates = rates or {"exalted": 1.0, "divine": div_rate, "chaos": 2.0, "vaal": 1.5, "annul": 15.0}
         prices: list[float] = []
         for row in fdata.get("result") or []:
             p = ((row.get("listing") or {}).get("price") or {})
@@ -1139,7 +1187,10 @@ def run_generate_build_shopping_list(
     cookie = str(poe_cn.get("cookie") or "").strip()
     if "在这里填入" in cookie:
         cookie = ""
-    div_rate = float(_load_intel_economy().get("divine_to_exalted") or 120.0)
+    eco = _load_intel_economy(auto_refresh=True, max_age_sec=1800)
+    div_rate = float(eco.get("divine_to_exalted") or 120.0)
+    currency_rates = _build_currency_rates(eco)
+    rate_badge = _format_rate_badge(eco)
 
     target_items = list(items or [])
     if not target_items and use_latest_build:
@@ -1184,7 +1235,7 @@ def run_generate_build_shopping_list(
         market_total = None
 
         if live_search and cookie:
-            live = _live_cn_price_and_short_url(payload, base_url, league, cookie, div_rate)
+            live = _live_cn_price_and_short_url(payload, base_url, league, cookie, div_rate, rates=currency_rates)
             if live:
                 final_url = live["url"]
                 market_total = live.get("total")
@@ -1263,7 +1314,7 @@ def run_generate_build_shopping_list(
     tier_cn = {"starter": "开荒性价比", "mid": "中配进阶", "endgame": "毕业顶配"}.get(budget_tier, budget_tier)
     md_lines = [
         f"### 🛒 {build_name or '目标构筑'} · 国服 1.0 市集购物清单（{tier_cn}档）",
-        f"- **赛季**：`{league}` | **参考汇率**：`1 D ≈ {int(round(div_rate))} E` | **价格来源**："
+        f"- **赛季**：`{league}` | **国服实时汇率**：{rate_badge} | **价格来源**："
         + (f"国服实时市集 ({live_count}/{len(rows)} 件) + P2V 模型补齐" if live_count > 0 else "P2V 行情模型离线预估（在 P2V 填入国服 Cookie 后可自动切实时市集价）"),
         f"- **全套预估造价**：**{_fmt_price(total_all_ex, div_rate)}** ｜ **扣除身上已有后还需追加**：**{_fmt_price(total_needed_ex, div_rate)}**",
         "",

@@ -121,8 +121,8 @@ def _strip_cn_markup(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def parse_budget_to_ex(budget_str: str, div_rate: float) -> tuple[float, str]:
-    """解析 '3D' / '250E' / '1.5神圣' / '300崇高' 为崇高石 (E) 数值。"""
+def parse_budget_to_ex(budget_str: str, div_rate: float, chaos_rate: float = 2.0) -> tuple[float, str]:
+    """解析 '3D' / '250E' / '1.5神圣' / '300崇高' / '100C' 为崇高石 (E) 数值。"""
     s = str(budget_str or "").strip()
     if not s:
         return 300.0, "300 E"
@@ -135,7 +135,7 @@ def parse_budget_to_ex(budget_str: str, div_rate: float) -> tuple[float, str]:
     if m_e:
         total += float(m_e.group(1))
     if m_c:
-        total += float(m_c.group(1)) * 2.0
+        total += float(m_c.group(1)) * chaos_rate
     if total <= 0:
         m_num = re.search(r"(\d+(?:\.\d+)?)", s)
         if m_num:
@@ -357,6 +357,7 @@ def _fetch_and_pareto_prune(
     league: str,
     cookie: str,
     div_rate: float,
+    rates: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """拉取国服前 10 条真实挂单，执行防钓鱼过滤 + 帕累托前沿剪枝，提炼 地板 / 甜点性价比 / 高Roll 档位。"""
     direct_url = sl._make_direct_trade_url(base_url, league, payload)
@@ -402,7 +403,7 @@ def _fetch_and_pareto_prune(
         with op.open(f_req, timeout=14) as fr:
             fdata = json.loads(fr.read().decode("utf-8", errors="replace"))
 
-        rates = {"exalted": 1.0, "divine": div_rate, "chaos": 2.0, "vaal": 1.5, "annul": 15.0}
+        rates = rates or {"exalted": 1.0, "divine": div_rate, "chaos": 2.0, "vaal": 1.5, "annul": 15.0}
         scored: list[dict[str, Any]] = []
         for row in fdata.get("result") or []:
             one = _score_live_listing(row, entry, div_rate, rates)
@@ -687,9 +688,11 @@ def run_optimize_budget_purchase(
     base_url = str(poe_cn.get("base_url") or "https://poe.game.qq.com").rstrip("/")
     league = str(poe_cn.get("league") or "瓦尔克拉斯征服者")
     cookie = str(poe_cn.get("cookie") or "").strip()
-    eco = sl._load_intel_economy()
+    eco = sl._load_intel_economy(auto_refresh=True, max_age_sec=1800)
     div_rate = float(eco.get("divine_to_exalted") or 120.0)
-    budget_ex, budget_disp = parse_budget_to_ex(budget, div_rate)
+    currency_rates = sl._build_currency_rates(eco)
+    rate_badge = sl._format_rate_badge(eco)
+    budget_ex, budget_disp = parse_budget_to_ex(budget, div_rate, chaos_rate=float(currency_rates.get("chaos") or 2.0))
 
     target_items: list[dict[str, Any]] = []
     if items and isinstance(items, list):
@@ -749,7 +752,7 @@ def run_optimize_budget_purchase(
         live_info: dict[str, Any] = {"url": sl._make_direct_trade_url(base_url, league, payload), "pareto": [], "total": None, "price_source": "已拥有" if already_owned else "P2V预估"}
 
         if not already_owned:
-            live_info = _fetch_and_pareto_prune(payload, entry, base_url, league, cookie, div_rate)
+            live_info = _fetch_and_pareto_prune(payload, entry, base_url, league, cookie, div_rate, rates=currency_rates)
             if live_info.get("pareto"):
                 live_queried += 1
                 for po in live_info["pareto"]:
@@ -870,7 +873,8 @@ def run_optimize_budget_purchase(
     md_lines = [
         f"### 🏆 {build_name or '目标构筑'} · 预算内最优采购方案（帕累托比价 + 多选背包 MCKP）",
         f"- **设定总预算**：**{budget_disp}** ｜ **最优组合实花**：**{sl._fmt_price(spent_ex, div_rate)}** ｜ **结余**：`{sl._fmt_price(rem_ex, div_rate)}`",
-        f"- **赛季与数据来源**：`{league}`（`1 D ≈ {int(round(div_rate))} E`）｜ 实盘逐件比价 `{live_queried}/{len(slot_bundles)}` 个部位（已过滤低价钓鱼单与溢价坑货）",
+        f"- **国服实时汇率**：{rate_badge}",
+        f"- **赛季与数据来源**：`{league}` ｜ 实盘逐件比价 `{live_queried}/{len(slot_bundles)}` 个部位（已过滤低价钓鱼单与溢价坑货）",
         "",
         "| 购买顺序 | 部位 | 最优入选方案与实盘词缀/Roll | 入选档位 | 净提升 / ROI | 实盘价格 | 国服市集直达 |",
         "|---|---|---|---|---|---|---|",
