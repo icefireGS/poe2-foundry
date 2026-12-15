@@ -1736,6 +1736,237 @@ def _solve_mckp_dp(
     return chosen_idxs, round(_total_spent(chosen_idxs), 1), round(max(0.0, best_u), 1)
 
 
+def _cn_mods_to_pob_lines(mod_texts: list[str]) -> list[str]:
+    """将国服 Trade2 / WeGame 中文词缀（或英文 PoB 词缀）转为 PoB2 Headless 引擎可直接识别的英文 Custom Mod 行。"""
+    out: list[str] = []
+    _EL_EN = {"火焰": "Fire", "冰霜": "Cold", "闪电": "Lightning", "物理": "Physical", "混沌": "Chaos",
+              "fire": "Fire", "cold": "Cold", "lightning": "Lightning", "physical": "Physical", "chaos": "Chaos"}
+    _SK_EN = {"近战": "Melee", "法术": "Spell", "投射物": "Projectile", "召唤物": "Minion", "召唤": "Minion",
+              "melee": "Melee", "spell": "Spell", "projectile": "Projectile", "minion": "Minion"}
+    for raw in (mod_texts or []):
+        s = re.sub(r"^\[[^\]]+\]\s*", "", str(raw or "")).strip()
+        if not s:
+            continue
+        sl_low = s.lower()
+        # 已是标准英文 PoB 词缀直接透传
+        if re.match(r"^[+\-]?\d", s) and not re.search(r"[\u4e00-\u9fff]", s):
+            out.append(s)
+            continue
+        if sl_low.startswith("adds ") and not re.search(r"[\u4e00-\u9fff]", s):
+            out.append(s)
+            continue
+
+        # 1. 攻击附加点伤
+        mf = re.search(r"附加\s*(\d+)\s*(?:到|-|—|~|至)\s*(\d+)\s*(?:点)?(?:基础)?(火焰|冰霜|闪电|物理|混沌)伤害", s)
+        if mf:
+            el = _EL_EN.get(mf.group(3), "Fire")
+            if "法术" in s and "攻击" not in s:
+                out.append(f"Adds {mf.group(1)} to {mf.group(2)} {el} Damage to Spells")
+            else:
+                out.append(f"Adds {mf.group(1)} to {mf.group(2)} {el} Damage to Attacks")
+            continue
+
+        # 2. +技能等级
+        mp = re.search(r"所有(近战|法术|投射物|召唤物|召唤)?技能(?:的)?等级\s*\+?(\d+)|\+(\d+)\s*.*所有(近战|法术|投射物|召唤物|召唤)?技能等级", s)
+        if mp:
+            sk = _SK_EN.get(mp.group(1) or mp.group(4) or "", "")
+            lv = mp.group(2) or mp.group(3)
+            out.append(f"+{lv} to Level of all {sk} Skills" if sk else f"+{lv} to Level of all Skills")
+            continue
+
+        # 3. 攻速 / 施速
+        mas = re.search(r"攻击速度提高\s*(\d+(?:\.\d+)?)%", s)
+        if mas:
+            out.append(f"{mas.group(1)}% increased Attack Speed")
+            continue
+        mcs = re.search(r"施法速度提高\s*(\d+(?:\.\d+)?)%", s)
+        if mcs:
+            out.append(f"{mcs.group(1)}% increased Cast Speed")
+            continue
+
+        # 4. 百分比增伤
+        mwed = re.search(r"攻击(?:技能)?的元素伤害提高\s*(\d+(?:\.\d+)?)%", s)
+        if mwed:
+            out.append(f"{mwed.group(1)}% increased Elemental Damage with Attack Skills")
+            continue
+        mel = re.search(r"(火焰|冰霜|闪电|元素|物理|混沌|近战|法术|攻击|召唤物)伤害提高\s*(\d+(?:\.\d+)?)%", s)
+        if mel:
+            kmap = {
+                "火焰": "Fire", "冰霜": "Cold", "闪电": "Lightning", "元素": "Elemental",
+                "物理": "Physical", "混沌": "Chaos", "近战": "Melee", "法术": "Spell",
+                "攻击": "Attack", "召唤物": "Minion",
+            }
+            tk = kmap.get(mel.group(1), "")
+            if tk == "Minion":
+                out.append(f"Minions deal {mel.group(2)}% increased Damage")
+            elif tk:
+                out.append(f"{mel.group(2)}% increased {tk} Damage")
+            continue
+
+        # 5. 暴击 / 暴伤
+        mcc = re.search(r"暴击率提高\s*(\d+(?:\.\d+)?)%", s)
+        if mcc:
+            out.append(f"{mcc.group(1)}% increased Critical Hit Chance")
+            continue
+        mcm = re.search(r"暴击伤害加成\s*\+?(\d+(?:\.\d+)?)%", s)
+        if mcm:
+            out.append(f"+{mcm.group(1)}% to Critical Damage Bonus")
+            continue
+
+        # 6. 生命 / 能量护盾 / 魔力 / 护甲转元素 / 抗性 / 移速 / 三维
+        ml = re.search(r"\+?(\d+)\s*(?:最大)?生命|生命上限\s*\+?(\d+)", s)
+        if ml and "%" not in s:
+            out.append(f"+{ml.group(1) or ml.group(2)} to maximum Life")
+            continue
+        mes = re.search(r"\+?(\d+)\s*(?:最大)?能量护盾|能量护盾上限\s*\+?(\d+)", s)
+        if mes and "%" not in s:
+            out.append(f"+{mes.group(1) or mes.group(2)} to maximum Energy Shield")
+            continue
+        mmn = re.search(r"\+?(\d+)\s*(?:最大)?魔力|魔力上限\s*\+?(\d+)", s)
+        if mmn and "%" not in s:
+            out.append(f"+{mmn.group(1) or mmn.group(2)} to maximum Mana")
+            continue
+        ma = re.search(r"(\d+)%\s*的?护甲.*作用于.*(?:元素|火焰|冰霜|闪电)", s)
+        if ma:
+            out.append(f"+{ma.group(1)}% of Armour also applies to Elemental Damage")
+            continue
+        mallr = re.search(r"所有元素抗性\s*\+?(\d+)%", s)
+        if mallr:
+            out.append(f"+{mallr.group(1)}% to all Elemental Resistances")
+            continue
+        mr = re.search(r"(火焰|冰霜|闪电|混沌)抗性\s*\+?(\d+)%", s)
+        if mr:
+            out.append(f"+{mr.group(2)}% to {_EL_EN.get(mr.group(1), 'Fire')} Resistance")
+            continue
+        mms = re.search(r"移动速度提高\s*(\d+)%", s)
+        if mms:
+            out.append(f"{mms.group(1)}% increased Movement Speed")
+            continue
+        mat = re.search(r"\+?(\d+)\s*(力量|敏捷|智慧|全能力)", s)
+        if mat and "%" not in s:
+            amap = {"力量": "Strength", "敏捷": "Dexterity", "智慧": "Intelligence", "全能力": "all Attributes"}
+            out.append(f"+{mat.group(1)} to {amap.get(mat.group(2), 'all Attributes')}")
+            continue
+    return out
+
+
+def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    在 MCKP 全局求解前，用本地 PoB2 无头引擎（单次 Lua VM 启动）批量计算每个部位所有候选件 vs 现穿装的
+    真实 ΔDPS% 与 ΔEHP%，直接回写到每个候选的 quality，让 MCKP 做真正的全局 PoB 实算最优分配！
+    """
+    xml_p = P2F_ROOT / "last_pob_debug.xml"
+    if not xml_p.exists() or not slot_bundles:
+        return {"ok": False}
+    try:
+        import p2f_pob_calc as _pc
+        xml_text = xml_p.read_text(encoding="utf-8", errors="replace")
+        scenarios: list[dict[str, str]] = []
+        # 限制单批最多 32 个场景，确保总耗时控制在 3~5 秒内
+        for i, b in enumerate(slot_bundles):
+            opts = b.get("options") or []
+            for j, opt in enumerate(opts):
+                if j > 0 and len(scenarios) >= 32:
+                    continue
+                pob_lines = _cn_mods_to_pob_lines(list(opt.get("mods") or []))
+                if pob_lines:
+                    scenarios.append({"id": f"b{i}_o{j}", "custom_mods": "\n".join(pob_lines)})
+        if not scenarios:
+            return {"ok": False}
+        res = _pc.batch_what_if_pob_xml(xml_text, scenarios, timeout_sec=45)
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error")}
+        batch = res.get("batch") or {}
+        for i, b in enumerate(slot_bundles):
+            opts = b.get("options") or []
+            if not opts:
+                continue
+            k_res = batch.get(f"b{i}_o0") or {}
+            k_dps = float(k_res.get("dps_pct") or 0.0)
+            k_ehp = float(k_res.get("ehp_pct") or 0.0)
+            k_life = float(k_res.get("life_delta") or 0.0)
+            keep_q = float(opts[0].get("quality") or 20.0)
+            for j in range(1, len(opts)):
+                o_res = batch.get(f"b{i}_o{j}")
+                if not o_res:
+                    continue
+                net_dps = round(float(o_res.get("dps_pct") or 0.0) - k_dps, 2)
+                net_ehp = round(float(o_res.get("ehp_pct") or 0.0) - k_ehp, 2)
+                net_life = round(float(o_res.get("life_delta") or 0.0) - k_life, 0)
+                opts[j]["pob_net_dps_pct"] = net_dps
+                opts[j]["pob_net_ehp_pct"] = net_ehp
+                opts[j]["pob_net_life"] = net_life
+                # 将 PoB2 实算 ΔDPS% + ΔEHP% 融合进 quality，使 MCKP 真正按全局实算收益选件！
+                pob_delta_q = max(-18.0, min(58.0, net_dps * 1.90 + net_ehp * 1.40))
+                blended_q = float(opts[j]["quality"]) * 0.45 + (keep_q + pob_delta_q) * 0.55
+                opts[j]["quality"] = round(max(10.0, min(99.0, blended_q)), 1)
+        return {
+            "ok": True,
+            "main_skill": str(res.get("main_skill") or ""),
+            "elapsed_sec": float(res.get("elapsed_sec") or 0.0),
+            "base_stats": res.get("stats") or {},
+            "evaluated": len(batch),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _evaluate_full_plan_with_pob2(slot_bundles: list[dict[str, Any]], chosen_idxs: list[int]) -> dict[str, Any]:
+    """MCKP 选定整套采购方案后，将所有入选新装备 vs 对应现穿装备合并跑一次 PoB2 全局总面板实算！"""
+    xml_p = P2F_ROOT / "last_pob_debug.xml"
+    if not xml_p.exists() or not slot_bundles:
+        return {"ok": False}
+    try:
+        import p2f_pob_calc as _pc
+        xml_text = xml_p.read_text(encoding="utf-8", errors="replace")
+        worn_lines: list[str] = []
+        bought_lines: list[str] = []
+        bought_cnt = 0
+        for i, b in enumerate(slot_bundles):
+            j = chosen_idxs[i]
+            if j == 0:
+                continue
+            bought_cnt += 1
+            worn_lines.extend(_cn_mods_to_pob_lines(list((b["options"][0].get("mods") or []))))
+            bought_lines.extend(_cn_mods_to_pob_lines(list((b["options"][j].get("mods") or []))))
+        if bought_cnt == 0 or not bought_lines:
+            return {"ok": False}
+        scenarios = [{"id": "bought_all", "custom_mods": "\n".join(bought_lines)}]
+        if worn_lines:
+            scenarios.append({"id": "worn_all", "custom_mods": "\n".join(worn_lines)})
+        res = _pc.batch_what_if_pob_xml(xml_text, scenarios, timeout_sec=35)
+        if not res.get("ok"):
+            return {"ok": False}
+        batch = res.get("batch") or {}
+        ba = batch.get("bought_all") or {}
+        wa_s = batch.get("worn_all") or {}
+        b_dps = float(wa_s.get("dps_after") or ba.get("dps_before") or 0.0)
+        a_dps = float(ba.get("dps_after") or 0.0)
+        b_ehp = float(wa_s.get("ehp_after") or ba.get("ehp_before") or 0.0)
+        a_ehp = float(ba.get("ehp_after") or 0.0)
+        b_life = float((wa_s.get("stats") or res.get("stats") or {}).get("Life") or 0.0)
+        a_life = float((ba.get("stats") or {}).get("Life") or 0.0)
+        dps_pct = round(((a_dps - b_dps) / b_dps) * 100.0, 2) if b_dps > 1.0 else 0.0
+        ehp_pct = round(((a_ehp - b_ehp) / b_ehp) * 100.0, 2) if b_ehp > 1.0 else 0.0
+        return {
+            "ok": True,
+            "main_skill": str(res.get("main_skill") or ""),
+            "bought_cnt": bought_cnt,
+            "dps_before": round(b_dps, 1),
+            "dps_after": round(a_dps, 1),
+            "dps_pct": dps_pct,
+            "ehp_before": round(b_ehp, 1),
+            "ehp_after": round(a_ehp, 1),
+            "ehp_pct": ehp_pct,
+            "life_before": round(b_life, 0),
+            "life_after": round(a_life, 0),
+            "life_delta": round(a_life - b_life, 0),
+            "elapsed_sec": float(res.get("elapsed_sec") or 0.0),
+        }
+    except Exception:
+        return {"ok": False}
+
+
 def _build_gem_investment_markdown(rem_ex: float, div_rate: float) -> list[str]:
     """
     根据导入 PoB 的技能组（辅助数 = 需要的孔数），按国服实盘工匠石/棱镜单价估算「开孔 + 打品质」投入，
@@ -2079,10 +2310,34 @@ def run_optimize_budget_purchase(
                                 po["price_source"] = f"高T实盘({hi_info.get('total', 0)}条)"
                                 new_opts.append(po)
 
-                # 戒指专属「多进攻词缀组合 (count >= 2/3)」补采：直接用国服 Trade2 原生 count 搜双点伤/三进攻词缀高伤戒指！
-                if is_ring_slot and budget_ex >= 40.0:
-                    combo_pool: list[dict[str, Any]] = []
-                    _COMBO_SPECS = [
+            # 全部位「多词缀组合 (count >= 2/3)」补采：不再只限戒指！按部位+权重蓝图自动组合进攻/防御词缀池搜高性价比多词缀成品！
+            if (
+                cookie
+                and str(entry.get("rarity") or "").lower() == "rare"
+                and not is_jewel_entry
+                and budget_ex >= 40.0
+            ):
+                sw_cb, _ = _get_blueprint_weights(offense_profile)
+                sl_l = slot.lower()
+                is_ring_cb = ("戒" in slot) or ("ring" in sl_l)
+                is_amulet_cb = ("项链" in slot) or ("amulet" in sl_l)
+                is_gloves_cb = ("手套" in slot) or ("glove" in sl_l)
+                is_boots_cb = ("鞋" in slot) or ("boot" in sl_l)
+                is_belt_cb = ("腰" in slot) or ("belt" in sl_l)
+                is_def_armour_cb = any(k in sl_l for k in ("头", "胸", "甲", "盾", "副手", "helm", "chest", "body", "shield"))
+
+                def _find_sid(tpl: str) -> str:
+                    sid0 = smap.get(sl._norm_stat(tpl)) or ""
+                    if not sid0:
+                        sid0, _ = sl._match_stat_id_and_val(tpl.replace("#", "20"), smap, 1.0)
+                    return sid0
+
+                combo_pool: list[dict[str, Any]] = []
+                must_and: list[dict[str, Any]] = []
+                want_cnts: list[int] = []
+
+                if is_ring_cb or is_amulet_cb:
+                    _OFF_SPECS = [
                         ("flat_fire", "攻击附加 # 到 # 基础火焰伤害", 19.0),
                         ("flat_cold", "攻击附加 # 到 # 基础冰霜伤害", 19.0),
                         ("flat_light", "攻击附加 # 到 # 基础闪电伤害", 19.0),
@@ -2092,41 +2347,123 @@ def run_optimize_budget_purchase(
                         ("inc_light", "闪电伤害提高 #%", 24.0),
                         ("inc_ele_atk", "攻击技能的元素伤害提高 #%", 24.0),
                     ]
+                    if is_amulet_cb:
+                        _OFF_SPECS.extend([
+                            ("plus_melee_lv", "所有近战技能等级 +#", 2.0),
+                            ("plus_spell_lv", "所有法术技能等级 +#", 2.0),
+                            ("spirit", "+# 精魂", 30.0),
+                        ])
                     seen_cids: set[str] = set()
-                    for ck, ctpl, cmin in _COMBO_SPECS:
-                        if float(sw_hi.get(ck, 0.0)) >= 0.85:
-                            csid = smap.get(sl._norm_stat(ctpl)) or ""
-                            if not csid:
-                                csid, _ = sl._match_stat_id_and_val(ctpl.replace("#", "20"), smap, 1.0)
+                    for ck, ctpl, cmin in _OFF_SPECS:
+                        if float(sw_cb.get(ck, 0.0)) >= 0.85:
+                            csid = _find_sid(ctpl)
                             if csid and csid not in seen_cids:
                                 seen_cids.add(csid)
                                 combo_pool.append({"id": csid, "value": {"min": cmin}})
                     if len(combo_pool) >= 2:
-                        # 预算 >= 200E 时优先试探 count>=3（双点伤+增伤 / 三点伤），无货或超预算再退回 count>=2
                         want_cnts = ([3, 2] if (budget_ex >= 200.0 and len(combo_pool) >= 3) else [2])
-                        for _cn in want_cnts:
-                            cb_payload = json.loads(json.dumps(payload, ensure_ascii=False))
-                            cb_payload["query"]["stats"] = [{"type": "count", "value": {"min": _cn}, "filters": combo_pool}]
-                            time.sleep(0.95)
-                            cb_info = _fetch_and_pareto_prune(
-                                cb_payload, entry, base_url, league, cookie, div_rate,
-                                rates=currency_rates,
-                                offense_profile=offense_profile,
-                                req_mods=req_mods,
-                                char_lvl=char_lvl,
-                                enforce_wearable_now=enforce_wearable_now,
-                            )
-                            cb_added = 0
-                            for po in (cb_info.get("pareto") or [])[:2]:
-                                if float(po["price_ex"]) <= budget_ex * 0.75:
-                                    tag_lbl = "🔥 三词缀高伤" if _cn >= 3 else "🔥 双词缀高伤"
-                                    po["name"] = f"{resolved_name}·{tag_lbl.split(' ')[1]}"
-                                    po["tier_tag"] = tag_lbl
-                                    po["price_source"] = f"组合实盘({cb_info.get('total', 0)}条)"
-                                    new_opts.append(po)
-                                    cb_added += 1
-                            if cb_added > 0:
+
+                elif is_gloves_cb:
+                    # 手套：保留 +2 技能等级为必选 AND（若本 BD 吃技能等级），再配多点伤/攻速/生命 count>=2！
+                    for sk_k, sk_tpl in (("plus_melee_lv", "所有近战技能等级 +#"), ("plus_proj_lv", "所有投射物技能等级 +#")):
+                        if float(sw_cb.get(sk_k, 0.0)) >= 1.2:
+                            sk_sid = _find_sid(sk_tpl)
+                            if sk_sid:
+                                must_and.append({"id": sk_sid, "value": {"min": 2}})
                                 break
+                    _GLV_SPECS = [
+                        ("flat_fire", "攻击附加 # 到 # 基础火焰伤害", 14.0),
+                        ("flat_cold", "攻击附加 # 到 # 基础冰霜伤害", 14.0),
+                        ("flat_light", "攻击附加 # 到 # 基础闪电伤害", 14.0),
+                        ("flat_phys", "攻击附加 # 到 # 基础物理伤害", 10.0),
+                        ("attack_speed", "攻击速度提高 #%", 8.0),
+                        ("life", "+# 最大生命", 60.0),
+                    ]
+                    seen_cids = set()
+                    for ck, ctpl, cmin in _GLV_SPECS:
+                        if float(sw_cb.get(ck, 0.0)) >= 0.85:
+                            csid = _find_sid(ctpl)
+                            if csid and csid not in seen_cids:
+                                seen_cids.add(csid)
+                                combo_pool.append({"id": csid, "value": {"min": cmin}})
+                    if len(combo_pool) >= 2:
+                        want_cnts = [2, 1] if must_and else [2]
+
+                elif is_boots_cb:
+                    ms_sid = _find_sid("移动速度提高 #%")
+                    if ms_sid:
+                        must_and.append({"id": ms_sid, "value": {"min": 25}})
+                    _DEF_SPECS = [
+                        ("life", "+# 最大生命", 70.0),
+                        ("armour_to_ele", "#% 的护甲同样作用于元素伤害", 25.0),
+                        ("resists", "火焰抗性 +#%", 22.0),
+                        ("resists", "冰霜抗性 +#%", 22.0),
+                        ("resists", "闪电抗性 +#%", 22.0),
+                        ("chaos_res", "混沌抗性 +#%", 15.0),
+                    ]
+                    seen_cids = set()
+                    for ck, ctpl, cmin in _DEF_SPECS:
+                        if float(sw_cb.get(ck, 0.0)) >= 0.75:
+                            csid = _find_sid(ctpl)
+                            if csid and csid not in seen_cids:
+                                seen_cids.add(csid)
+                                combo_pool.append({"id": csid, "value": {"min": cmin}})
+                    if len(combo_pool) >= 2:
+                        want_cnts = [2]
+
+                elif is_def_armour_cb or is_belt_cb:
+                    _ARM_SPECS = [
+                        ("life", "+# 最大生命", 85.0),
+                        ("armour_to_ele", "#% 的护甲同样作用于元素伤害", 28.0),
+                        ("es", "+# 最大能量护盾", 60.0),
+                        ("resists", "火焰抗性 +#%", 25.0),
+                        ("resists", "冰霜抗性 +#%", 25.0),
+                        ("resists", "闪电抗性 +#%", 25.0),
+                        ("chaos_res", "混沌抗性 +#%", 16.0),
+                    ]
+                    seen_cids = set()
+                    for ck, ctpl, cmin in _ARM_SPECS:
+                        if float(sw_cb.get(ck, 0.0)) >= 0.75:
+                            csid = _find_sid(ctpl)
+                            if csid and csid not in seen_cids:
+                                seen_cids.add(csid)
+                                combo_pool.append({"id": csid, "value": {"min": cmin}})
+                    if len(combo_pool) >= 3:
+                        want_cnts = [3, 2] if budget_ex >= 150.0 else [2]
+
+                if combo_pool and want_cnts:
+                    for _cn in want_cnts:
+                        cb_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+                        cb_stats: list[dict[str, Any]] = []
+                        if must_and:
+                            cb_stats.append({"type": "and", "filters": must_and})
+                        cb_stats.append({"type": "count", "value": {"min": _cn}, "filters": combo_pool})
+                        cb_payload["query"]["stats"] = cb_stats
+                        time.sleep(0.95)
+                        cb_info = _fetch_and_pareto_prune(
+                            cb_payload, entry, base_url, league, cookie, div_rate,
+                            rates=currency_rates,
+                            offense_profile=offense_profile,
+                            req_mods=req_mods,
+                            char_lvl=char_lvl,
+                            enforce_wearable_now=enforce_wearable_now,
+                        )
+                        cb_added = 0
+                        for po in (cb_info.get("pareto") or [])[:2]:
+                            if float(po["price_ex"]) <= budget_ex * 0.75:
+                                is_off_cb = is_ring_cb or is_amulet_cb or is_gloves_cb
+                                tag_lbl = (
+                                    ("🔥 三词缀高伤" if _cn >= 3 else "🔥 双词缀高伤")
+                                    if is_off_cb
+                                    else ("🛡️ 多词缀高防" if _cn >= 3 else "🛡️ 双防精选")
+                                )
+                                po["name"] = f"{resolved_name}·{tag_lbl.split(' ')[1]}"
+                                po["tier_tag"] = tag_lbl
+                                po["price_source"] = f"组合实盘({cb_info.get('total', 0)}条)"
+                                new_opts.append(po)
+                                cb_added += 1
+                        if cb_added > 0:
+                            break
 
             # 买成品 vs P2V 自己做装对比（针对稀有装）
             craft_ex = _estimate_p2v_craft_cost_ex(entry, div_rate)
@@ -2160,11 +2497,17 @@ def run_optimize_budget_purchase(
             slot_bundles.append(bundle_obj)
             slot_key_to_bundle[slot_key] = bundle_obj
 
-    # 执行三层目标精确 MCKP 动态规划求解（基础生存底线 → 进攻槽高伤害 → 结余拉上限）！
+    # 在 MCKP 全局求解前，调用本地 PoB2 无头引擎单次批量实算每个候选件的真实 ΔDPS% 与 ΔEHP%！
+    pob_batch_meta = _apply_pob2_batch_eval_to_bundles(slot_bundles)
+
+    # 执行三层目标精确 MCKP 动态规划求解（基础生存底线 → 进攻槽高伤害 → 结余拉上限，已融合 PoB2 实算 ΔDPS%/ΔEHP%）！
     chosen_idxs, spent_ex, total_u = _solve_mckp_dp(
         slot_bundles, budget_ex, cur_res, cur_attr, target_chaos,
         char_lvl=char_lvl, enforce_wearable_now=enforce_wearable_now,
     )
+
+    # 选定整套方案后，跑一次 PoB2 全局总换装实算（换装前 vs 整套买完后真实 CombinedDPS / TotalEHP / Life）！
+    pob_global_eval = _evaluate_full_plan_with_pob2(slot_bundles, chosen_idxs)
 
     # 组装选中的实际采购条目，送入 v2 穿戴约束联合校验器做最终逐件独立门槛 + 四抗/三维/符文/天赋小点核算！
     chosen_entries_for_check: list[dict[str, Any]] = []
@@ -2260,8 +2603,14 @@ def run_optimize_budget_purchase(
     for order_no, r in enumerate(buy_rows, 1):
         pk = r["picked"]
         rq_tag = pk.get("req_tag") or "无硬门槛"
+        pob_parts: list[str] = []
+        if pk.get("pob_net_dps_pct") is not None and abs(float(pk["pob_net_dps_pct"])) >= 0.3:
+            pob_parts.append(f"DPS {float(pk['pob_net_dps_pct']):+.1f}%")
+        if pk.get("pob_net_ehp_pct") is not None and abs(float(pk["pob_net_ehp_pct"])) >= 0.3:
+            pob_parts.append(f"EHP {float(pk['pob_net_ehp_pct']):+.1f}%")
+        gain_cell = (f"**{' / '.join(pob_parts)}** (+{r['dq']:g}分)" if pob_parts else f"+{r['dq']:g}分 (ROI {r['roi']:g})")
         md_lines.append(
-            f"| #{order_no} ({r['priority'][:2]}) | {r['slot']} | **{pk['name']}** · {pk['summary']} | {rq_tag} | {pk['tier_tag']} | +{r['dq']:g}分 (ROI {r['roi']:g}) | **{pk['price_display']}** ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
+            f"| #{order_no} ({r['priority'][:2]}) | {r['slot']} | **{pk['name']}** · {pk['summary']} | {rq_tag} | {pk['tier_tag']} | {gain_cell} | **{pk['price_display']}** ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
         )
     for r in keep_rows:
         pk = r["picked"]
@@ -2269,6 +2618,15 @@ def run_optimize_budget_purchase(
         md_lines.append(
             f"| 暂缓 | {r['slot']} | {pk['summary']} | 现穿 | {status} | 0 | 0 E | [🛒 查看市集]({r['trade_url']}) |"
         )
+
+    if pob_global_eval.get("ok"):
+        md_lines.extend([
+            "",
+            f"### 🧮 PoB2 本地引擎全局换装实算总览（主技能 `{pob_global_eval['main_skill']}` · 合并 {pob_global_eval['bought_cnt']} 件入选装备）",
+            f"- **主技能综合 DPS**：`{pob_global_eval['dps_before']:,.0f}` → **`{pob_global_eval['dps_after']:,.0f}`**（**`{pob_global_eval['dps_pct']:+.1f}%`**）",
+            f"- **有效血池 TotalEHP**：`{pob_global_eval['ehp_before']:,.0f}` → **`{pob_global_eval['ehp_after']:,.0f}`**（**`{pob_global_eval['ehp_pct']:+.1f}%`**）",
+            f"- **生命面板 Life**：`{pob_global_eval['life_before']:,.0f}` → **`{pob_global_eval['life_after']:,.0f}`**（`{pob_global_eval['life_delta']:+.0f}`）｜ 单批实算耗时 `{pob_batch_meta.get('elapsed_sec', 0):.1f}s + {pob_global_eval.get('elapsed_sec', 0):.1f}s`",
+        ])
 
     if pareto_notes:
         md_lines.append("")

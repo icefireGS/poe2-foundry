@@ -612,6 +612,7 @@ def _run_lua_calc_in_process(
     xml_base_path: str,
     xml_mod_path: str | None = None,
     pin_group: bool = False,
+    batch_items: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """在当前子进程中加载 PoB2 的 x64 lua51.dll 执行无头计算（隔离在独立子进程中，绝不影响 P2F 主服务）。"""
     t0 = time.time()
@@ -640,6 +641,11 @@ def _run_lua_calc_in_process(
     keys_lua = ", ".join(f'"{k}"' for k in STAT_KEYS)
     mod_path_lua = json.dumps(xml_mod_path) if xml_mod_path else "nil"
     pin_lua = "true" if pin_group else "false"
+    batch_lua_entries = []
+    for bid, bpath in (batch_items or []):
+        batch_lua_entries.append(f'{{id={json.dumps(str(bid))}, path={json.dumps(str(bpath))}}}')
+    batch_lua = "{" + ", ".join(batch_lua_entries) + "}"
+
     lua_code = f"""
 arg = {{}}
 package.path = "./lua/?.lua;./lua/?/init.lua;./?.lua;" .. package.path
@@ -762,8 +768,26 @@ local function calc_file(p, sweep_all)
 end
 
 local base_json = calc_file({json.dumps(xml_base_path)}, true)
+local base_grp = tonumber(base_json:match('"main_skill_group":%s*(%d+)')) or 1
 local mod_path = {mod_path_lua}
-if mod_path then
+local batch_list = {batch_lua}
+if #batch_list > 0 then
+    local b_parts = {{}}
+    for _, item in ipairs(batch_list) do
+        local xml = read_xml(item.path)
+        __mainObject__.main:SetMode("BUILD", false, "P2FCalc", xml)
+        runCallback("OnFrame")
+        local b = __mainObject__.main.modes["BUILD"]
+        if b and base_grp and b.mainSocketGroup ~= base_grp then
+            b.mainSocketGroup = base_grp
+            b.buildFlag = true
+        end
+        runCallback("OnFrame")
+        local mn, sj = extract_snapshot(b)
+        table.insert(b_parts, '{{"id": ' .. json_escape(item.id) .. ', "main_skill": ' .. json_escape(mn) .. ', "stats": ' .. sj .. '}}')
+    end
+    return '{{"base": ' .. base_json .. ', "batch": [' .. table.concat(b_parts, ", ") .. ']}}'
+elseif mod_path then
     local mod_json = calc_file(mod_path, false)
     return '{{"base": ' .. base_json .. ', "modified": ' .. mod_json .. '}}'
 else
@@ -814,7 +838,109 @@ end
                 diff[k] = {"before": bv, "after": mv, "delta": delta, "pct": pct}
         out["modified_stats"] = m_st
         out["diff"] = diff
+    if "batch" in parsed:
+        b_st = out["stats"]
+        b_dps = max(float(b_st.get("CombinedDPS") or 0), float(b_st.get("TotalDPS") or 0))
+        b_ehp = float(b_st.get("TotalEHP") or 0)
+        b_life = float(b_st.get("Life") or 0)
+        batch_out: dict[str, Any] = {}
+        for row in parsed.get("batch") or []:
+            rid = str(row.get("id") or "")
+            mst = row.get("stats") or {}
+            m_dps = max(float(mst.get("CombinedDPS") or 0), float(mst.get("TotalDPS") or 0))
+            m_ehp = float(mst.get("TotalEHP") or 0)
+            m_life = float(mst.get("Life") or 0)
+            dps_pct = round(((m_dps - b_dps) / b_dps) * 100.0, 2) if b_dps > 1.0 else 0.0
+            ehp_pct = round(((m_ehp - b_ehp) / b_ehp) * 100.0, 2) if b_ehp > 1.0 else 0.0
+            batch_out[rid] = {
+                "stats": mst,
+                "dps_before": round(b_dps, 1),
+                "dps_after": round(m_dps, 1),
+                "dps_pct": dps_pct,
+                "ehp_before": round(b_ehp, 1),
+                "ehp_after": round(m_ehp, 1),
+                "ehp_pct": ehp_pct,
+                "life_delta": round(m_life - b_life, 1),
+            }
+        out["batch"] = batch_out
     return out
+
+
+def batch_what_if_pob_xml(
+    xml_text: str,
+    scenarios: list[dict[str, str]],
+    main_skill_group: int | None = None,
+    skill_name: str = "",
+    timeout_sec: int = 45,
+) -> dict[str, Any]:
+    """
+    单次 Lua VM 启动批量跑多个 What-If 装备换装模拟（典型 15~30 个候选约 3~5 秒），
+    返回每个 scenario 的精确 PoB2 实算 CombinedDPS / TotalEHP / Life 变化百分比！
+    """
+    if not (POB2_DIR / "lua51.dll").exists():
+        return {"ok": False, "error": f"本地 PoB2 未安装: {POB2_DIR}"}
+    if not scenarios:
+        return {"ok": False, "error": "scenarios 为空"}
+
+    resolved_group = main_skill_group
+    if resolved_group is None and skill_name and skill_name.strip():
+        resolved_group = resolve_skill_group_index(xml_text, skill_name.strip())
+    pin_group = resolved_group is not None
+
+    with tempfile.TemporaryDirectory(prefix="p2f_pob_batch_") as td:
+        td_p = Path(td)
+        base_xml = _inject_xml_tweaks(xml_text, custom_mods="", main_skill_group=resolved_group)
+        base_file = td_p / "base.xml"
+        base_file.write_text(base_xml, encoding="utf-8")
+
+        manifest: list[list[str]] = []
+        for idx, sc in enumerate(scenarios):
+            sid = str(sc.get("id") or f"s{idx}")
+            cmods = str(sc.get("custom_mods") or "").strip()
+            s_xml = _inject_xml_tweaks(xml_text, custom_mods=cmods, main_skill_group=resolved_group)
+            s_file = td_p / f"sc_{idx}.xml"
+            s_file.write_text(s_xml, encoding="utf-8")
+            manifest.append([sid, str(s_file)])
+
+        mf_file = td_p / "batch_manifest.json"
+        mf_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+        args = [
+            sys.executable, str(Path(__file__).resolve()),
+            "--worker", "--xml", str(base_file),
+            "--batch-file", str(mf_file),
+        ]
+        if pin_group:
+            args.append("--pin-group")
+
+        creationflags = 0x08000000 if os.name == "nt" else 0
+        try:
+            proc = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                creationflags=creationflags,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": f"PoB2 批量计算超时（>{timeout_sec}秒）"}
+        except Exception as e:
+            return {"ok": False, "error": f"启动 PoB2 批量子进程失败: {e}"}
+
+        for line in reversed((proc.stdout or "").splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    return json.loads(s)
+                except Exception:
+                    pass
+        return {
+            "ok": False,
+            "error": f"PoB2 批量子进程未返回有效结果 (exit={proc.returncode})",
+            "stderr": (proc.stderr or "")[-400:],
+        }
 
 
 def calculate_pob_xml_isolated(
@@ -885,6 +1011,7 @@ def main() -> None:
     parser.add_argument("--worker", action="store_true", help="Internal worker mode")
     parser.add_argument("--xml", help="Path to base PoB XML")
     parser.add_argument("--mod-xml", help="Optional path to modified What-If PoB XML")
+    parser.add_argument("--batch-file", help="Optional JSON file of [[id, xml_path], ...] for single-VM batch What-If")
     parser.add_argument("--pin-group", action="store_true", help="Keep specified mainSocketGroup pinned")
     parser.add_argument("--check-update", action="store_true", help="Check GitHub for PoB2 updates")
     parser.add_argument("--update", action="store_true", help="Apply incremental PoB2 update")
@@ -896,7 +1023,10 @@ def main() -> None:
         return
 
     if args.worker and args.xml:
-        res = _run_lua_calc_in_process(args.xml, args.mod_xml, pin_group=bool(args.pin_group))
+        b_items = None
+        if args.batch_file:
+            b_items = [(x[0], x[1]) for x in json.loads(Path(args.batch_file).read_text(encoding="utf-8"))]
+        res = _run_lua_calc_in_process(args.xml, args.mod_xml, pin_group=bool(args.pin_group), batch_items=b_items)
         # 单独一行 JSON 结尾供父进程精准读取
         print("\n" + json.dumps(res, ensure_ascii=False), flush=True)
         return
