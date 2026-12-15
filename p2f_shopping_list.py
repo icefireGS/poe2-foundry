@@ -1347,9 +1347,13 @@ def _solve_build_constraints(
     if ai_tree_adj.get("has_plan"):
         for ak in ("str", "dex", "int"):
             proj_attr[ak] = max(0.0, proj_attr[ak] + float((ai_tree_adj.get("fixed_delta") or {}).get(ak) or 0))
+    # 角色 < 65 级尚未进异界时，自动预扣 -10% 进异界全元素抗性惩罚，按进图后真实抗性算缺口与符文！
+    endgame_ele_pen = 10.0 if (char_lvl > 0 and char_lvl < 65) else 0.0
     endgame_pen_warn = ""
-    if char_lvl > 0 and char_lvl < 65 and budget_tier in ("mid", "endgame"):
-        endgame_pen_warn = f"（注：当前 Lv.{char_lvl} 尚未进终局异界，进图后通常还会再扣 10%~20% 元素抗，建议多留 15% 抗性冗余）"
+    if endgame_ele_pen > 0:
+        for _ek in ("fire", "cold", "light"):
+            proj_res[_ek] = round(proj_res[_ek] - endgame_ele_pen, 1)
+        endgame_pen_warn = f"（已按 Lv.{char_lvl} 尚未进异界自动预扣 -{int(endgame_ele_pen)}% 全元素抗性，以下按进图后实际抗性核算）"
 
     # A. 四抗缺口 + 符文/灵核插槽动态补抗建议（附国服实时盘口价与 PoB2 注入行）
     res_gaps = {
@@ -1517,6 +1521,7 @@ def _solve_build_constraints(
         "projected_res": proj_res,
         "res_gaps": res_gaps,
         "res_surplus": res_surplus,
+        "endgame_ele_pen": endgame_ele_pen,
         "endgame_penalty_warning": endgame_pen_warn,
         "current_attrs": cur_attr,
         "projected_attrs": proj_attr,

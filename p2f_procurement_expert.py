@@ -1665,11 +1665,12 @@ def _solve_mckp_dp(
             return 0
         return int(math.ceil(price / step))
 
-    # 计算当前抗性缺口（缺口为 0 时溢出抗性权重直接置 0，绝不花冤枉钱堆溢出抗！）
+    # 计算当前抗性缺口（角色 <65 级尚未进异界时自动预扣 -10% 全元素抗，即目标面板按 85% 算，进图后刚好满 75%！）
+    target_ele_res = 85.0 if (char_lvl > 0 and char_lvl < 65) else 75.0
     res_gaps = {
-        "fire": max(0.0, 75.0 - float(cur_res.get("fire") or 0.0)),
-        "cold": max(0.0, 75.0 - float(cur_res.get("cold") or 0.0)),
-        "light": max(0.0, 75.0 - float(cur_res.get("light") or 0.0)),
+        "fire": max(0.0, target_ele_res - float(cur_res.get("fire") or 0.0)),
+        "cold": max(0.0, target_ele_res - float(cur_res.get("cold") or 0.0)),
+        "light": max(0.0, target_ele_res - float(cur_res.get("light") or 0.0)),
         "chaos": max(0.0, target_chaos - float(cur_res.get("chaos") or 0.0)),
     }
 
@@ -1690,22 +1691,23 @@ def _solve_mckp_dp(
         d_off = max(0.0, float(cand.get("offense_score") or 0.0) - float(keep_opt.get("offense_score") or 0.0))
         d_def = max(0.0, float(cand.get("defense_score") or 0.0) - float(keep_opt.get("defense_score") or 0.0))
 
-        # 第 1 层：有效抗性收益（严格封顶在真实缺口内，按国服实时符文/混沌灵核市价折算省钱价值，绝不为溢出抗浪费预算！）
+        # 第 1 层：有效抗性收益（单件封顶在全局缺口 48%+10% 以内，防止 5 个部位重复抢同一维抗性导致单抗严重溢出！）
         r_prices_dp = sl._load_live_rune_and_socket_prices()
         d_res_score = 0.0
-        for rk, p_key, per_r in (("fire", "fire_rune", 12.0), ("cold", "cold_rune", 12.0), ("light", "light_rune", 12.0), ("chaos", "chaos_core", 11.0)):
+        for rk, p_key, per_r in (("fire", "fire_rune", 14.0), ("cold", "cold_rune", 14.0), ("light", "light_rune", 14.0), ("chaos", "chaos_core", 13.0)):
             delta_r = float(cand["res"][rk]) - float(keep_opt["res"][rk])
             gap_r = res_gaps[rk]
-            # 省下 1 颗塔卡提混沌灵核(34.5E) 或 冰川符文(10E) 的真实经济权重更高
             r_mult = min(1.5, max(0.45, float(r_prices_dp.get(p_key) or 3.0) / 14.0))
             if delta_r > 0:
-                eff_gain = min(delta_r, gap_r)
+                per_slot_cap = gap_r if rk == "chaos" else min(gap_r, gap_r * 0.48 + 10.0)
+                eff_gain = min(delta_r, per_slot_cap)
                 w_r = (0.55 if rk == "chaos" else 0.45) * (0.75 + 0.45 * r_mult)
                 d_res_score += eff_gain * w_r
             elif delta_r < 0:
                 cur_r = float(cur_res.get(rk) or 0.0)
-                if cur_r + delta_r < (target_chaos if rk == "chaos" else 75.0):
-                    d_res_score += max(-15.0, delta_r) * 0.35
+                tgt_r = target_chaos if rk == "chaos" else target_ele_res
+                if cur_r + delta_r < tgt_r:
+                    d_res_score += max(-20.0, delta_r) * 0.40
 
         # 已腐化且未满孔装备无法再打孔插符文，给予合理惩罚
         corr_sk_pen = float(cand.get("corrupted_missing_sockets") or 0) * 4.5
@@ -1822,6 +1824,51 @@ def _solve_mckp_dp(
         if worst_k < 0:
             break
         chosen_idxs[worst_k] = 0
+
+    # 后处理三抗均衡局部置换：若某维元素抗严重溢出（> target+15%）而另一维缺口大（< target-8%），
+    # 在不超预算且几乎不损 PoB 收益的前提下，优先把同部位候选换成更均衡的抗性件，减少单抗溢出与符文消耗！
+    def _calc_ele_shortfall_and_overflow(idxs: list[int]) -> tuple[float, float]:
+        tot = {rk: float(cur_res.get(rk) or 0.0) for rk in ("fire", "cold", "light")}
+        for k, j in enumerate(idxs):
+            pk = slot_bundles[k]["options"][j]
+            kp = slot_bundles[k]["options"][0]
+            for rk in ("fire", "cold", "light"):
+                tot[rk] += float(pk["res"][rk]) - float(kp["res"][rk])
+        sf = sum(max(0.0, target_ele_res - tot[rk]) for rk in ("fire", "cold", "light"))
+        ov = sum(max(0.0, tot[rk] - (target_ele_res + 12.0)) for rk in ("fire", "cold", "light"))
+        return sf, ov
+
+    for _ in range(3):
+        cur_sf, cur_ov = _calc_ele_shortfall_and_overflow(chosen_idxs)
+        if cur_sf < 10.0 or cur_ov < 15.0:
+            break
+        cur_tot_p = _total_spent(chosen_idxs)
+        best_swap = None
+        best_gain = 0.0
+        for k in range(n_slots):
+            cur_j = chosen_idxs[k]
+            cur_opt = slot_bundles[k]["options"][cur_j]
+            cur_u = _cand_utility(slot_bundles[k], cur_opt)
+            cur_p = float(cur_opt.get("effective_price_ex") or cur_opt["price_ex"])
+            for alt_j, alt_opt in enumerate(slot_bundles[k]["options"]):
+                if alt_j == cur_j or alt_opt.get("is_keep"):
+                    continue
+                alt_p = float(alt_opt.get("effective_price_ex") or alt_opt["price_ex"])
+                if cur_tot_p - cur_p + alt_p > budget_ex + 1e-6:
+                    continue
+                alt_u = _cand_utility(slot_bundles[k], alt_opt)
+                if alt_u < cur_u - 2.5:
+                    continue
+                trial = list(chosen_idxs)
+                trial[k] = alt_j
+                new_sf, new_ov = _calc_ele_shortfall_and_overflow(trial)
+                impr = (cur_sf - new_sf) + (cur_ov - new_ov) * 0.45
+                if impr > best_gain + 6.0:
+                    best_gain = impr
+                    best_swap = (k, alt_j)
+        if best_swap is None:
+            break
+        chosen_idxs[best_swap[0]] = best_swap[1]
 
     return chosen_idxs, round(_total_spent(chosen_idxs), 1), round(max(0.0, best_u), 1)
 
@@ -3090,10 +3137,11 @@ def run_optimize_budget_purchase(
         pa = constraints["projected_attrs"]
         mr = constraints["max_reqs"]
         rm = constraints.get("attr_req_modifiers") or {}
+        pen_tag = f" {constraints['endgame_penalty_warning']}" if constraints.get("endgame_penalty_warning") else ""
         md_lines.extend([
             "",
             f"### 🛡️ 按此预算方案买完后的穿戴达标核算（`{constraints['char_name']}` Lv.{constraints['char_level']}）",
-            f"- **四抗变化（火/冰/电/混）**：当前 `{cr['fire']:g}% / {cr['cold']:g}% / {cr['light']:g}% / {cr['chaos']:g}%` → 买完预计 **`{pr['fire']:g}% / {pr['cold']:g}% / {pr['light']:g}% / {pr['chaos']:g}%`**",
+            f"- **四抗变化（火/冰/电/混）**：当前 `{cr['fire']:g}% / {cr['cold']:g}% / {cr['light']:g}% / {cr['chaos']:g}%` → 买完预计 **`{pr['fire']:g}% / {pr['cold']:g}% / {pr['light']:g}% / {pr['chaos']:g}%`**{pen_tag}",
             f"- **三维属性（力/敏/智）**：当前 `{int(ca['str'])} / {int(ca['dex'])} / {int(ca['int'])}` → 买完预计 **`{int(pa['str'])} / {int(pa['dex'])} / {int(pa['int'])}`** ｜ 修正后最高需求：`{mr['req_str']}力 / {mr['req_dex']}敏 / {mr['req_int']}智`",
         ])
         if rm.get("sources"):
