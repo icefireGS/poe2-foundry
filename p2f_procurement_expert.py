@@ -32,6 +32,33 @@ P2V_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault")
 
 BUDGET_OPT_TOOL_NAME = "optimize_budget_purchase"
 
+# 最大生命/护盾/魔力词缀必须带「最大」或「上限」语义；绝不能把「击中/击杀回复 N 点生命/魔力」误算成最大池。
+_MAX_LIFE_MOD_RE = re.compile(r"(?:\+?(\d+)\s*(?:点)?\s*(?:最大生命|生命上限)|(?:最大生命|生命上限)\s*\+?(\d+))")
+_MAX_ES_MOD_RE = re.compile(r"(?:\+?(\d+)\s*(?:点)?\s*(?:最大能量护盾|能量护盾上限)|(?:最大能量护盾|能量护盾上限)\s*\+?(\d+))")
+_MAX_MANA_MOD_RE = re.compile(r"(?:\+?(\d+)\s*(?:点)?\s*(?:最大魔力|魔力上限)|(?:最大魔力|魔力上限)\s*\+?(\d+))")
+_LIFE_ON_HIT_MOD_RE = re.compile(
+    r"(?:每)?(?:击中|命中)(?:一名|一个)?敌人(?:时)?(?:获得|回复)\s*(\d+)\s*点生命"
+    r"|(?:击中|命中)(?:时)?(?:获得|回复)\s*(\d+)\s*点生命"
+    r"|gain\s*(\d+)\s*life\s*(?:per|on)\s*(?:enemy\s*)?hit",
+    re.I,
+)
+_LIFE_ON_KILL_MOD_RE = re.compile(
+    r"(?:每)?(?:击败|击杀)(?:一名|一个)?敌人(?:时)?(?:获得|回复)\s*(\d+)\s*点生命"
+    r"|(?:击败|击杀)(?:时)?(?:获得|回复)\s*(\d+)\s*点生命"
+    r"|gain\s*(\d+)\s*life\s*on\s*kill",
+    re.I,
+)
+
+
+def _first_capture(match: re.Match[str] | None) -> str:
+    if not match:
+        return ""
+    for group in match.groups():
+        if group not in (None, ""):
+            return str(group)
+    return ""
+
+
 BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -902,9 +929,9 @@ def _parse_offense_mods(
             acc_val += float(macc.group(1) or macc.group(2)) * tr_mult
             continue
         if float(sw.get("mana", 0.0)) >= 1.4:
-            mmn = re.search(r"\+?(\d+)\s*(?:最大)?魔力|魔力上限\s*\+?(\d+)", s)
+            mmn = _MAX_MANA_MOD_RE.search(s)
             if mmn and "%" not in s:
-                mana_off += float(mmn.group(1) or mmn.group(2)) * tr_mult
+                mana_off += float(_first_capture(mmn) or 0) * tr_mult
 
     # 多进攻词缀组合协同加分（双/三点伤、点伤+增伤/攻速/技能等级等叠加总 DPS 跃迁！）
     if best_lv > 0:
@@ -1026,6 +1053,8 @@ def _score_live_listing(
 
     life_val = 0.0
     life_eff = 0.0
+    life_on_hit_val = 0.0
+    life_on_kill_val = 0.0
     es_mod_val = 0.0
     mana_val = 0.0
     mana_reg_val = 0.0
@@ -1038,17 +1067,23 @@ def _score_live_listing(
         d_mult = _tier_roll_multiplier(mm_meta.get("tier_num"), mm_meta.get("roll_pct"))
         # 防御词缀 T 阶权重温和收敛在 [0.60, 1.25]，既奖高 T 又保留基础凑抗/凑血价值
         d_mult_soft = max(0.60, min(1.25, 0.45 + 0.55 * d_mult))
-        ml = re.search(r"\+?(\d+)\s*(?:最大)?生命|生命上限\s*\+?(\d+)", mt)
+        ml = _MAX_LIFE_MOD_RE.search(mt)
         if ml and "%" not in mt:
-            v = float(ml.group(1) or ml.group(2))
+            v = float(_first_capture(ml) or 0)
             life_val += v
             life_eff += v * d_mult_soft
-        mes = re.search(r"\+?(\d+)\s*(?:最大)?能量护盾|能量护盾上限\s*\+?(\d+)", mt)
+        mloh = _LIFE_ON_HIT_MOD_RE.search(mt)
+        if mloh:
+            life_on_hit_val += float(_first_capture(mloh) or 0)
+        mlok = _LIFE_ON_KILL_MOD_RE.search(mt)
+        if mlok:
+            life_on_kill_val += float(_first_capture(mlok) or 0)
+        mes = _MAX_ES_MOD_RE.search(mt)
         if mes and "%" not in mt:
-            es_mod_val += float(mes.group(1) or mes.group(2)) * d_mult_soft
-        mmn = re.search(r"\+?(\d+)\s*(?:最大)?魔力|魔力上限\s*\+?(\d+)", mt)
+            es_mod_val += float(_first_capture(mes) or 0) * d_mult_soft
+        mmn = _MAX_MANA_MOD_RE.search(mt)
         if mmn and "%" not in mt:
-            mana_val += float(mmn.group(1) or mmn.group(2)) * d_mult_soft
+            mana_val += float(_first_capture(mmn) or 0) * d_mult_soft
         mmr = re.search(r"魔力回复率提高\s*(\d+)%", mt)
         if mmr:
             mana_reg_val += float(mmr.group(1))
@@ -1134,6 +1169,10 @@ def _score_live_listing(
             highlights.append(f"{sockets_n}孔")
         if is_belt and charm_slots >= 1:
             highlights.append(f"腰带{charm_slots}咒符位(总{total_charm_slots})")
+        if life_on_hit_val > 0:
+            highlights.append(f"击中回{int(round(life_on_hit_val))}命")
+        if life_on_kill_val > 0:
+            highlights.append(f"击杀回{int(round(life_on_kill_val))}命")
         if any(k in f"{entry.get('name', '')} {item.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权")):
             highlights.append("⚠️随机词缀暗金(买前核对词条)")
         if corrupted and socketed_names:
@@ -1193,6 +1232,10 @@ def _score_live_listing(
                 res_parts.append(f"{_rcn}+{int(round(_rv))}%")
         if res_parts:
             def_tags.append("/".join(res_parts[:4]))
+        if life_on_hit_val > 0:
+            def_tags.append(f"击中回{int(round(life_on_hit_val))}命")
+        if life_on_kill_val > 0:
+            def_tags.append(f"击杀回{int(round(life_on_kill_val))}命")
         if armour_to_ele >= 15 and float(sw.get("armour_to_ele", 0.6)) >= 0.3:
             def_tags.append(f"{int(round(armour_to_ele))}%护甲转元素")
         if attr_total >= 15:
@@ -1523,9 +1566,9 @@ def _score_worn_item(
     ms_val = 0.0
     for m in mods:
         ms = str(m)
-        ml = re.search(r"\+?(\d+)\s*(?:最大)?生命|生命上限\s*\+?(\d+)", ms)
+        ml = _MAX_LIFE_MOD_RE.search(ms)
         if ml and "%" not in ms:
-            life_val += float(ml.group(1) or ml.group(2))
+            life_val += float(_first_capture(ml) or 0)
         mm = re.search(r"移动速度提高\s*(\d+)%", ms)
         if mm:
             ms_val = max(ms_val, float(mm.group(1)))
@@ -2111,17 +2154,17 @@ def _cn_mods_to_pob_lines(mod_texts: list[str]) -> list[str]:
             continue
 
         # 6. 生命 / 能量护盾 / 魔力 / 护甲转元素 / 抗性 / 移速 / 三维
-        ml = re.search(r"\+?(\d+)\s*(?:最大)?生命|生命上限\s*\+?(\d+)", s)
+        ml = _MAX_LIFE_MOD_RE.search(s)
         if ml and "%" not in s:
-            out.append(f"+{ml.group(1) or ml.group(2)} to maximum Life")
+            out.append(f"+{_first_capture(ml)} to maximum Life")
             continue
-        mes = re.search(r"\+?(\d+)\s*(?:最大)?能量护盾|能量护盾上限\s*\+?(\d+)", s)
+        mes = _MAX_ES_MOD_RE.search(s)
         if mes and "%" not in s:
-            out.append(f"+{mes.group(1) or mes.group(2)} to maximum Energy Shield")
+            out.append(f"+{_first_capture(mes)} to maximum Energy Shield")
             continue
-        mmn = re.search(r"\+?(\d+)\s*(?:最大)?魔力|魔力上限\s*\+?(\d+)", s)
+        mmn = _MAX_MANA_MOD_RE.search(s)
         if mmn and "%" not in s:
-            out.append(f"+{mmn.group(1) or mmn.group(2)} to maximum Mana")
+            out.append(f"+{_first_capture(mmn)} to maximum Mana")
             continue
         ma = re.search(r"(\d+)%\s*的?护甲.*作用于.*(?:元素|火焰|冰霜|闪电)", s)
         if ma:
