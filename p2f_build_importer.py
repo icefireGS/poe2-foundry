@@ -2382,6 +2382,24 @@ def run_plan_passive_tree_for_budget(
     }
 
 
+def _extract_pob_attr_choices_from_xml(xml_text: str) -> dict[str, str]:
+    """从 PoB2 XML <Tree><Spec><Overrides><AttributeOverride strNodes=... dexNodes=... intNodes=.../> 提取每个 +5 过路属性小点的真实选择。"""
+    out: dict[str, str] = {}
+    try:
+        root = ET.fromstring(xml_text)
+        ao = root.find(".//Tree/Spec/Overrides/AttributeOverride")
+        if ao is not None:
+            for ak, attr_name in (("str", "strNodes"), ("dex", "dexNodes"), ("int", "intNodes")):
+                raw = str(ao.attrib.get(attr_name) or "")
+                for nid in raw.split(","):
+                    nid_s = nid.strip()
+                    if nid_s:
+                        out[nid_s] = ak
+    except Exception:
+        pass
+    return out
+
+
 def get_saved_tree_sync_payload() -> dict[str, Any]:
     """返回本地 AI 现阶段方案（ai_plan）、目标满级树（target）与我的国服角色树（mine），供前端一键同步/切换。"""
     base_dir = Path(__file__).resolve().parent
@@ -2442,6 +2460,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
                     "ascendancy": str(ov.get("class") or ""),
                     "node_ids": m_ids,
                     "asc_choices": list(pt.get("asc_choices") or []),
+                    "attr_choices": dict(pt.get("attr_choices") or {}),
                     "label": f"我的国服号: {ov.get('name','?')} Lv.{ov.get('level','?')}",
                 }
         except Exception:
@@ -2451,6 +2470,32 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
         target["asc_choices"] = _extract_asc_choices(target["node_ids"])
     if ai_plan is not None and not ai_plan.get("asc_choices") and ai_plan.get("node_ids"):
         ai_plan["asc_choices"] = _extract_asc_choices(ai_plan["node_ids"])
+
+    # 为 target / ai_plan 自动补齐每个 +5 能力小点所选属性（力量/敏捷/智慧）
+    pob_attr_map: dict[str, str] = {}
+    dbg_xml_p = base_dir / "last_pob_debug.xml"
+    if dbg_xml_p.exists():
+        try:
+            pob_attr_map = _extract_pob_attr_choices_from_xml(dbg_xml_p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pass
+    mine_attr_map = dict((mine or {}).get("attr_choices") or {})
+    if target is not None and pob_attr_map:
+        t_ids = {str(x) for x in (target.get("node_ids") or [])}
+        target["attr_choices"] = {k: v for k, v in pob_attr_map.items() if k in t_ids}
+    if ai_plan is not None and ai_plan.get("node_ids"):
+        a_ids = [str(x) for x in (ai_plan.get("node_ids") or [])]
+        merged_a = dict(ai_plan.get("attr_choices") or {})
+        for nid in a_ids:
+            if nid in merged_a:
+                continue
+            if nid in pob_attr_map:
+                merged_a[nid] = pob_attr_map[nid]
+            elif nid in mine_attr_map:
+                merged_a[nid] = mine_attr_map[nid]
+        if merged_a:
+            ai_plan["attr_choices"] = merged_a
+
     for obj in (ai_plan, target, mine):
         if isinstance(obj, dict):
             cls_hint = obj.get("class_name") or obj.get("ascendancy") or ""
@@ -2608,6 +2653,19 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
         const origN = window.__P2F_ORIG_NODE_PROPS[pid].n;
         pnd.n = `${origN} → [已选: ${ch.choice}]`;
         pnd.s = Array.isArray(ch.stats) && ch.stats.length ? [...ch.stats] : [`已选分支：${ch.choice}`];
+      }
+      // 3c. +5 过路能力小点具体选择覆盖（力量 / 敏捷 / 智慧，同时更新鼠标悬停提示与右侧已激活加成汇总！）
+      const attrChoices = (ts.attr_choices && typeof ts.attr_choices === "object") ? ts.attr_choices : {};
+      const attrCnMap = { str: "力量", dex: "敏捷", int: "智慧" };
+      for (const [aid, ak] of Object.entries(attrChoices)) {
+        const and = TREE.nodes[String(aid)];
+        const acn = attrCnMap[String(ak || "").toLowerCase()];
+        if (!and || !acn) continue;
+        if (!window.__P2F_ORIG_NODE_PROPS[aid]) {
+          window.__P2F_ORIG_NODE_PROPS[aid] = { n: and.n, s: Array.isArray(and.s) ? [...and.s] : [] };
+        }
+        and.n = `+5 ${acn}（能力小点）`;
+        and.s = [`+5 ${acn}`];
       }
 
       let mainAdded = 0, ascAdded = 0;

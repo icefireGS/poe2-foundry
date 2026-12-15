@@ -331,7 +331,18 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
     keystones: list[dict[str, Any]] = []
     notables: list[dict[str, Any]] = []
     asc_choices: list[dict[str, Any]] = []
+    attr_choices: dict[str, str] = {}
     unmatched = 0
+
+    for _ov_nid, _ov_val in skill_overrides.items():
+        if isinstance(_ov_val, dict):
+            _oid = str(_ov_val.get("id") or "").lower()
+            if "strength" in _oid or int(_ov_val.get("grantedStrength") or 0) > 0:
+                attr_choices[str(_ov_nid)] = "str"
+            elif "dexterity" in _oid or int(_ov_val.get("grantedDexterity") or 0) > 0:
+                attr_choices[str(_ov_nid)] = "dex"
+            elif "intelligence" in _oid or int(_ov_val.get("grantedIntelligence") or 0) > 0:
+                attr_choices[str(_ov_nid)] = "int"
 
     cls_sw_map: dict[str, dict[str, Any]] = {}
     try:
@@ -440,6 +451,7 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
             "real_ascendancy_points": real_asc_points,
             "ascendancy_nodes": asc_nodes,
             "asc_choices": asc_choices,
+            "attr_choices": attr_choices,
             "weapon_set_nodes": weapon_set_nodes,
             "keystones": keystones,
             "notables": notables,
