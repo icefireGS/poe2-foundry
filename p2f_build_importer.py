@@ -3000,6 +3000,34 @@ def _start_pob2_auto_update_bg() -> None:
     threading.Thread(target=_job, daemon=True).start()
 
 
+def record_chat_audit(mode: str, user_messages: Any, result: Any) -> None:
+    """将每轮 P2F 问答（含工具调用与多专家轨迹）安全落盘到本地 last_chat_audit.json / chat_audit_log.jsonl（已列入 .gitignore），便于随时复盘核查。"""
+    if not isinstance(result, dict):
+        return
+    try:
+        base_dir = Path(__file__).resolve().parent
+        last_q = ""
+        if isinstance(user_messages, list):
+            for m in reversed(user_messages):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    last_q = str(m.get("content") or "")
+                    break
+        rec = {
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "mode": mode,
+            "user_question": last_q[:4000],
+            "reply": str(result.get("reply") or ""),
+            "route_info": result.get("route_info"),
+            "tool_trace": result.get("tool_trace") or [],
+            "expert_trace": result.get("expert_trace") or [],
+        }
+        (base_dir / "last_chat_audit.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        with (base_dir / "chat_audit_log.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def install_into_p2f() -> None:
     """将 import_build_code / calc_pob_dps / check_pob2_update 零侵入挂载到 P2F 的单 Agent 与 4 位多专家中。"""
     import agent_demo
@@ -3172,6 +3200,17 @@ def install_into_p2f() -> None:
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler_self.path).query)
                 cls_q = (qs.get("class", [""])[0] or "").strip()
                 _send_cors_json(handler_self, {"ok": True, "class": cls_q, "overrides": get_class_switchable_overrides(cls_q)})
+                return
+            if path_only == "/api/ext_last_chat":
+                audit_p = Path(__file__).resolve().parent / "last_chat_audit.json"
+                if audit_p.exists():
+                    try:
+                        _send_cors_json(handler_self, {"ok": True, "audit": json.loads(audit_p.read_text(encoding="utf-8"))})
+                        return
+                    except Exception as e:
+                        _send_cors_json(handler_self, {"ok": False, "error": str(e)}, 500)
+                        return
+                _send_cors_json(handler_self, {"ok": True, "audit": None, "message": "尚无已记录的会话"})
                 return
             if path_only == "/api/ext_inbox":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler_self.path).query)

@@ -8,6 +8,11 @@ last_pob_debug.xml
 last_pob_profile.md
 last_ext_import.json
 last_ext_profile.md
+last_tree_sync.json
+last_ai_tree_plan.json
+last_shopping_list.md
+last_chat_audit.json
+chat_audit_log.jsonl
 output/runtime_settings.json
 __pycache__/
 *.pyc

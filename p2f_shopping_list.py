@@ -1417,14 +1417,21 @@ def install_into_p2f() -> None:
         if hasattr(web_ui, "build_system_prompt"):
             web_ui.build_system_prompt = wrapped_prompt
 
-    # 3. 拦截单 Agent 与多专家出口：凡是本轮调过购物清单但大模型/汇总器把国服市集 URL 裁掉的，100% 自动原样附在回答末尾！
+    # 3. 拦截单 Agent 与多专家出口：凡是本轮调过购物清单但大模型/汇总器把国服市集 URL 裁掉的，100% 自动原样附在回答末尾，并落盘会话审计日志！
     if hasattr(multi_agent, "run_multi_agent") and not getattr(multi_agent.run_multi_agent, "_p2f_shopping_wrapped", False):
         orig_rma = multi_agent.run_multi_agent
 
         def wrapped_rma(*args: Any, **kwargs: Any):
             t0 = time.time()
             res = orig_rma(*args, **kwargs)
-            return _attach_shopping_table_if_stripped(res, t0)
+            res = _attach_shopping_table_if_stripped(res, t0)
+            try:
+                import p2f_build_importer as _bi_aud
+                u_msgs = args[1] if len(args) > 1 else kwargs.get("user_messages")
+                _bi_aud.record_chat_audit("multi_agent", u_msgs, res)
+            except Exception:
+                pass
+            return res
 
         wrapped_rma._p2f_shopping_wrapped = True  # type: ignore[attr-defined]
         multi_agent.run_multi_agent = wrapped_rma
@@ -1437,7 +1444,14 @@ def install_into_p2f() -> None:
         def wrapped_rc(*args: Any, **kwargs: Any):
             t0 = time.time()
             res = orig_rc(*args, **kwargs)
-            return _attach_shopping_table_if_stripped(res, t0)
+            res = _attach_shopping_table_if_stripped(res, t0)
+            try:
+                import p2f_build_importer as _bi_aud
+                u_msgs = args[0] if len(args) > 0 else kwargs.get("user_messages")
+                _bi_aud.record_chat_audit("single_agent", u_msgs, res)
+            except Exception:
+                pass
+            return res
 
         wrapped_rc._p2f_shopping_wrapped = True  # type: ignore[attr-defined]
         web_ui.run_chat = wrapped_rc
