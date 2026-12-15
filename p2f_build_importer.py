@@ -1726,7 +1726,8 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                     f"按 Lv.{my_lvl} 等级点 + 战役任务点 24 - 万兵之主「多重大师」6 点转换计算；{_wpn_note}），"
                     "**严禁直接照搬满级目标的 128 点树**！请天赋树专家务必调用 `plan_passive_tree_for_budget("
                     f"budget_points={eff_budget}, priority_targets=[按当前转型优先级排序的核心基石/大点], ascendancy_targets=[优先升华大点])`，"
-                    "生成一套严格 ≤ 当前点数的现阶段可执行加点与洗点差异清单——调用后系统会自动将该现阶段方案同步绘制到右侧天赋树视图！\n\n"
+                    "生成一套严格 ≤ 当前点数的现阶段可执行加点与洗点差异清单——调用后系统会自动将该现阶段方案同步绘制到右侧天赋树视图！"
+                    "**汇报时必须直接引用工具返回的 `budget_points / spent_main_points / remaining_main_points`，不得再用当前树或武器组点数自行二次加减，也不得把剩余未用点算成已用点；若 remaining_main_points>0，要明确写「余 N 点未用」。**\n\n"
                     + my_md
                 )
         except Exception:
@@ -2330,6 +2331,29 @@ def run_plan_passive_tree_for_budget(
             alloc_main.update(path)
             cand_targets = [x for x in cand_targets if x not in alloc_main]
             included.append({"name": nodes[cid].get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "顺路补强(目标树)"})
+
+        # 6b. 若目标大点/珠宝槽已经补不进去、仍有剩余预算，用目标树普通小点顺路补满，
+        #     避免出现「预算 79、方案只用了 74/76、AI 自己再算错」的缺口感。
+        while (len(alloc_main) - 1) < budget_points:
+            rem = budget_points - (len(alloc_main) - 1)
+            cand_small = [
+                nid for nid in target_pob_ids
+                if nid not in alloc_main
+                and not nodes[nid].get("asc")
+                and nodes[nid].get("t") in ("小天赋", "专精")
+                and str(nodes[nid].get("n") or "") not in ("Attribute(能力)",)
+            ]
+            best_small: tuple[int, str, list[str]] | None = None
+            for cid in cand_small:
+                p = _shortest_path(alloc_main, cid, "main")
+                if p and 0 < len(p) <= rem:
+                    if best_small is None or len(p) < best_small[0]:
+                        best_small = (len(p), cid, p)
+            if best_small is None:
+                break
+            cost, cid, path = best_small
+            alloc_main.update(path)
+            included.append({"name": nodes[cid].get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "补满剩余预算(目标小点)"})
 
     # 7. 规划升华树（严格 ≤ asc_budget；精准识别 1.0 万兵之主等「0 点免费子选项节点」如 Artefacts / Weapon Mastery，避免把免费子选项误算进升华点！）
     def _is_free_asc_subchoice(nid: str) -> bool:
