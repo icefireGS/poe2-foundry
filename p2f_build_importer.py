@@ -2831,7 +2831,37 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     }
   }
 
-  setTimeout(() => { injectTreeSyncButtons(); hookClassSwitchableAutoApply(); applyClassSwitchableOverridesForCurrentTree(); pollInbox(); }, 350);
+  function _upgradeLinksHtml(html) {
+    if (typeof html !== "string") return html;
+    html = html.replace(/&lt;br\s*\/?&gt;/gi, "<br/>");
+    return html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)<>"]+)\)/g, (_, label, rawUrl) => {
+      const safeUrl = rawUrl.replace(/&amp;/g, "&");
+      const isTrade = /poe\.game\.qq\.com\/trade/i.test(safeUrl);
+      const style = isTrade
+        ? "display:inline-flex;align-items:center;gap:3px;padding:3px 9px;border-radius:6px;background:rgba(212,166,74,0.16);border:1px solid rgba(212,166,74,0.55);color:#f0bd63;font-weight:700;text-decoration:none;white-space:nowrap;"
+        : "color:#70c8ff;text-decoration:underline;";
+      return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="${style}">${label} ↗</a>`;
+    });
+  }
+
+  function hookMarkdownLinks() {
+    if (typeof renderMarkdown === "function" && !renderMarkdown._p2fLinkWrapped) {
+      const origMd = renderMarkdown;
+      window.renderMarkdown = function() {
+        return _upgradeLinksHtml(origMd.apply(this, arguments));
+      };
+      window.renderMarkdown._p2fLinkWrapped = true;
+    }
+    // 顺手把页面刷新时已渲染的旧消息气泡里的 [文本](https://...) 也升级成可点击按钮
+    document.querySelectorAll(".msg.assistant .bubble, .msg.assistant").forEach(el => {
+      if (el.innerHTML && /\]\(https?:\/\//.test(el.innerHTML)) {
+        el.innerHTML = _upgradeLinksHtml(el.innerHTML);
+      }
+    });
+  }
+
+  hookMarkdownLinks();
+  setTimeout(() => { hookMarkdownLinks(); injectTreeSyncButtons(); hookClassSwitchableAutoApply(); applyClassSwitchableOverridesForCurrentTree(); pollInbox(); }, 350);
   setInterval(pollInbox, 1200);
 })();
 </script>

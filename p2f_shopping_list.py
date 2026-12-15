@@ -13,6 +13,7 @@ import json
 import math
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +25,10 @@ P2F_ROOT = Path(__file__).resolve().parent
 P2V_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault")
 APPRAISER_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-cn-appraiser")
 MY_CHAR_PATH = P2F_ROOT / "my_cn_character.json"
+LAST_SHOPPING_MD_PATH = P2F_ROOT / "last_shopping_list.md"
+
+_SHOPPING_LOCK = threading.Lock()
+_LAST_SHOPPING_CAPTURE: dict[str, Any] = {"ts": 0.0, "markdown": ""}
 
 SHOPPING_TOOL_NAME = "generate_build_shopping_list"
 
@@ -1268,7 +1273,7 @@ def run_generate_build_shopping_list(
     for r in rows:
         flt_txt = "；".join(r["matched_filters"][:4]) if r["matched_filters"] else (r["note"] or "按部位底材筛选")
         md_lines.append(
-            f"| {r['priority']} | {r['slot']} | **{r['name']}**<br>{flt_txt} | {r['wear_status']} | {r['owned_status']} | {r['price_display']} ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
+            f"| {r['priority']} | {r['slot']} | **{r['name']}** · {flt_txt} | {r['wear_status']} | {r['owned_status']} | {r['price_display']} ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
         )
 
     # 附加 v2 穿戴达标与动态调平方案（满抗 × 等级 × 属性 × 符文/天赋）
@@ -1313,6 +1318,15 @@ def run_generate_build_shopping_list(
     md_lines.append("")
     md_lines.append("> 💡 **采购小贴士**：点击右侧 `[🛒 前往采购]` 直接打开国服官网市集并自动填好筛选条件；建议先按上方「符文+天赋小点调平方案」补平缺口，比硬买高价三抗/属性装省 50% 以上预算！")
 
+    md_table = "\n".join(md_lines)
+    with _SHOPPING_LOCK:
+        _LAST_SHOPPING_CAPTURE["ts"] = time.time()
+        _LAST_SHOPPING_CAPTURE["markdown"] = md_table
+    try:
+        LAST_SHOPPING_MD_PATH.write_text(md_table, encoding="utf-8")
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "build_name": build_name or "目标构筑",
@@ -1325,8 +1339,24 @@ def run_generate_build_shopping_list(
         "total_needed_div": round(total_needed_ex / max(1.0, div_rate), 2),
         "items": rows,
         "constraints": constraints,
-        "markdown_table": "\n".join(md_lines),
+        "markdown_table": md_table,
     }
+
+
+def _attach_shopping_table_if_stripped(result: Any, turn_start_ts: float) -> Any:
+    """兜底挂载：若本轮调用了 generate_build_shopping_list 但多专家汇总/精简模式把国服市集链接吞掉了，自动原样附在回答末尾！"""
+    if not isinstance(result, dict):
+        return result
+    with _SHOPPING_LOCK:
+        cap_ts = float(_LAST_SHOPPING_CAPTURE.get("ts") or 0.0)
+        cap_md = str(_LAST_SHOPPING_CAPTURE.get("markdown") or "")
+    if cap_ts < turn_start_ts or not cap_md:
+        return result
+    reply = str(result.get("reply") or "")
+    if "poe.game.qq.com/trade2" not in reply:
+        result = dict(result)
+        result["reply"] = (reply.rstrip() + "\n\n---\n\n" + cap_md).strip()
+    return result
 
 
 def install_into_p2f() -> None:
@@ -1386,3 +1416,28 @@ def install_into_p2f() -> None:
         agent_demo.build_system_prompt = wrapped_prompt
         if hasattr(web_ui, "build_system_prompt"):
             web_ui.build_system_prompt = wrapped_prompt
+
+    # 3. 拦截单 Agent 与多专家出口：凡是本轮调过购物清单但大模型/汇总器把国服市集 URL 裁掉的，100% 自动原样附在回答末尾！
+    if hasattr(multi_agent, "run_multi_agent") and not getattr(multi_agent.run_multi_agent, "_p2f_shopping_wrapped", False):
+        orig_rma = multi_agent.run_multi_agent
+
+        def wrapped_rma(*args: Any, **kwargs: Any):
+            t0 = time.time()
+            res = orig_rma(*args, **kwargs)
+            return _attach_shopping_table_if_stripped(res, t0)
+
+        wrapped_rma._p2f_shopping_wrapped = True  # type: ignore[attr-defined]
+        multi_agent.run_multi_agent = wrapped_rma
+        if hasattr(web_ui, "run_multi_agent"):
+            web_ui.run_multi_agent = wrapped_rma
+
+    if hasattr(web_ui, "run_chat") and not getattr(web_ui.run_chat, "_p2f_shopping_wrapped", False):
+        orig_rc = web_ui.run_chat
+
+        def wrapped_rc(*args: Any, **kwargs: Any):
+            t0 = time.time()
+            res = orig_rc(*args, **kwargs)
+            return _attach_shopping_table_if_stripped(res, t0)
+
+        wrapped_rc._p2f_shopping_wrapped = True  # type: ignore[attr-defined]
+        web_ui.run_chat = wrapped_rc
