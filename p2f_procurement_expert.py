@@ -76,7 +76,8 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
             "逐件计算暗金精准 Roll% 或稀有装 P2V 品质分，用帕累托前沿踢掉溢价坑货，"
             "再用多选背包动态规划求出严格 ≤ 总预算、综合战力与满抗/属性达标收益最大的最优购买组合，"
             "并会对照当前角色穿戴与上一份清单，自动识别已购装备、累计抵扣预算并锁定已购部位（不重复购买），"
-            "已购重算默认复用上一份完整方案，不重新全量查询市集（速度快、避免时间差被抢），需要时才全量刷新；"
+            "已购重算默认复用上一份完整方案，不重新全量查询市集（速度快、避免时间差被抢），"
+            "并逐条校验上轮已选挂单是否仍在售；已售件剔除并提示，需要时才全量刷新；"
             "并附买成品 vs 自己做装对比、ROI 购买顺序、超预算暗金过渡方案及全部可点击国服市集直达按钮！"
             "凡用户询问「我有 X 预算怎么买最值」「帮我比价/挑性价比最高的装备」「按我预算配一套购物清单」"
             "或「我买了一些装备，按现状重新算」时必须调用！"
@@ -116,7 +117,7 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
                 "refresh_mode": {
                     "type": "string",
                     "enum": ["auto", "fast", "full"],
-                    "description": "auto（默认）：有已购件且上一份完整方案仍新/同 BD/同总预算时，复用上轮挂单快速重算，不重新全量查市集；fast：强制复用；full：强制重新全量查询市集（仅用户明确说“重新查市集/全量刷新/重新比价/刷新挂单”时用）",
+                    "description": "auto（默认）：有已购件且上一份完整方案仍新/同 BD/同总预算时，复用上轮挂单快速重算，并逐条校验已选挂单是否仍在售，不重新全量查市集；fast：强制复用（仍逐条校验已选挂单）；full：强制重新全量查询市集（仅用户明确说“重新查市集/全量刷新/重新比价/刷新挂单”时用）",
                 },
                 "extra_attr_reqs": {
                     "type": "object",
@@ -2951,12 +2952,137 @@ def _can_fast_replan(
     return True
 
 
+def _verify_fast_plan_listings(
+    items: list[dict[str, Any]],
+    base_url: str,
+    league: str,
+    cookie: str,
+    div_rate: float,
+    chaos_rate: float = 2.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """快速重算专用：只逐条校验上轮已选挂单是否还在售，不做全量搜索。
+
+    返回 (仍然保留的条目, 已售/下架条目, 未校验条目, 统计)。
+    校验使用上一轮精准直达链接里的 q（卖家账号 + 精确价格 + 词缀/类型），
+    搜索到挂单后再 fetch 核对装备名/底材；没有精准链接的预估档只标记未校验、不误删。
+    """
+    kept: list[dict[str, Any]] = []
+    sold: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    summary = {"total": len(items or []), "checked": 0, "available": 0, "sold": 0, "unverified": 0}
+    can_check = bool(cookie) and "在这里填入" not in cookie and bool(base_url) and bool(league)
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({})) if can_check else None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+        "Referer": f"{base_url}/trade2/search/poe2",
+        "Cookie": cookie,
+    } if can_check else {}
+    search_url = f"{base_url}/api/trade2/search/poe2/{urllib.parse.quote(league)}" if can_check else ""
+
+    for idx, item in enumerate(items or []):
+        exact = str(item.get("exact_trade_url") or "").strip()
+        if not exact:
+            rec = dict(item)
+            rec["verify_status"] = "unverified"
+            rec["verify_note"] = "无精准挂单链接（预估档/仅同类搜索），未校验具体挂单"
+            unverified.append(rec)
+            kept.append(rec)
+            summary["unverified"] += 1
+            continue
+        if not can_check or op is None:
+            rec = dict(item)
+            rec["verify_status"] = "unverified"
+            rec["verify_note"] = "未配置市集 Cookie/配置，无法校验挂单"
+            unverified.append(rec)
+            kept.append(rec)
+            summary["unverified"] += 1
+            continue
+        try:
+            q_raw = urllib.parse.parse_qs(urllib.parse.urlparse(exact).query).get("q", [""])[0]
+            q = json.loads(q_raw)
+        except Exception:
+            rec = dict(item)
+            rec["verify_status"] = "unverified"
+            rec["verify_note"] = "精准链接无法解析，未校验挂单"
+            unverified.append(rec)
+            kept.append(rec)
+            summary["unverified"] += 1
+            continue
+
+        summary["checked"] += 1
+        try:
+            sdata = _trade2_http_json(op, search_url, headers, body=q, max_retries=2)
+            if not isinstance(sdata, dict):
+                raise RuntimeError("search failed")
+            if int(sdata.get("total") or 0) <= 0:
+                rec = dict(item)
+                rec["verify_status"] = "sold"
+                rec["verify_note"] = "精准挂单已不在市集（已售/下架/改价）"
+                sold.append(rec)
+                summary["sold"] += 1
+                continue
+            ids = list(sdata.get("result") or [])[:3]
+            if not ids:
+                rec = dict(item)
+                rec["verify_status"] = "sold"
+                rec["verify_note"] = "精准挂单已不在市集（已售/下架/改价）"
+                sold.append(rec)
+                summary["sold"] += 1
+                continue
+            if idx > 0:
+                time.sleep(0.25)
+            fetch_url = f"{base_url}/api/trade2/fetch/{','.join(ids)}?query={urllib.parse.quote(str(sdata.get('id') or ''))}&realm=poe2"
+            fdata = _trade2_http_json(op, fetch_url, headers, body=None, max_retries=2)
+            if not isinstance(fdata, dict):
+                raise RuntimeError("fetch failed")
+            matched = False
+            for row in fdata.get("result") or []:
+                io = row.get("item") or {}
+                nm = _strip_cn_markup(io.get("name") or "")
+                base = _strip_cn_markup(io.get("baseType") or io.get("typeLine") or "")
+                type_line = _strip_cn_markup(io.get("typeLine") or base)
+                rarity = str(io.get("rarity") or "").lower()
+                if _plan_item_identity(item).get("rarity") == "rare":
+                    disp = f"{type_line or base}「{nm}」" if nm else (type_line or base)
+                else:
+                    disp = nm or type_line or base
+                if _match_plan_item_to_gear(item, [{"slot": "", "name": disp, "rarity": rarity}]):
+                    matched = True
+                    break
+            if matched:
+                rec = dict(item)
+                rec["verify_status"] = "available"
+                rec["verify_note"] = "精准挂单仍在售"
+                kept.append(rec)
+                summary["available"] += 1
+            else:
+                rec = dict(item)
+                rec["verify_status"] = "sold"
+                rec["verify_note"] = "同卖家/同价位挂单已不是原装备（疑似售出/改价）"
+                sold.append(rec)
+                summary["sold"] += 1
+        except Exception:
+            rec = dict(item)
+            rec["verify_status"] = "unverified"
+            rec["verify_note"] = "校验请求失败（限速/网络），未确认挂单状态"
+            unverified.append(rec)
+            kept.append(rec)
+            summary["unverified"] += 1
+
+    return kept, sold, unverified, summary
+
+
 def _run_fast_replan(
     snapshot: dict[str, Any],
     purchase_deduction: dict[str, Any],
     requested_budget_ex: float,
     build_name: str,
     div_rate: float,
+    base_url: str = "",
+    league: str = "",
+    cookie: str = "",
 ) -> dict[str, Any]:
     """快速重算：不再全量查市集，沿用上一份完整方案的挂单，只处理已购抵扣/锁定/预算裁剪。"""
     available_ex = round(float(purchase_deduction.get("available_budget_ex") or 0.0), 1)
@@ -2978,6 +3104,10 @@ def _run_fast_replan(
         if _tracked_item_key(it) in purchased_keys:
             continue
         remaining.append(dict(it))
+
+    remaining, sold_items, unverified_items, listing_check = _verify_fast_plan_listings(
+        remaining, base_url, league, cookie, div_rate,
+    )
 
     reserve_prev = max(0.0, float(snapshot.get("socket_cost_ex") or 0.0) + float(snapshot.get("rune_cost_ex") or 0.0))
     pruned: list[dict[str, Any]] = []
@@ -3007,7 +3137,12 @@ def _run_fast_replan(
         f"预计落地 **{sl._fmt_price(estimated_total, div_rate)}**（剩余装备 `{sl._fmt_price(equipment_total, div_rate)}` + "
         f"沿用上轮符文/打孔估算 `{sl._fmt_price(reserve_used, div_rate)}`）｜ **预计结余**：`{sl._fmt_price(left_ex, div_rate)}`"
     )
-    md_lines.append("> ⚠️ 快速模式未重跑 PoB / 抗性 / 穿戴核算；链接可能已售或下架。需要最新市集与完整核算，请回复「全量刷新市集」。")
+    md_lines.append(
+        f"- **挂单校验**：只逐条核对上轮已选精准挂单 `{listing_check.get('checked', 0)}` 条："
+        f"仍在售 `{listing_check.get('available', 0)}`、已售/下架 `{listing_check.get('sold', 0)}`、"
+        f"未校验 `{listing_check.get('unverified', 0)}`（无精准链接/限速/网络）；**未全量查询市集**。"
+    )
+    md_lines.append("> ⚠️ 快速模式未重跑 PoB / 抗性 / 穿戴核算；已售件已从上表剔除，补位或更新挂单请回复「全量刷新市集」。")
 
     if purchased_items:
         md_lines.append("")
@@ -3075,6 +3210,25 @@ def _run_fast_replan(
         for k in keep_rows:
             md_lines.append(f"- **{k.get('slot','')}**：{k.get('summary','')}（{k.get('status','')}）")
 
+    if sold_items:
+        md_lines.append("")
+        md_lines.append(f"### ❌ 已售 / 下架（已从上表剔除，{len(sold_items)} 件）")
+        for it in sold_items:
+            md_lines.append(
+                f"- **{it.get('slot','')}**：**{it.get('name','')}** — {it.get('price_display','')}"
+                f"（{it.get('verify_note') or '精准挂单已失效'}）"
+            )
+        md_lines.append("> 这些件已释放预算；需要补位请回复「全量刷新市集」重新比价。")
+
+    if unverified_items:
+        md_lines.append("")
+        md_lines.append(f"### ⚠️ 未校验挂单（仍列出，点击前请确认，{len(unverified_items)} 件）")
+        for it in unverified_items:
+            md_lines.append(
+                f"- **{it.get('slot','')}**：**{it.get('name','')}** — {it.get('price_display','')}"
+                f"（{it.get('verify_note') or '未校验'}）"
+            )
+
     if pruned:
         md_lines.append("")
         md_lines.append(f"### ⏸️ 本次预算不足暂缓（{len(pruned)} 件）")
@@ -3134,6 +3288,9 @@ def _run_fast_replan(
         "remaining_ex": left_ex,
         "estimated_total_ex": estimated_total,
         "estimated_rune_socket_ex": reserve_used,
+        "sold_items": list(sold_items),
+        "unverified_items": list(unverified_items),
+        "listing_check": listing_check,
         "buy_count": len(remaining),
         "keep_count": len(keep_rows),
         "pruned_items": [f"{x.get('slot')}·{x.get('name')}" for x in pruned],
@@ -3227,6 +3384,7 @@ def run_optimize_budget_purchase(
         ):
             return _run_fast_replan(
                 _full_snap, purchase_deduction, requested_budget_ex, build_name, div_rate,
+                base_url=base_url, league=league, cookie=cookie,
             )
     use_lvl_cap = char_lvl if (char_lvl > 0 and enforce_wearable_now) else 0
     budget_tier = "starter" if budget_ex < div_rate * 1.5 else ("mid" if budget_ex < div_rate * 12 else "endgame")
@@ -4260,7 +4418,7 @@ def install_into_p2f() -> None:
                     "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
                     "5. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接**，严禁删改或截断 URL！"
                     "**实盘稀有装实际挂单的底材/名称/词缀必须以工具返回为准（如 `珠玉戒指「颅祭 灵指」`）；目标配装里的理想名称（如 `棱镜戒指…`）只是需求描述，严禁把它当成在售件名称；实际与目标明显不符时必须如实点明差异。**\n"
-                    "6. **按现状重算 / 已购自动抵扣 / 快速重算**：用户说「我买了一些装备」「按我现在身上重新算」「自动扣除已买预算」时，仍调用 `optimize_budget_purchase`，`budget` 仍传**原总预算**（如 `7D`）、`budget_mode` 默认 `total`；工具会读取当前穿戴与上一份清单，自动识别已购件、累计抵扣预算并锁定已购部位。**不要自己先行手算减预算，也不要把已购件再次列入购买表**；直接使用工具返回的「总预算 / 已购抵扣 / 本次可用预算」与 `deducted_items`。若用户明确说「只剩 X / 可用余额 X」，才传 `budget_mode='remaining'`；只有明确说「重新开始 / 别扣已购」才传 `reset_purchases=true`。**默认 `refresh_mode='auto'`：有已购件且上一份完整方案可用时，工具会复用上轮挂单快速重算，不重新全量查市集；绝对不要默认传 `full`。只有用户明确要求「重新查市集 / 全量刷新 / 重新比价 / 刷新挂单」时才传 `refresh_mode='full'`；用户说「不要查市集 / 沿用上次」时传 `refresh_mode='fast'`。若工具返回 `fast_replan=true`，回答必须注明“沿用上轮挂单、未全量查市集，链接可能已失效，需要时回复全量刷新”。**\n"
+                    "6. **按现状重算 / 已购自动抵扣 / 快速重算**：用户说「我买了一些装备」「按我现在身上重新算」「自动扣除已买预算」时，仍调用 `optimize_budget_purchase`，`budget` 仍传**原总预算**（如 `7D`）、`budget_mode` 默认 `total`；工具会读取当前穿戴与上一份清单，自动识别已购件、累计抵扣预算并锁定已购部位。**不要自己先行手算减预算，也不要把已购件再次列入购买表**；直接使用工具返回的「总预算 / 已购抵扣 / 本次可用预算」与 `deducted_items`。若用户明确说「只剩 X / 可用余额 X」，才传 `budget_mode='remaining'`；只有明确说「重新开始 / 别扣已购」才传 `reset_purchases=true`。**默认 `refresh_mode='auto'`：有已购件且上一份完整方案可用时，工具会复用上轮挂单快速重算，不重新全量查市集；绝对不要默认传 `full`。只有用户明确要求「重新查市集 / 全量刷新 / 重新比价 / 刷新挂单」时才传 `refresh_mode='full'`；用户说「不要查市集 / 沿用上次」时传 `refresh_mode='fast'`。快速模式会**逐条校验上轮已选精准挂单是否仍在售**（只查已选件，不是全量搜市集），已售件会从上表剔除并列入 `sold_items`；若工具返回 `sold_items` 非空，必须说明这些件已售/下架、需要补位时回复「全量刷新市集」；若 `unverified_items` 非空，要说明这些件因无精准链接/限速未能确认。快速模式回答必须注明“沿用上轮挂单、未全量查市集，已逐条校验已选挂单”。**\n"
                     "7. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱伤害分或 Roll 跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 逐件穿戴门槛有无超标及下一步攒钱最先升哪一件。\n"
                     "8. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
                     f"{logic_block}"
@@ -4290,7 +4448,8 @@ def install_into_p2f() -> None:
                         "\n\n【已购抵扣规则】若采购报告包含`已购装备自动抵扣`或`本次可用预算`，汇总时必须直接采用工具返回的"
                         "`总预算 / 已购抵扣 / 本次可用预算`，不得自行手算或把已购件重新列进购买表；"
                         "并简要说明已购了哪些件、本次剩余预算多少。若采购报告包含`快速模式`/`未全量查询市集`，"
-                        "汇总时必须保留“沿用上轮挂单、未全量查市集、链接可能失效、需要时回复全量刷新市集”的提示，"
+                        "汇总时必须保留“沿用上轮挂单、未全量查市集、已逐条校验已选挂单、需要时回复全量刷新市集”的提示；"
+                        "若报告包含`已售/下架`或`未校验挂单`，必须原样说明已售/未校验的件以及补位需全量刷新，"
                         "不得谎称已重新实时查询全部市集。"
                     )
                     msgs[-1] = last
