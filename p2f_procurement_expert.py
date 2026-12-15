@@ -1633,6 +1633,10 @@ def _score_worn_item(
         "total_charm_slots": total_charm_slots,
         "res": {k: round(st[k], 1) for k in ("fire", "cold", "light", "chaos")},
         "attrs": {k: round(st[k], 1) for k in ("str", "dex", "int")},
+        # 保留现穿件必须带上实际词缀，PoB2 批量 Δ 评估才能把“现穿基准”也纳入对比；
+        # 之前缺 mods 会导致 keep 场景缺失、候选被当成“凭空多一件装备”，同款暗金升级会被虚高成 +100% DPS。
+        "mods": list(mods),
+        "rarity": str(worn.get("rarity") or ""),
         "req_tag": "现穿",
         "summary": f"保留 [{str(worn.get('name') or '')[:14]}] (攻{int(round(off_s))}/防{int(round(def_s))}{extra_tag})",
         "is_keep": True,
@@ -2672,6 +2676,61 @@ def _save_purchase_state(state: dict[str, Any]) -> None:
         pass
 
 
+def _slot_match_key(slot_text: str) -> str:
+    s = re.sub(r"\s+", "", str(slot_text or "").lower())
+    if "武器组2" in s or "武器套ii" in s:
+        return "swap2_off" if ("副" in s or "off" in s) else "swap2_main"
+    if "武器组3" in s or "武器套iii" in s:
+        return "swap3_off" if ("副" in s or "off" in s) else "swap3_main"
+    if "珠宝" in s or "jewel" in s or "宝石孔" in s:
+        return "jewel"
+    if "左戒" in s or "leftring" in s:
+        return "left_ring"
+    if "右戒" in s or "rightring" in s:
+        return "right_ring"
+    if "戒指" in s or "ring" in s:
+        return "ring"
+    if "项链" in s or "amulet" in s:
+        return "amulet"
+    if "腰带" in s or "belt" in s:
+        return "belt"
+    if "头盔" in s or "helm" in s or "helmet" in s:
+        return "helmet"
+    if "胸甲" in s or "胸" in s or "chest" in s or "body" in s:
+        return "chest"
+    if "手套" in s or "glove" in s:
+        return "gloves"
+    if "鞋" in s or "靴" in s or "boot" in s:
+        return "boots"
+    if "副手" in s or "offhand" in s or "shield" in s:
+        return "offhand"
+    if "主手" in s or "weapon" in s:
+        return "main_hand"
+    if "药剂" in s or "咒符" in s or "flask" in s:
+        return "flask"
+    return s
+
+
+def _mod_signature(mods: list[Any] | None) -> set[str]:
+    """把词缀归一为可比签名（保留数值），用于识别同款暗金是否真的是同一 roll/同一挂单。"""
+    out: set[str] = set()
+    for raw in mods or []:
+        t = re.sub(r"^\[[^\]]+\]\s*", "", str(raw or "")).strip()
+        if not t:
+            continue
+        if t.startswith(("符文", "rune:")):
+            continue
+        if "羁绊" in t or t.lower().startswith("bonded"):
+            continue
+        if "镶嵌宝石" in t:
+            continue
+        t = t.lower()
+        t = t.replace("（", "(").replace("）", ")").replace("；", ";").replace("，", ",")
+        t = re.sub(r"\s+", " ", t).strip()
+        out.add(t)
+    return out
+
+
 def _iter_current_gear(my_char: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for slot, it in (my_char.get("slots") or {}).items():
@@ -2687,6 +2746,8 @@ def _iter_current_gear(my_char: dict[str, Any]) -> list[dict[str, Any]]:
             "name_key": _norm_gear_text(info.get("name") or ""),
             "base_key": _norm_gear_text(info.get("base") or ""),
             "rarity": str(it.get("rarity") or ""),
+            "slot_key": _slot_match_key(str(slot or "")),
+            "mods": list(it.get("mods") or []),
         })
     return out
 
@@ -2696,10 +2757,24 @@ def _match_plan_item_to_gear(plan_item: dict[str, Any], gear_items: list[dict[st
     pname = _norm_gear_text(p.get("name") or "")
     pbase = _norm_gear_text(p.get("base") or "")
     pdisp = _norm_gear_text(p.get("display") or "")
+    pslot = _slot_match_key(str(plan_item.get("slot") or ""))
+    pmods = _mod_signature(plan_item.get("mods") or [])
     for g in gear_items:
+        gslot = g.get("slot_key") or _slot_match_key(str(g.get("slot") or ""))
+        if pslot and gslot and pslot != gslot:
+            # 通用「戒指」可匹配左/右戒；其余部位（含珠宝/左右戒/主副手/武器组）必须一致。
+            if not ({pslot, gslot} <= {"ring", "left_ring", "right_ring"}):
+                continue
         gdisp = _norm_gear_text(g.get("name") or "")
         gname = g.get("name_key") or ""
         gbase = g.get("base_key") or ""
+        gmods = _mod_signature(g.get("mods") or [])
+        mods_ok = True
+        if pmods and gmods:
+            overlap = len(pmods & gmods) / max(1, len(pmods))
+            mods_ok = overlap >= 0.90
+        if not mods_ok:
+            continue
         if p.get("rarity") == "unique":
             if pname and pname in gdisp:
                 return g
@@ -2717,6 +2792,9 @@ def _match_plan_item_to_gear(plan_item: dict[str, Any], gear_items: list[dict[st
 
 
 def _tracked_item_key(item: dict[str, Any]) -> tuple[str, str, str]:
+    lid = str(item.get("listing_id") or "").strip()
+    if lid:
+        return (str(item.get("slot") or ""), "lid:" + lid, "")
     p = _plan_item_identity(item)
     return (
         str(item.get("slot") or ""),
@@ -3399,9 +3477,21 @@ def _build_slot_recommendations(
                 "name": str(c.get("name") or ""),
                 "summary": str(c.get("summary") or ""),
                 "quality": round(float(c.get("quality") or 0.0), 1),
+                "dq": round(max(0.0, float(c.get("quality") or 0.0) - float((b["options"][0].get("quality") or 0.0))), 1),
+                "pob_net_dps_pct": c.get("pob_net_dps_pct"),
+                "pob_net_ehp_pct": c.get("pob_net_ehp_pct"),
+                "is_keep": bool(c.get("is_keep")),
+                "priority": str(b.get("priority") or ""),
+                "price_ex": float(c.get("price_ex") or 0.0),
                 "price_display": str(c.get("price_display") or "0 E"),
                 "exact_trade_url": exact,
                 "trade_url": trade,
+                "listing_id": str(c.get("listing_id") or ""),
+                "account": str(c.get("account") or ""),
+                "mods": list(c.get("mods") or []),
+                "live_item_name": str(c.get("live_item_name") or ""),
+                "live_base_type": str(c.get("live_base_type") or ""),
+                "rarity": str(b.get("rarity") or ""),
                 "is_selected": is_sel,
             })
     return out
@@ -4262,54 +4352,73 @@ def run_optimize_budget_purchase(
         elif is_remaining_mode:
             md_lines.append(f"- **剩余预算模式**：本次可用 `{budget_disp}`；已购件已锁定，不再重复扣减。")
         md_lines.append("> 已购件按当前穿戴自动识别并锁定，不会再次出现在购买表；如实际成交价与上次清单不同，或购买了清单外装备，请告诉我可手动修正。")
-    md_lines.extend([
-        "",
-        "| 购买顺序 | 部位 | 最优入选方案与攻/防亮点 | 单件门槛 | 入选档位 | 净提升 / ROI | 实盘价格 | 国服市集直达 |",
-        "|---|---|---|---|---|---|---|---|",
-    ])
+    recs_by_slot: dict[str, list[dict[str, Any]]] = {}
+    for _rec in slot_recs:
+        recs_by_slot.setdefault(str(_rec.get("slot") or ""), []).append(_rec)
+    buy_order_by_slot = {str(r["slot"]): i for i, r in enumerate(buy_rows, 1)}
+    main_gain_by_slot: dict[str, str] = {}
     for order_no, r in enumerate(buy_rows, 1):
         pk = r["picked"]
-        rq_tag = pk.get("req_tag") or "无硬门槛"
         pob_parts: list[str] = []
-        if pk.get("pob_net_dps_pct") is not None and abs(float(pk["pob_net_dps_pct"])) >= 0.3:
+        if pk.get("pob_net_dps_pct") is not None and abs(float(pk["pob_net_dps_pct"])) >= 0.1:
             pob_parts.append(f"DPS {float(pk['pob_net_dps_pct']):+.1f}%")
-        if pk.get("pob_net_ehp_pct") is not None and abs(float(pk["pob_net_ehp_pct"])) >= 0.3:
+        if pk.get("pob_net_ehp_pct") is not None and abs(float(pk["pob_net_ehp_pct"])) >= 0.1:
             pob_parts.append(f"EHP {float(pk['pob_net_ehp_pct']):+.1f}%")
-        gain_cell = (f"**{' / '.join(pob_parts)}** (+{r['dq']:g}分)" if pob_parts else f"+{r['dq']:g}分 (ROI {r['roi']:g})")
-        ex_url = str(pk.get("exact_trade_url") or "").strip()
-        link_cell = (f"[🎯 精准直达]({ex_url}) · [同类]({r['trade_url']})" if ex_url else f"[🛒 前往采购]({r['trade_url']})")
-        md_lines.append(
-            f"| #{order_no} ({r['priority'][:2]}) | {r['slot']} | **{pk['name']}** · {pk['summary']} | {rq_tag} | {pk['tier_tag']} | {gain_cell} | **{pk['price_display']}** ({r['price_source']}) | {link_cell} |"
-        )
-    for r in keep_rows:
-        pk = r["picked"]
-        if r.get("purchased"):
-            status = "✅ 已购买并穿戴"
-        elif r["already_owned"]:
-            status = "✅ 已拥有"
-        else:
-            status = "🛡️ 暂留现穿(省预算)"
-        md_lines.append(
-            f"| 保留 | {r['slot']} | {pk['summary']} | 现穿 | {status} | 0 | 0 E | [🛒 查看市集]({r['trade_url']}) |"
+        main_gain_by_slot[str(r["slot"])] = (
+            f"**{' / '.join(pob_parts)}** (+{r['dq']:g}分)" if pob_parts else f"+{r['dq']:g}分 (ROI {r['roi']:g})"
         )
 
-    if any(str((r.get("picked") or {}).get("live_display_name") or "").strip() for r in buy_rows):
-        md_lines.append("")
-        md_lines.append(
-            "> 注：实盘装备名称/底材/词缀均按实际挂单展示（如 `珠玉戒指「颅祭 灵指」`）；"
-            "若与目标配装名不同，以实际挂单为准，并在方案说明中明确标注差异。"
-        )
-
-    if slot_recs:
-        md_lines.append("")
-        md_lines.append("### 🧭 同部位推荐（每部位 2–3 件，按综合评分排序）")
-        md_lines.append(
-            "> 主表给出本预算最优组合；本节给出同部位主选 + 备选，主选被买走时可直接改选。"
-            "评分 = P2F 攻防/BD 权重综合品质分；备选价格不一定落在当前预算内，请结合价格与主表判断。"
-        )
-        md_lines.append("| 部位 | 推荐 | 装备与亮点 | 综合分 | 实盘价格 | 国服市集直达 |")
-        md_lines.append("|---|---|---|---|---|---|")
-        for _rec in slot_recs:
+    md_lines.extend([
+        "",
+        "| 推荐 | 部位 | 装备与亮点 | 综合分 | 净提升 / ROI | 实盘价格 | 国服市集直达 |",
+        "|---|---|---|---|---|---|---|",
+    ])
+    for _r in list(buy_rows) + list(keep_rows):
+        _slot = str(_r["slot"])
+        _is_keep_main = bool(_r["picked"].get("is_keep"))
+        _recs = recs_by_slot.get(_slot) or []
+        if not _recs:
+            _pk = _r["picked"]
+            _recs = [{
+                "is_selected": True,
+                "is_keep": bool(_pk.get("is_keep")),
+                "name": _pk.get("name"),
+                "summary": _pk.get("summary"),
+                "quality": _pk.get("quality"),
+                "price_display": _pk.get("price_display"),
+                "exact_trade_url": _pk.get("exact_trade_url"),
+                "trade_url": _pk.get("trade_url"),
+                "dq": _r.get("dq", 0),
+            }]
+        for _rec in _recs:
+            _sel = bool(_rec.get("is_selected"))
+            _rec_keep = bool(_rec.get("is_keep"))
+            if _sel and not _is_keep_main:
+                _status = f"✅ 主选 #{buy_order_by_slot.get(_slot, '')} ({str(_r.get('priority') or '')[:2]})"
+            elif _sel and _is_keep_main:
+                _status = "✅ 已购买并穿戴" if _r.get("purchased") else "🛡️ 保留现穿"
+            elif _rec_keep:
+                _status = "备选 · 保留现穿"
+            else:
+                _status = "备选"
+            if _sel and not _is_keep_main:
+                _gain = main_gain_by_slot.get(_slot, "—")
+            elif _rec_keep:
+                _gain = "—"
+            else:
+                _parts: list[str] = []
+                _d = _rec.get("pob_net_dps_pct")
+                _e = _rec.get("pob_net_ehp_pct")
+                if _d is not None and abs(float(_d)) >= 0.1:
+                    _parts.append(f"DPS {float(_d):+.1f}%")
+                if _e is not None and abs(float(_e)) >= 0.1:
+                    _parts.append(f"EHP {float(_e):+.1f}%")
+                if _parts:
+                    _gain = f"**{' / '.join(_parts)}**"
+                elif float(_rec.get("dq") or 0.0) > 0:
+                    _gain = f"+{float(_rec.get('dq') or 0.0):g}分"
+                else:
+                    _gain = "—"
             _link = ""
             if _rec.get("exact_trade_url") and _rec.get("trade_url"):
                 _link = f"[🎯 精准直达]({_rec['exact_trade_url']}) · [同类]({_rec['trade_url']})"
@@ -4321,25 +4430,15 @@ def run_optimize_budget_purchase(
                 _link = "—"
             _item = f"**{_rec.get('name','')}**" + (f" · {_rec.get('summary','')}" if _rec.get("summary") else "")
             md_lines.append(
-                f"| {_rec.get('slot','')} | {_rec.get('status','')} | {_item} | {float(_rec.get('quality') or 0.0):.1f} | "
+                f"| {_status} | {_slot} | {_item} | {float(_rec.get('quality') or 0.0):.1f} | {_gain} | "
                 f"{_rec.get('price_display','')} | {_link} |"
             )
-
-    if keep_rows:
-        md_lines.append("")
-        _has_purchased_keep = any(r.get("purchased") for r in keep_rows)
-        md_lines.append(
-            f"### 🛡️ {'本次保留现穿 / 已购 / 暂缓购买部位' if _has_purchased_keep else '本次保留现穿 / 暂缓购买部位'}（共 {len(keep_rows)} 项，0 E）"
-        )
-        for r in keep_rows:
-            pk = r["picked"]
-            if r.get("purchased"):
-                why = "本次从上一份清单购入，已抵扣预算并锁定，不再重复购买"
-            elif r["already_owned"]:
-                why = "已拥有同款暗金，当前预算下暂无更优升级档"
-            else:
-                why = "现穿已够用或留预算给更高 PoB 收益部位"
-            md_lines.append(f"- **{r['slot']}**：{pk['summary']}（{why}）")
+    md_lines.append("")
+    md_lines.append(
+        "> 上表已把本预算主选与同部位 2–3 件备选合并：同部位按综合评分降序，主选以「主选 #n」标出（n 为购买顺序）；"
+        "备选可在主选被买走时改选。综合分 = P2F 攻防/BD 权重品质分；备选价格不一定落在当前预算内。"
+        "实盘装备名称/底材/词缀均按实际挂单展示，若与目标配装名不同，以实际挂单为准。"
+    )
 
     if pob_global_eval.get("ok"):
         rune_tag = f" + {pob_global_eval['rune_cnt_total']} 颗符文/灵核重算" if pob_global_eval.get("rune_cnt_total") else ""
@@ -4441,31 +4540,33 @@ def run_optimize_budget_purchase(
     except Exception:
         pass
 
-    # 持久化本轮清单，下一轮按当前穿戴自动识别已购并累计抵扣；历史已购保留在 purchased_items。
+    # 持久化本轮清单（主选 + 同部位备选），下一轮按当前穿戴+部位+词缀签名自动识别已购并累计抵扣。
     new_tracked_items: list[dict[str, Any]] = []
-    for r in buy_rows:
-        pk = r["picked"]
-        if pk.get("is_keep"):
+    for _rec in slot_recs:
+        if _rec.get("is_keep"):
             continue
-        display = str(pk.get("live_display_name") or pk.get("name") or "")
+        display = str(_rec.get("name") or "")
         info = _split_gear_display(display)
         new_tracked_items.append({
-            "slot": r["slot"],
-            "name": pk.get("name"),
+            "slot": _rec.get("slot") or "",
+            "name": display,
             "display_name": display,
-            "live_item_name": pk.get("live_item_name") or info.get("name") or "",
-            "live_base_type": pk.get("live_base_type") or info.get("base") or "",
-            "rarity": r.get("rarity") or ("rare" if "「" in display else "unique"),
-            "price_ex": float(pk.get("price_ex") or 0.0),
-            "price_display": pk.get("price_display") or "",
-            "listing_id": pk.get("listing_id") or "",
-            "account": pk.get("account") or "",
-            "source": "plan",
+            "live_item_name": _rec.get("live_item_name") or info.get("name") or "",
+            "live_base_type": _rec.get("live_base_type") or info.get("base") or "",
+            "rarity": _rec.get("rarity") or ("rare" if "「" in display else "unique"),
+            "price_ex": float(_rec.get("price_ex") or 0.0),
+            "price_display": _rec.get("price_display") or "",
+            "listing_id": _rec.get("listing_id") or "",
+            "account": _rec.get("account") or "",
+            "mods": list(_rec.get("mods") or []),
+            "summary": _rec.get("summary") or "",
+            "source": "plan_rec",
         })
     if compare_my_character:
+        # 只跟踪本轮主选；旧版未买/已过期的清单不再无限累积，避免同一件被误判/重复抵扣。
         merged_tracked: list[dict[str, Any]] = []
         seen_tracked: set[tuple[str, str, str]] = set()
-        for item in list(purchase_deduction.get("remaining_tracked") or []) + new_tracked_items:
+        for item in new_tracked_items:
             key = _tracked_item_key(item)
             if key in seen_tracked:
                 continue
@@ -4556,7 +4657,7 @@ def install_into_p2f() -> None:
                     "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
                     "5. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接**，严禁删改或截断 URL！"
                     "**实盘稀有装实际挂单的底材/名称/词缀必须以工具返回为准（如 `珠玉戒指「颅祭 灵指」`）；目标配装里的理想名称（如 `棱镜戒指…`）只是需求描述，严禁把它当成在售件名称；实际与目标明显不符时必须如实点明差异。**\n"
-                    "6. **按现状重算 / 已购自动抵扣 / 每部位 2–3 件推荐**：用户说「我买了一些装备」「按我现在身上重新算」「自动扣除已买预算」时，仍调用 `optimize_budget_purchase`，`budget` 传**原总预算**（如 `7D`）、`budget_mode` 默认 `total`；工具会自动识别已购件、累计抵扣并锁定已购部位。**重算默认 `refresh_mode='full'`，每次重新全量查询市集，只更新预算与已购状态；不要传 `fast`（仅用户明确说“沿用上次/不要查市集”时才用）。** 不要自己先行手算减预算，也不要把已购件再次列入购买表。若用户说「只剩 X / 可用余额 X」才传 `budget_mode='remaining'`；只有「重新开始 / 别扣已购」才传 `reset_purchases=true`。**报告包含主表和「同部位推荐（每部位 2–3 件，按综合评分排序）」；必须完整保留并呈现所有主选/备选及链接，主选被买走时可直接改选备选。**\n"
+                    "6. **按现状重算 / 已购自动抵扣 / 每部位 2–3 件推荐**：用户说「我买了一些装备」「按我现在身上重新算」「自动扣除已买预算」时，仍调用 `optimize_budget_purchase`，`budget` 传**原总预算**（如 `7D`）、`budget_mode` 默认 `total`；工具会自动识别已购件、累计抵扣并锁定已购部位。**重算默认 `refresh_mode='full'`，每次重新全量查询市集，只更新预算与已购状态；不要传 `fast`（仅用户明确说“沿用上次/不要查市集”时才用）。** 不要自己先行手算减预算，也不要把已购件再次列入购买表。若用户说「只剩 X / 可用余额 X」才传 `budget_mode='remaining'`；只有「重新开始 / 别扣已购」才传 `reset_purchases=true`。**报告表格已把本预算主选与同部位 2–3 件备选合并为一张表（主选标「主选 #n」，同部位按综合评分降序）；必须完整保留整张表、主选标记与全部链接，不得只留主选。**\n"
                     "7. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱伤害分或 Roll 跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 逐件穿戴门槛有无超标及下一步攒钱最先升哪一件。\n"
                     "8. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
                     f"{logic_block}"
@@ -4585,8 +4686,8 @@ def install_into_p2f() -> None:
                         "实际挂单与目标需求明显不符时必须明确说明差异，不得冒充。"
                         "\n\n【已购抵扣规则】若采购报告包含`已购装备自动抵扣`或`本次可用预算`，汇总时必须直接采用工具返回的"
                         "`总预算 / 已购抵扣 / 本次可用预算`，不得自行手算或把已购件重新列进购买表；"
-                        "并简要说明已购了哪些件、本次剩余预算多少。若采购报告包含`同部位推荐`，"
-                        "汇总时必须保留每个部位的 2–3 件备选（含主选标记与全部链接），不得只留主选；"
+                        "并简要说明已购了哪些件、本次剩余预算多少。若采购报告表格包含每部位主选+备选标记（`主选 #n`/`备选`），"
+                        "汇总时必须保留整张合并表、2–3 件同部位备选与全部链接，不得只留主选；"
                         "若采购报告包含`快速模式`/`未全量查询市集`，"
                         "汇总时必须保留“沿用上轮挂单、未全量查市集、已逐条校验已选挂单、需要时回复全量刷新市集”的提示；"
                         "若报告包含`已售/下架`或`未校验挂单`，必须原样说明已售/未校验的件以及补位需全量刷新，"
