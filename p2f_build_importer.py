@@ -1719,15 +1719,50 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                         "node_ids": my_ids,
                         "label": f"我的国服号 {my_ov.get('name','?')} Lv.{my_lvl}（等待AI规划现阶段方案）",
                     }
+                _ap_file = Path(__file__).resolve().parent / "last_ai_tree_plan.json"
+                _existing_plan: dict[str, Any] | None = None
+                _existing_notables: list[str] = []
+                try:
+                    if _ap_file.exists():
+                        _ap = json.loads(_ap_file.read_text(encoding="utf-8"))
+                        if isinstance(_ap, dict) and _ap.get("node_ids"):
+                            _existing_plan = _ap
+                            _existing_notables = [
+                                str((g_nodes.get(str(nid)) or {}).get("name") or nid)
+                                for nid in (_ap.get("node_ids") or [])
+                                if ((g_nodes.get(str(nid)) or {}).get("is_notable") or (g_nodes.get(str(nid)) or {}).get("is_keystone"))
+                            ][:12]
+                except Exception:
+                    _existing_plan = None
+                _tree_rebuild_kw = ("重算天赋", "重建天赋", "更新天赋树", "重做天赋", "洗点", "换树", "重新规划天赋", "重新点天赋", "天赋树方案", "加点方案")
+                _wants_tree_rebuild = any(k in str(user_q or "") for k in _tree_rebuild_kw)
+                if _existing_plan and not _wants_tree_rebuild:
+                    _tree_rule = (
+                        f"**【天赋树沿用规则（禁止无谓重算）】** 本地已有 AI 天赋方案（`{_existing_plan.get('label','现有方案')}`；"
+                        f"主树 `{_existing_plan.get('spent_main','?')}/{_existing_plan.get('budget_points','?')}` 点）；"
+                        "用户本次没有明确要求重算天赋树，**不要再次调用 `plan_passive_tree_for_budget`**，直接沿用现有方案、"
+                        "继续用它做购物单/换装/属性核算即可。只有用户明确说「重算/更新天赋树 / 洗点 / 换树」或等级/点数预算变化时才重建。\n"
+                    )
+                else:
+                    _prior_note = (
+                        f"重算时请**沿用现有方案的核心大点/路线**（现有：{'、'.join(_existing_notables)}），"
+                        "除非用户明确要求换掉某个大点；不要每轮换一组 priority_targets 导致同一角色每次树都不一样。"
+                        if _existing_notables else ""
+                    )
+                    _tree_rule = (
+                        f"**【现阶段天赋规划铁律（必做）】** 用户当前仅为 **Lv.{my_lvl}**（总已点约 **{my_tot}** 节点，**常规主天赋树可用预算约 {eff_budget} 点**；"
+                        f"按 Lv.{my_lvl} 等级点 + 战役任务点 24 - 万兵之主「多重大师」6 点转换计算；{_wpn_note}），"
+                        "**严禁直接照搬满级目标的 128 点树**！请天赋树专家务必调用 `plan_passive_tree_for_budget("
+                        f"budget_points={eff_budget}, priority_targets=[按当前转型优先级排序的核心基石/大点], ascendancy_targets=[优先升华大点])`，"
+                        "生成一套严格 ≤ 当前点数的现阶段可执行加点与洗点差异清单——调用后系统会自动将该现阶段方案同步绘制到右侧天赋树视图！"
+                        + _prior_note
+                        + "**汇报时必须直接引用工具返回的 `budget_points / spent_main_points / remaining_main_points`，不得再用当前树或武器组点数自行二次加减，也不得把剩余未用点算成已用点；若 remaining_main_points>0，要明确写「余 N 点未用」。**\n"
+                    )
                 final_prompt += (
                     "\n\n---\n**【对比优化指令】** 请把上方目标构筑与下方【我的国服当前角色】逐项对比（装备部位、抗性、技能连线、升华与天赋），"
                     "明确指出当前最大短板，并按预算/性价比列出下一步转型与换装优先级！\n"
-                    f"**【现阶段天赋规划铁律（必做）】** 用户当前仅为 **Lv.{my_lvl}**（总已点约 **{my_tot}** 节点，**常规主天赋树可用预算约 {eff_budget} 点**；"
-                    f"按 Lv.{my_lvl} 等级点 + 战役任务点 24 - 万兵之主「多重大师」6 点转换计算；{_wpn_note}），"
-                    "**严禁直接照搬满级目标的 128 点树**！请天赋树专家务必调用 `plan_passive_tree_for_budget("
-                    f"budget_points={eff_budget}, priority_targets=[按当前转型优先级排序的核心基石/大点], ascendancy_targets=[优先升华大点])`，"
-                    "生成一套严格 ≤ 当前点数的现阶段可执行加点与洗点差异清单——调用后系统会自动将该现阶段方案同步绘制到右侧天赋树视图！"
-                    "**汇报时必须直接引用工具返回的 `budget_points / spent_main_points / remaining_main_points`，不得再用当前树或武器组点数自行二次加减，也不得把剩余未用点算成已用点；若 remaining_main_points>0，要明确写「余 N 点未用」。**\n\n"
+                    + _tree_rule
+                    + "\n"
                     + my_md
                 )
         except Exception:
@@ -2354,6 +2389,23 @@ def run_plan_passive_tree_for_budget(
             cost, cid, path = best_small
             alloc_main.update(path)
             included.append({"name": nodes[cid].get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "补满剩余预算(目标小点)"})
+
+        # 6c. 目标树里的小点也不够/不可达时，继续从本地天赋图就近补普通小点，确保「预算给全」。
+        while (len(alloc_main) - 1) < budget_points:
+            rem = budget_points - (len(alloc_main) - 1)
+            best_any: tuple[int, str, list[str]] | None = None
+            for nid, nn in nodes.items():
+                if nid in alloc_main or nn.get("asc") or nn.get("t") not in ("小天赋", "专精"):
+                    continue
+                p = _shortest_path(alloc_main, nid, "main")
+                if p and 0 < len(p) <= rem:
+                    if best_any is None or len(p) < best_any[0]:
+                        best_any = (len(p), nid, p)
+            if best_any is None:
+                break
+            cost, cid, path = best_any
+            alloc_main.update(path)
+            included.append({"name": nodes[cid].get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "补满剩余预算(全图小点)"})
 
     # 7. 规划升华树（严格 ≤ asc_budget；精准识别 1.0 万兵之主等「0 点免费子选项节点」如 Artefacts / Weapon Mastery，避免把免费子选项误算进升华点！）
     def _is_free_asc_subchoice(nid: str) -> bool:
