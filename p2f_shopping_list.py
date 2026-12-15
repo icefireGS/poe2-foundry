@@ -847,25 +847,22 @@ def _extract_attr_req_modifiers(my_char: dict[str, Any], include_target_pob: boo
     # B. 若用户尚未点出巨人之血或减需求升华，但目标导入 BD 带有巨人之血/减需求升华，也一并读取并标注来源
     if include_target_pob:
         dbg_xml = P2F_ROOT / "last_pob_debug.xml"
-        if dbg_xml.exists():
+        gp = P2F_ROOT / "output" / "passive_tree" / "poe2_passive_graph.json"
+        if dbg_xml.exists() and gp.exists():
             try:
+                import xml.etree.ElementTree as ET
                 raw_x = dbg_xml.read_text(encoding="utf-8")
-                # 检查目标 PoB 是否含巨人之血（节点 40026 或名称）
-                if not has_giants_blood and ("giant's blood" in raw_x.lower() or "40026" in raw_x):
-                    # 校验节点列表里确实含巨人之血
-                    gp = P2F_ROOT / "output" / "passive_tree" / "poe2_passive_graph.json"
-                    if gp.exists():
-                        import xml.etree.ElementTree as ET
-                        root = ET.fromstring(raw_x)
-                        spec = root.find(".//Tree/Spec")
-                        t_ids = {x.strip() for x in (spec.attrib.get("nodes") or "").split(",") if x.strip()} if spec is not None else set()
-                        gnodes = (json.loads(gp.read_text(encoding="utf-8")).get("nodes") or {})
-                        target_entries = [
-                            {"name": gnodes[i].get("name", ""), "stats": gnodes[i].get("stats") or []}
-                            for i in t_ids
-                            if i in gnodes and (gnodes[i].get("is_keystone") or gnodes[i].get("ascendancy"))
-                        ]
-                        _scan_stat_entries(target_entries, tag_prefix="[目标BD] ")
+                root = ET.fromstring(raw_x)
+                spec = root.find(".//Tree/Spec")
+                t_ids = {x.strip() for x in (spec.attrib.get("nodes") or "").split(",") if x.strip()} if spec is not None else set()
+                if t_ids:
+                    gnodes = (json.loads(gp.read_text(encoding="utf-8")).get("nodes") or {})
+                    target_entries = [
+                        {"name": gnodes[i].get("name", ""), "stats": gnodes[i].get("stats") or []}
+                        for i in t_ids
+                        if i in gnodes and (gnodes[i].get("is_keystone") or gnodes[i].get("ascendancy"))
+                    ]
+                    _scan_stat_entries(target_entries, tag_prefix="[目标BD] ")
             except Exception:
                 pass
 
