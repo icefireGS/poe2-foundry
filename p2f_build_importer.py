@@ -2262,6 +2262,10 @@ def run_plan_passive_tree_for_budget(
         t_nd = nodes.get(target_id)
         if not t_nd or t_nd.get("sp"):
             return None
+        # 专精节点（如 Armour Mastery）不在前端天赋图 payload 中绘制/计数，不能作为主树点分配，
+        # 否则方案 79 点、网页只显示 78 点（旧页面/缓存时甚至 77）。
+        if t_nd.get("t") == "专精":
+            return None
         if pool == "main" and t_nd.get("asc"):
             return None
         if pool == "asc" and t_nd.get("asc") != chosen_asc:
@@ -2292,6 +2296,8 @@ def run_plan_passive_tree_for_budget(
                 if not nd or nd.get("sp"):
                     continue
                 if nd.get("t") in ("职业起点", "升华起点"):
+                    continue
+                if nd.get("t") == "专精":
                     continue
                 if pool == "main" and nd.get("asc"):
                     continue
@@ -2375,7 +2381,7 @@ def run_plan_passive_tree_for_budget(
                 nid for nid in target_pob_ids
                 if nid not in alloc_main
                 and not nodes[nid].get("asc")
-                and nodes[nid].get("t") in ("小天赋", "专精")
+                and nodes[nid].get("t") == "小天赋"
                 and str(nodes[nid].get("n") or "") not in ("Attribute(能力)",)
             ]
             best_small: tuple[int, str, list[str]] | None = None
@@ -2395,7 +2401,7 @@ def run_plan_passive_tree_for_budget(
             rem = budget_points - (len(alloc_main) - 1)
             best_any: tuple[int, str, list[str]] | None = None
             for nid, nn in nodes.items():
-                if nid in alloc_main or nn.get("asc") or nn.get("t") not in ("小天赋", "专精"):
+                if nid in alloc_main or nn.get("asc") or nn.get("t") != "小天赋":
                     continue
                 p = _shortest_path(alloc_main, nid, "main")
                 if p and 0 < len(p) <= rem:
