@@ -813,6 +813,10 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
     _EN_SLOT_CN = {
         "weapon 1": "主手武器",
         "weapon 2": "副手",
+        "weapon 1 swap": "武器组2主手",
+        "weapon 2 swap": "武器组2副手",
+        "weapon 1 swap 2": "武器组3主手",
+        "weapon 2 swap 2": "武器组3副手",
         "helmet": "头盔",
         "body armour": "胸甲",
         "gloves": "手套",
@@ -849,10 +853,14 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
 
         for slot_raw, it in raw_pairs:
             sl_low = slot_raw.lower()
-            if any(k in sl_low for k in ("flask", "charm", "swap", "jewel socket", "药剂", "咒符")):
+            if any(k in sl_low for k in ("flask", "charm", "药剂", "咒符")):
                 continue
+            is_swap_slot = ("swap" in sl_low) or ("武器组2" in slot_raw) or ("武器组3" in slot_raw)
+            is_wpn_jewel = ("jewel socket" in sl_low)
             slot_cn = _EN_SLOT_CN.get(sl_low, slot_raw or "装备")
-            if sl_low.startswith("jewel"):
+            if is_wpn_jewel:
+                slot_cn = "珠宝(武器宝石孔)"
+            elif sl_low.startswith("jewel"):
                 m_jid = re.search(r"(\d+)", slot_raw)
                 slot_cn = f"珠宝(孔{m_jid.group(1)})" if m_jid else "珠宝"
             rar = str(it.get("rarity") or "Rare").lower()
@@ -911,9 +919,14 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                         tags.append("高生命")
                     tag_s = f"（{'/'.join(tags[:2])}）" if tags else ""
                     nm = f"稀有{slot_cn}{tag_s}"
-            is_jewel_slot = sl_low.startswith("jewel")
+            is_jewel_slot = sl_low.startswith("jewel") or is_wpn_jewel
             is_rand_uniq = any(k in nm.lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权"))
-            prio_lbl = "P2后期精修" if (is_jewel_slot and (rar == "unique" or is_rand_uniq)) else ("P0核心必买" if rar == "unique" else "P1高优先")
+            if is_swap_slot:
+                prio_lbl = "P2副武器组"
+            elif is_jewel_slot and (rar == "unique" or is_rand_uniq or is_wpn_jewel):
+                prio_lbl = "P2后期精修"
+            else:
+                prio_lbl = "P0核心必买" if rar == "unique" else "P1高优先"
             out.append({
                 "slot": slot_cn,
                 "priority": prio_lbl,
@@ -921,7 +934,8 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                 "name": nm,
                 "base_type": bt_str,
                 "mods": mods_clean,
-                "note": "源自目标构筑原配",
+                "is_weapon_swap": is_swap_slot,
+                "note": "源自目标构筑武器组2/3" if is_swap_slot else "源自目标构筑原配",
             })
         return bname, out
     except Exception:
@@ -1330,6 +1344,9 @@ def _solve_build_constraints(
         }
         replaced_slots: set[str] = set()
         for e in item_list:
+            # 副武器组 (武器组2/3) 不计入主武器组常驻抗性与三维总账，防止虚增常驻满抗！
+            if e.get("is_weapon_swap") or "武器组2" in str(e.get("slot") or "") or "武器组3" in str(e.get("slot") or ""):
+                continue
             _, _, wg_slot = _resolve_slot_info(str(e.get("slot") or ""))
             req_info_raw = _lookup_item_reqs(e, str(e.get("name") or ""), req_idx)
             req_info = _apply_item_req_modifiers(e, str(e.get("name") or ""), req_info_raw, active_req_mods)

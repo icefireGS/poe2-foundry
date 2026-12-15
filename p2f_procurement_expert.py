@@ -2416,11 +2416,12 @@ def run_optimize_budget_purchase(
     else:
         target_chaos = float(hf.get("target_chaos_res") or {"starter": 15.0, "mid": 35.0, "endgame": 60.0}.get(budget_tier, 35.0))
 
-    # 优先保证 10 个核心穿戴部位（武器/防具/首饰）全部入选，珠宝槽最多放开 5 个（部分流派如多珠宝/天赋孔流需要），总计最多 15 格
-    core_gear = [x for x in target_items if "珠宝" not in str(x.get("slot") or "") and "jewel" not in str(x.get("slot") or "").lower()]
-    jewel_gear = [x for x in target_items if x not in core_gear]
+    # 优先保证主套 10 个核心部位全部入选 + 最多 4 个副武器组槽位（武器组2/3）+ 最多 5 个珠宝槽（含武器宝石孔）
+    core_gear = [x for x in target_items if not x.get("is_weapon_swap") and "珠宝" not in str(x.get("slot") or "") and "jewel" not in str(x.get("slot") or "").lower()]
+    swap_gear = [x for x in target_items if x.get("is_weapon_swap")]
+    jewel_gear = [x for x in target_items if x not in core_gear and x not in swap_gear]
     MAX_JEWEL_SLOTS = 5
-    work_items = core_gear[:10] + jewel_gear[:MAX_JEWEL_SLOTS]
+    work_items = core_gear[:10] + swap_gear[:4] + jewel_gear[:MAX_JEWEL_SLOTS]
     res_gaps_now = {
         "fire": max(0.0, 75.0 - cur_res["fire"]),
         "cold": max(0.0, 75.0 - cur_res["cold"]),
@@ -2443,9 +2444,11 @@ def run_optimize_budget_purchase(
         # 区分左戒/右戒；每颗珠宝各占独立槽位（不互斥合并）；其余同部位重复条目合并（防止 MCKP 同时买两条腰带！）
         if is_jewel_entry:
             slot_key = f"珠宝::{slot}::{entry.get('name')}"
+        elif entry.get("is_weapon_swap") or "武器组2" in slot or "武器组3" in slot:
+            slot_key = f"副套::{slot}"
         else:
             slot_key = "左戒" if "左" in slot and "戒" in slot else ("右戒" if "右" in slot and "戒" in slot else (wg_slot or slot))
-        worn = None if is_jewel_entry else my_slots.get(wg_slot)
+        worn = None if (is_jewel_entry or entry.get("is_weapon_swap")) else my_slots.get(wg_slot)
         keep_opt = _score_worn_item(worn, slot, offense_profile=offense_profile)
 
         payload, resolved_name, matched_labels = sl._build_trade2_query(
