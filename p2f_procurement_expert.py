@@ -11,6 +11,7 @@ P2F 第 5 位专职专家：🛒 采购与预算优化专家 + 帕累托实盘�
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import re
@@ -1988,15 +1989,177 @@ def install_into_p2f() -> None:
     if not getattr(multi_agent.run_multi_agent, "_p2f_proc_five_wrapped", False):
         orig_rma_five = multi_agent.run_multi_agent
 
+        def _run_staged_pipeline(
+            db,
+            user_messages: list,
+            base_url: str,
+            api_key: str,
+            model: str,
+            fast_model: str = "",
+            concise: bool = True,
+            is_cancelled=lambda: False,
+            on_progress=None,
+            stage1_experts: list[str] | None = None,
+        ) -> dict:
+            """
+            严格三阶段串行接力流水线：
+              阶段 1（并发）：机制 + 技能 + 装备 + 天赋树 4 位领域专家深度查库拆解；
+              阶段 2（串行）：⚖️ BD 权重拆解专家直接接收阶段 1 刚出炉的 4 份专家实查报告，重构并落盘 45 维打分权重蓝图；
+              阶段 3（串行）：🛒 采购与预算优化专家拿着阶段 2 刚落盘的最新权重蓝图 + 阶段 1 结论，执行国服实盘比价与 MCKP 预算求解；
+              阶段 4（汇总）：主控构筑师合并 6 位专家报告输出最终答复。
+            """
+            if is_cancelled():
+                return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
+
+            expert_model = (fast_model or "").strip() or model
+            s1_keys = list(stage1_experts or ["mechanism", "skill", "gear", "passive"])
+            latest_q = user_messages[-1]["content"] if user_messages else ""
+
+            # --- 阶段 1：前 4 位专家并发拆解 ---
+            if on_progress:
+                s1_names = " + ".join(multi_agent.EXPERT_META[ek]["label"] for ek in s1_keys if ek in multi_agent.EXPERT_META)
+                on_progress(f"阶段 1/3：并发派发 {s1_names}…")
+
+            def _run_s1(ek: str):
+                sub_msgs = user_messages[:-1] + [{
+                    "role": "user",
+                    "content": f"原问题：{latest_q}\n只回答你负责的领域，精简列出查库事实（采购清单与比价将由下游采购专家在下一阶段承接，你专注提供本领域核心事实与避坑点）。",
+                }]
+                r = multi_agent.run_expert(
+                    db, ek, sub_msgs, base_url, api_key, expert_model, is_cancelled,
+                    on_progress=on_progress, concise=concise, for_multi=True,
+                )
+                r["task"] = latest_q
+                return r
+
+            s1_results_map: dict[str, dict] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(s1_keys)) as ex:
+                futs = {ex.submit(_run_s1, ek): ek for ek in s1_keys}
+                for fut in concurrent.futures.as_completed(futs):
+                    ek = futs[fut]
+                    s1_results_map[ek] = fut.result()
+
+            if is_cancelled():
+                return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
+
+            ordered_results = [s1_results_map[ek] for ek in s1_keys if ek in s1_results_map]
+
+            # 组装本轮阶段 1 刚出炉的 4 专家实查精华，直接注入权重拆解专家上下文！
+            stage1_digest_parts = []
+            for r in ordered_results:
+                stage1_digest_parts.append(f"【{r['label']}】\n{str(r.get('reply') or '')[:1000]}")
+            fresh_stage1_report = "\n\n".join(stage1_digest_parts)
+            wa.set_runtime_llm_context(
+                base_url=str(base_url),
+                api_key=str(api_key),
+                model=str(model),
+                fast_model=str(fast_model),
+                prior_bd_report=fresh_stage1_report,
+            )
+
+            # --- 阶段 2：⚖️ BD 权重拆解专家（基于阶段 1 刚出炉的 4 份实查结论重构 45 维权重蓝图）---
+            if on_progress:
+                on_progress("阶段 2/3：⚖️ BD 权重拆解专家正在基于 4 专家实查结论重构打分权重蓝图…")
+            weight_prof = wa.get_or_build_weight_profile(
+                build_name="",
+                force_rebuild=True,
+                allow_llm=True,
+            )
+            weight_md = wa.format_weight_profile_markdown(weight_prof)
+            weight_res = {
+                "expert": "weight_architect",
+                "label": multi_agent.EXPERT_META.get("weight_architect", {}).get("label", "⚖️ BD 权重拆解专家"),
+                "task": "基于前 4 专家实查报告重构当前 BD 45 维装备打分权重蓝图",
+                "reply": weight_md,
+                "tool_trace": [{
+                    "name": wa.WEIGHT_BUILD_TOOL_NAME,
+                    "args": {"force_rebuild": True, "inherited_stage1_experts": len(ordered_results)},
+                    "summary": {
+                        "archetype": weight_prof.get("archetype_summary"),
+                        "source": weight_prof.get("source"),
+                        "inherited_bd_report": weight_prof.get("inherited_bd_report"),
+                    },
+                }],
+                "tool_skills": {},
+                "passive_path": None,
+            }
+            ordered_results.append(weight_res)
+
+            if is_cancelled():
+                return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
+
+            # --- 阶段 3：🛒 采购与预算优化专家（拿着阶段 2 刚落盘的最新权重蓝图 + 阶段 1 装备/机制事实去国服实盘比价求解）---
+            if on_progress:
+                on_progress("阶段 3/3：🛒 采购专家正在按最新权重蓝图执行国服实盘帕累托比价与 MCKP 预算求解…")
+            gear_brief = str((s1_results_map.get("gear") or {}).get("reply") or "")[:900]
+            mech_brief = str((s1_results_map.get("mechanism") or {}).get("reply") or "")[:600]
+            proc_prompt = (
+                f"原问题：{latest_q}\n\n"
+                f"【上游已完成接力：阶段 1 前 4 专家已核实完机制与装备，阶段 2 ⚖️权重拆解专家已生成最新 45 维打分权重蓝图并落盘】\n"
+                f"{weight_md}\n\n"
+                f"【阶段 1 机制与装备核心事实摘录】\n{mech_brief}\n{gear_brief}\n\n"
+                f"请你立刻调用 `optimize_budget_purchase`（严格遵守用户预算与排除条件，工具会自动加载阶段 2 刚落盘的最新权重蓝图），"
+                f"并原样保留完整市集采购表格与 `[🛒 前往采购]` 链接！"
+            )
+            proc_msgs = user_messages[:-1] + [{"role": "user", "content": proc_prompt}]
+            proc_res = multi_agent.run_expert(
+                db, "procurement", proc_msgs, base_url, api_key, expert_model, is_cancelled,
+                on_progress=on_progress, concise=concise, for_multi=True,
+            )
+            proc_res["task"] = "按最新权重蓝图执行国服实盘帕累托比价与 MCKP 预算最优求解"
+            ordered_results.append(proc_res)
+
+            if is_cancelled():
+                return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
+
+            merged_tools = []
+            merged_skills = {}
+            expert_trace = []
+            merged_passive_path = None
+            for r in ordered_results:
+                for t in r.get("tool_trace") or []:
+                    merged_tools.append({"name": f"[{r['label']}] {t['name']}", "args": t.get("args"), "summary": t.get("summary")})
+                merged_skills.update(r.get("tool_skills") or {})
+                if r.get("passive_path"):
+                    merged_passive_path = r["passive_path"]
+                expert_trace.append({
+                    "expert": r["expert"],
+                    "label": r["label"],
+                    "task": r.get("task", ""),
+                    "tool_count": len(r.get("tool_trace") or []),
+                    "tools": r.get("tool_trace") or [],
+                    "summary": r.get("reply", ""),
+                })
+
+            if on_progress:
+                on_progress("主控构筑师正在汇总 6 专家两阶段接力方案…")
+            final_reply = multi_agent.synthesize_reports(user_messages, ordered_results, base_url, api_key, model, concise=concise)
+            return {
+                "reply": final_reply,
+                "tool_trace": merged_tools,
+                "tool_skills": list(merged_skills.values()),
+                "passive_path": merged_passive_path,
+                "route_info": {
+                    "mode": "multi_expert",
+                    "reason": "三阶段流水线（阶段1: 4专家并发拆解 → 阶段2: ⚖️权重拆解重构 → 阶段3: 🛒实盘帕累托+MCKP采购）",
+                    "experts": [r["label"] for r in ordered_results],
+                },
+                "expert_trace": expert_trace,
+            }
+
         def wrapped_rma_five(*args, **kwargs):
-            # 捕获当前会话的 LLM 凭据 + 对话历史中前 4 位专家已生成的 BD 拆解报告，供「⚖️ BD 权重拆解专家」直接继承！
-            b_url = kwargs.get("base_url") or (args[2] if len(args) >= 3 else "")
-            a_key = kwargs.get("api_key") or (args[3] if len(args) >= 4 else "")
-            m_name = kwargs.get("model") or (args[4] if len(args) >= 5 else "")
-            fm_name = kwargs.get("fast_model") or (args[6] if len(args) >= 7 else "")
-            user_msgs = kwargs.get("user_messages")
-            if user_msgs is None and len(args) >= 2:
-                user_msgs = args[1]
+            # 提取全部入参（兼容位置参数与关键字参数）
+            db_arg = kwargs.get("db") if "db" in kwargs else (args[0] if len(args) >= 1 else None)
+            user_msgs = kwargs.get("user_messages") if "user_messages" in kwargs else (args[1] if len(args) >= 2 else [])
+            b_url = kwargs.get("base_url") if "base_url" in kwargs else (args[2] if len(args) >= 3 else "")
+            a_key = kwargs.get("api_key") if "api_key" in kwargs else (args[3] if len(args) >= 4 else "")
+            m_name = kwargs.get("model") if "model" in kwargs else (args[4] if len(args) >= 5 else "")
+            mode_val = kwargs.get("mode") if "mode" in kwargs else (args[5] if len(args) >= 6 else "auto")
+            fm_name = kwargs.get("fast_model") if "fast_model" in kwargs else (args[6] if len(args) >= 7 else "")
+            concise_v = kwargs.get("concise") if "concise" in kwargs else (args[7] if len(args) >= 8 else True)
+            is_canc = kwargs.get("is_cancelled") if "is_cancelled" in kwargs else (args[8] if len(args) >= 9 else (lambda: False))
+            on_prog = kwargs.get("on_progress") if "on_progress" in kwargs else (args[9] if len(args) >= 10 else None)
+
             prior_rep = ""
             if isinstance(user_msgs, list):
                 for m in reversed(user_msgs[:-1]):
@@ -2008,21 +2171,26 @@ def install_into_p2f() -> None:
             if b_url or a_key or prior_rep:
                 wa.set_runtime_llm_context(str(b_url), str(a_key), str(m_name), str(fm_name), prior_bd_report=prior_rep)
 
-            mode_val = kwargs.get("mode", "auto")
-            if mode_val == "multi" and user_msgs:
+            # 触发严格三阶段串行流水线的条件：
+            # 1) 用户开了强制多专家模式 (mode='multi') 且问题涉及采购/预算/比价；
+            # 2) 自动模式下用户在同一句话里同时问「BD深度拆解 + 采购/预算」
+            if user_msgs:
                 q_last = str(user_msgs[-1].get("content") or "").lower()
-                if any(k in q_last for k in _PROC_KWS):
-                    _ROUTE_TLS.force_five = True
-                    try:
-                        if "mode" in kwargs:
-                            kwargs["mode"] = "auto"
-                        elif len(args) >= 6:
-                            args = args[:5] + ("auto",) + args[6:]
-                        else:
-                            kwargs["mode"] = "auto"
-                        return orig_rma_five(*args, **kwargs)
-                    finally:
-                        _ROUTE_TLS.force_five = False
+                hit_proc = any(k in q_last for k in _PROC_KWS)
+                hit_deep_bd = any(k in q_last for k in ("机制", "天赋路线", "升华", "拆解", "技能连线", "避坑"))
+                if hit_proc and (mode_val == "multi" or hit_deep_bd):
+                    return _run_staged_pipeline(
+                        db=db_arg,
+                        user_messages=user_msgs,
+                        base_url=str(b_url),
+                        api_key=str(a_key),
+                        model=str(m_name),
+                        fast_model=str(fm_name),
+                        concise=bool(concise_v),
+                        is_cancelled=is_canc,
+                        on_progress=on_prog,
+                        stage1_experts=["mechanism", "skill", "gear", "passive"],
+                    )
             return orig_rma_five(*args, **kwargs)
 
         wrapped_rma_five._p2f_proc_five_wrapped = True  # type: ignore[attr-defined]
