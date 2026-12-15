@@ -1134,8 +1134,25 @@ def _score_live_listing(
 
     quality = round(max(10.0, min(99.0, quality)), 1)
     wearable_lvl_ok = (char_lvl <= 0) or (int(live_reqs.get("req_level") or 0) <= char_lvl)
+    # 计算装备插槽上限与补孔工匠石费用（武器/胸甲 2 孔，头/手/鞋/盾 1 孔，首饰/腰带/珠宝 0 孔）
+    sl_sk = f"{slot_str} {entry.get('base_type', '')}".lower()
+    if any(k in sl_sk for k in ("戒", "项链", "腰", "珠宝", "ring", "amulet", "belt", "jewel", "quiver", "箭袋")):
+        max_sockets = 0
+    elif any(k in sl_sk for k in ("胸", "甲", "武器", "主手", "chest", "body", "weapon", "sword", "axe", "mace", "bow", "crossbow", "staff")):
+        max_sockets = 2
+    else:
+        max_sockets = 1
+    missing_sockets = max(0, max_sockets - sockets_n)
+    artificer_ex = float(sl._load_live_rune_and_socket_prices().get("artificer") or 0.6)
+    socket_craft_ex = round(missing_sockets * artificer_ex, 1) if (missing_sockets > 0 and not corrupted) else 0.0
+    corrupted_missing_sockets = missing_sockets if (missing_sockets > 0 and corrupted) else 0
     return {
         "price_ex": round(price_ex, 1),
+        "socket_craft_ex": socket_craft_ex,
+        "effective_price_ex": round(price_ex + socket_craft_ex, 1),
+        "max_sockets": max_sockets,
+        "missing_sockets": missing_sockets,
+        "corrupted_missing_sockets": corrupted_missing_sockets,
         "price_display": sl._fmt_price(price_ex, div_rate),
         "quality": quality,
         "best_core_tier": best_core_tier,
@@ -1626,20 +1643,25 @@ def _solve_mckp_dp(
         d_off = max(0.0, float(cand.get("offense_score") or 0.0) - float(keep_opt.get("offense_score") or 0.0))
         d_def = max(0.0, float(cand.get("defense_score") or 0.0) - float(keep_opt.get("defense_score") or 0.0))
 
-        # 第 1 层：有效抗性收益（严格封顶在真实缺口内，超 75% 溢出不给分！）
+        # 第 1 层：有效抗性收益（严格封顶在真实缺口内，按国服实时符文/混沌灵核市价折算省钱价值，绝不为溢出抗浪费预算！）
+        r_prices_dp = sl._load_live_rune_and_socket_prices()
         d_res_score = 0.0
-        for rk in ("fire", "cold", "light", "chaos"):
+        for rk, p_key, per_r in (("fire", "fire_rune", 12.0), ("cold", "cold_rune", 12.0), ("light", "light_rune", 12.0), ("chaos", "chaos_core", 11.0)):
             delta_r = float(cand["res"][rk]) - float(keep_opt["res"][rk])
             gap_r = res_gaps[rk]
+            # 省下 1 颗塔卡提混沌灵核(34.5E) 或 冰川符文(10E) 的真实经济权重更高
+            r_mult = min(1.5, max(0.45, float(r_prices_dp.get(p_key) or 3.0) / 14.0))
             if delta_r > 0:
                 eff_gain = min(delta_r, gap_r)
-                w_r = 0.55 if rk == "chaos" else 0.45
+                w_r = (0.55 if rk == "chaos" else 0.45) * (0.75 + 0.45 * r_mult)
                 d_res_score += eff_gain * w_r
             elif delta_r < 0:
-                # 拆掉身上原有抗性且会导致低于 75% 时扣分
                 cur_r = float(cur_res.get(rk) or 0.0)
                 if cur_r + delta_r < (target_chaos if rk == "chaos" else 75.0):
-                    d_res_score += max(-15.0, delta_r) * 0.30
+                    d_res_score += max(-15.0, delta_r) * 0.35
+
+        # 已腐化且未满孔装备无法再打孔插符文，给予合理惩罚
+        corr_sk_pen = float(cand.get("corrupted_missing_sockets") or 0) * 4.5
 
         # 第 2 层：伤害端加权（进攻主力槽强拉高伤害，防御槽兼顾基础生存）+ 鞋子移速 & 腰带咒符栏位特殊功能高权重
         is_off = _is_offense_slot(str(bundle.get("slot") or ""), bundle.get("entry"))
@@ -1685,16 +1707,16 @@ def _solve_mckp_dp(
                 math.log(max(0.25, 1.0 + dps_r)) * 100.0 * 1.15
                 + math.log(max(0.25, 1.0 + ehp_r)) * 100.0 * 0.85
             )
-            # 仅保留 PoB2 面板未直接体现的硬约束项（核心机制暗金启动奖励、满抗缺口补齐、移速/咒符位功能、穿戴门槛）
-            return round(pob_obj + core_bonus + d_res_score * 0.65 + func_bonus * 0.70 - wear_pen, 3)
+            # 仅保留 PoB2 面板未直接体现的硬约束项（核心机制暗金启动奖励、满抗缺口补齐、移速/咒符位功能、穿戴门槛、腐化缺孔惩罚）
+            return round(pob_obj + core_bonus + d_res_score * 0.65 + func_bonus * 0.70 - wear_pen - corr_sk_pen, 3)
 
         # 未进 PoB2 实算的候选（如随机词缀暗金珠宝泉井之心、或无 PoB XML 兜底）：严格对齐到 PoB2 对数分同等量纲，绝不允许虚高反超实算装备！
         if is_rand_uniq:
             # 随机词缀暗金珠宝（如泉井之心）在未核对具体词条前，仅给保守后期精修分，防止吞掉前期核心装预算
-            return round(max(0.0, 9.0 - wear_pen), 3)
+            return round(max(0.0, 9.0 - wear_pen - corr_sk_pen), 3)
         trans_factor = 0.80 if cand.get("is_transitional") else 1.0
         fallback_obj = min(28.0, dq * 0.28 + off_bonus * 0.12 + def_bonus * 0.12)
-        return round((fallback_obj + core_bonus + d_res_score * 0.65 + func_bonus * 0.70 - wear_pen) * trans_factor, 3)
+        return round((fallback_obj + core_bonus + d_res_score * 0.65 + func_bonus * 0.70 - wear_pen - corr_sk_pen) * trans_factor, 3)
 
     NEG = -1e15
     dp = [[NEG] * (B + 1) for _ in range(n_slots + 1)]
@@ -1708,7 +1730,7 @@ def _solve_mckp_dp(
             if dp[i][b] <= NEG / 2:
                 continue
             for j, cand in enumerate(opts):
-                p = float(cand["price_ex"])
+                p = float(cand.get("effective_price_ex") or cand["price_ex"])
                 wb = _to_bucket(p)
                 nb = b + wb
                 if nb > B:
@@ -1732,7 +1754,7 @@ def _solve_mckp_dp(
     for i in range(n_slots, 0, -1):
         j = choice[i][cur_b]
         chosen_idxs[i - 1] = j
-        cur_b -= _to_bucket(float(slot_bundles[i - 1]["options"][j]["price_ex"]))
+        cur_b -= _to_bucket(float(slot_bundles[i - 1]["options"][j].get("effective_price_ex") or slot_bundles[i - 1]["options"][j]["price_ex"]))
 
     # 若因离散化向上取整导致极少数边界浮点超预算，自动把边际 ROI 最低的一件退回上一档
     def _total_spent(idxs: list[int]) -> float:
@@ -1932,8 +1954,12 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
         return {"ok": False, "error": str(e)}
 
 
-def _evaluate_full_plan_with_pob2(slot_bundles: list[dict[str, Any]], chosen_idxs: list[int]) -> dict[str, Any]:
-    """MCKP 选定整套采购方案后，将所有入选新装备 vs 对应现穿装备合并跑一次 PoB2 全局总面板实算！"""
+def _evaluate_full_plan_with_pob2(
+    slot_bundles: list[dict[str, Any]],
+    chosen_idxs: list[int],
+    rune_entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """MCKP 选定整套采购方案后，将所有入选新装备 + 规划插入的符文/灵核 vs 对应现穿装备合并跑一次 PoB2 全局总面板实算！"""
     xml_p = P2F_ROOT / "last_pob_debug.xml"
     if not xml_p.exists() or not slot_bundles:
         return {"ok": False}
@@ -1950,6 +1976,13 @@ def _evaluate_full_plan_with_pob2(slot_bundles: list[dict[str, Any]], chosen_idx
             bought_cnt += 1
             worn_lines.extend(_cn_mods_to_pob_lines(list((b["options"][0].get("mods") or []))))
             bought_lines.extend(_cn_mods_to_pob_lines(list((b["options"][j].get("mods") or []))))
+        # 注入换装后插槽里的全部抗性符文 / 灵核，让 PoB2 重算真实的满抗 EHP 与最大承伤！
+        rune_cnt_total = 0
+        for re_it in (rune_entries or []):
+            pl = str(re_it.get("pob_line") or "").strip()
+            if pl:
+                bought_lines.append(pl)
+                rune_cnt_total += int(re_it.get("cnt") or 0)
         if bought_cnt == 0 or not bought_lines:
             return {"ok": False}
         scenarios = [{"id": "bought_all", "custom_mods": "\n".join(bought_lines)}]
@@ -1973,6 +2006,7 @@ def _evaluate_full_plan_with_pob2(slot_bundles: list[dict[str, Any]], chosen_idx
             "ok": True,
             "main_skill": str(res.get("main_skill") or ""),
             "bought_cnt": bought_cnt,
+            "rune_cnt_total": rune_cnt_total,
             "dps_before": round(b_dps, 1),
             "dps_after": round(a_dps, 1),
             "dps_pct": dps_pct,
@@ -2662,14 +2696,20 @@ def run_optimize_budget_purchase(
     # 在 MCKP 全局求解前，调用本地 PoB2 无头引擎单次批量实算每个候选件的真实 ΔDPS% 与 ΔEHP%！
     pob_batch_meta = _apply_pob2_batch_eval_to_bundles(slot_bundles)
 
-    # 执行三层目标精确 MCKP 动态规划求解（基础生存底线 → 进攻槽高伤害 → 结余拉上限，已融合 PoB2 实算 ΔDPS%/ΔEHP%）！
+    # 预留「技能宝石开孔 + 基础抗性符文」刚性预算（不超过总预算 15%），确保买完装备后仍有钱打孔插符文！
+    _reserve_est = 0.0
+    if budget_ex >= 60.0:
+        _rp_pre = sl._load_live_rune_and_socket_prices()
+        _est_rune = min(30.0, (res_gaps_now["fire"] + res_gaps_now["cold"] + res_gaps_now["light"]) / 12.0 * 4.0)
+        _est_gem = 11.0 if len(slot_bundles) >= 4 else 0.0
+        _reserve_est = min(round(budget_ex * 0.15, 1), round(_est_rune + _est_gem, 1))
+    dp_budget_ex = max(20.0, round(budget_ex - _reserve_est, 1))
+
+    # 执行纯 PoB2 对数乘性全局 MCKP 动态规划求解（单件已计入缺孔工匠石费，并预留符文/技能开孔预算）！
     chosen_idxs, spent_ex, total_u = _solve_mckp_dp(
-        slot_bundles, budget_ex, cur_res, cur_attr, target_chaos,
+        slot_bundles, dp_budget_ex, cur_res, cur_attr, target_chaos,
         char_lvl=char_lvl, enforce_wearable_now=enforce_wearable_now,
     )
-
-    # 选定整套方案后，跑一次 PoB2 全局总换装实算（换装前 vs 整套买完后真实 CombinedDPS / TotalEHP / Life）！
-    pob_global_eval = _evaluate_full_plan_with_pob2(slot_bundles, chosen_idxs)
 
     # 组装选中的实际采购条目，送入 v2 穿戴约束联合校验器做最终逐件独立门槛 + 四抗/三维/符文/天赋小点核算！
     chosen_entries_for_check: list[dict[str, Any]] = []
@@ -2738,22 +2778,40 @@ def run_optimize_budget_purchase(
         except Exception:
             pass
 
-    # 用 v2 约束求解器核算“按这套预算组合买完后”的真实四抗、三维（含瓦尔/多重大师/巨人之血修正）、符文与 +5 小点方案
+    # 用 v2 约束求解器核算“按这套预算组合买完后”的真实四抗、三维（含 AI 建议天赋树洗点 + 瓦尔/多重大师/巨人之血修正）、符文/灵核费用与 +5 小点方案
     _, constraints = sl._solve_build_constraints(
         chosen_entries_for_check, my_char, req_idx, budget_tier, extra_attr_reqs=eff_extra_reqs or None, req_mods=req_mods
     )
+
+    # 选定整套方案并算出补抗符文后，把「全部入选装备 + 规划插入的符文/灵核」合并跑一次 PoB2 全局总面板重算！
+    pob_global_eval = _evaluate_full_plan_with_pob2(
+        slot_bundles, chosen_idxs, rune_entries=constraints.get("rune_entries") or []
+    )
+
+    # 核算真实总落地支出（装备本体 + 装备缺孔工匠石 + 补抗符文/灵核）
+    gear_socket_cost_ex = round(sum(
+        float(slot_bundles[i]["options"][chosen_idxs[i]].get("socket_craft_ex") or 0.0)
+        for i in range(len(slot_bundles)) if chosen_idxs[i] != 0
+    ), 1)
+    rune_cost_ex = round(float(constraints.get("rune_cost_ex") or 0.0), 1)
+    grand_spent_ex = round(spent_ex + gear_socket_cost_ex + rune_cost_ex, 1)
 
     # 按 ROI 从高到低排购买顺序（保留现穿的排最后）
     buy_rows = [r for r in plan_rows if not r["picked"].get("is_keep")]
     keep_rows = [r for r in plan_rows if r["picked"].get("is_keep")]
     buy_rows.sort(key=lambda r: (0 if "P0" in r["priority"] else 1, -r["roi"]))
 
-    rem_ex = round(max(0.0, budget_ex - spent_ex), 1)
+    rem_ex = round(max(0.0, budget_ex - grand_spent_ex), 1)
     top_w_str = wa.format_top_weights_compact(weight_profile)
     inh_tag = f" · 已继承 `{weight_profile.get('inherited_bd_report_source')}`" if weight_profile.get("inherited_bd_report") else ""
+    cost_breakdown = f"装备 `{sl._fmt_price(spent_ex, div_rate)}`"
+    if gear_socket_cost_ex > 0:
+        cost_breakdown += f" + 装备打孔 `{gear_socket_cost_ex:g}E`"
+    if rune_cost_ex > 0:
+        cost_breakdown += f" + 符文/灵核 `{rune_cost_ex:g}E`"
     md_lines = [
         f"### 🏆 {build_name or '目标构筑'} · 预算内最优采购方案（权重蓝图 × 帕累托比价 × 多选背包 MCKP）",
-        f"- **设定总预算**：**{budget_disp}** ｜ **最优组合实花**：**{sl._fmt_price(spent_ex, div_rate)}** ｜ **结余**：`{sl._fmt_price(rem_ex, div_rate)}`",
+        f"- **设定总预算**：**{budget_disp}** ｜ **总落地实花**：**{sl._fmt_price(grand_spent_ex, div_rate)}**（{cost_breakdown}）｜ **结余**：`{sl._fmt_price(rem_ex, div_rate)}`",
         f"- **⚖️ BD 权重蓝图**：`{weight_profile.get('archetype_summary', '')}`（来源：`{weight_profile.get('source', '')}`{inh_tag}，100% 纯 BD 实战打分，已与 P2V 市场分彻底解耦）",
         f"- **🎯 生效核心权重**：`{top_w_str}`（可随时说「调高/调低某词缀权重」即时重构）",
         f"- **国服实时汇率**：{rate_badge}",
@@ -2782,9 +2840,10 @@ def run_optimize_budget_purchase(
         )
 
     if pob_global_eval.get("ok"):
+        rune_tag = f" + {pob_global_eval['rune_cnt_total']} 颗符文/灵核重算" if pob_global_eval.get("rune_cnt_total") else ""
         md_lines.extend([
             "",
-            f"### 🧮 PoB2 本地引擎全局换装实算总览（主技能 `{pob_global_eval['main_skill']}` · 合并 {pob_global_eval['bought_cnt']} 件入选装备）",
+            f"### 🧮 PoB2 本地引擎全局换装实算总览（主技能 `{pob_global_eval['main_skill']}` · 合并 {pob_global_eval['bought_cnt']} 件入选装备{rune_tag}）",
             f"- **主技能综合 DPS**：`{pob_global_eval['dps_before']:,.0f}` → **`{pob_global_eval['dps_after']:,.0f}`**（**`{pob_global_eval['dps_pct']:+.1f}%`**）",
             f"- **有效血池 TotalEHP**：`{pob_global_eval['ehp_before']:,.0f}` → **`{pob_global_eval['ehp_after']:,.0f}`**（**`{pob_global_eval['ehp_pct']:+.1f}%`**）",
             f"- **生命面板 Life**：`{pob_global_eval['life_before']:,.0f}` → **`{pob_global_eval['life_after']:,.0f}`**（`{pob_global_eval['life_delta']:+.0f}`）｜ 单批实算耗时 `{pob_batch_meta.get('elapsed_sec', 0):.1f}s + {pob_global_eval.get('elapsed_sec', 0):.1f}s`",
@@ -2824,6 +2883,8 @@ def run_optimize_budget_purchase(
         ])
         if rm.get("sources"):
             md_lines.append(f"- **⚙️ 已计入升华/天赋需求修正**：{' + '.join(rm['sources'])} → 军用武器倍率 `×{rm.get('net_martial_factor', 1.0):g}`（防具/首饰按各自原始底材独立判定）")
+        if constraints.get("ai_tree_note"):
+            md_lines.append(f"- **🌿 AI 建议天赋树三维联动**：{constraints['ai_tree_note']}")
         p_blocks = constraints.get("per_item_blocks") or []
         p_checks = constraints.get("per_item_checks") or []
         if p_blocks:

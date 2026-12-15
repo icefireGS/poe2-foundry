@@ -1125,6 +1125,100 @@ def _apply_item_req_modifiers(
     return out
 
 
+def _compute_ai_tree_attr_adjustment() -> dict[str, Any]:
+    """
+    读取本地 AI 建议天赋树 (last_ai_tree_plan.json) 与当前角色已点天赋 (my_cn_character.json) 做节点差集，
+    结合 output/passive_tree/raw_tree_cn.json 计算：
+      1) 按 AI 建议天赋树洗点后的固定三维净变化 (str/dex/int)
+      2) 建议天赋树内包含的「+5 任意能力值」过路小点数量及可自由分配池 (plan_flex_nodes * 5)
+    """
+    plan_p = P2F_ROOT / "last_ai_tree_plan.json"
+    tree_p = P2F_ROOT / "output" / "passive_tree" / "raw_tree_cn.json"
+    if not plan_p.exists() or not tree_p.exists() or not MY_CHAR_PATH.exists():
+        return {"has_plan": False}
+    try:
+        plan = json.loads(plan_p.read_text(encoding="utf-8"))
+        plan_ids = {str(x) for x in (plan.get("node_ids") or [])}
+        if len(plan_ids) < 10:
+            return {"has_plan": False}
+        mc = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+        cur_ids = {str(x) for x in ((mc.get("passive_tree") or {}).get("node_ids") or [])}
+        nodes = (json.loads(tree_p.read_text(encoding="utf-8")).get("nodes") or {})
+
+        def _sum_nodes(id_set: set[str]) -> tuple[dict[str, int], int]:
+            fixed = {"str": 0, "dex": 0, "int": 0}
+            flex_cnt = 0
+            for nid in id_set:
+                nd = nodes.get(nid)
+                if not isinstance(nd, dict):
+                    continue
+                for st in (nd.get("stats") or []):
+                    s = str(st or "")
+                    sl = s.lower()
+                    if ("any" in sl and "attribute" in sl) or "任意能力" in s:
+                        flex_cnt += 1
+                        continue
+                    m_all = re.search(r"\+(\d+)\s*(?:to all attributes|所有能力值|全能力|全属性)", s, re.I)
+                    if m_all:
+                        v = int(m_all.group(1))
+                        fixed["str"] += v
+                        fixed["dex"] += v
+                        fixed["int"] += v
+                        continue
+                    for ak, pat in (
+                        ("str", r"\+(\d+)\s*(?:to\s*\[?strength|点?力量)"),
+                        ("dex", r"\+(\d+)\s*(?:to\s*\[?dexterity|点?敏捷)"),
+                        ("int", r"\+(\d+)\s*(?:to\s*\[?intelligence|点?智慧)"),
+                    ):
+                        mm = re.search(pat, s, re.I)
+                        if mm:
+                            fixed[ak] += int(mm.group(1))
+            return fixed, flex_cnt
+
+        cur_fix, cur_flex = _sum_nodes(cur_ids)
+        plan_fix, plan_flex = _sum_nodes(plan_ids)
+        return {
+            "has_plan": True,
+            "plan_nodes_count": len(plan_ids),
+            "fixed_delta": {k: plan_fix[k] - cur_fix[k] for k in ("str", "dex", "int")},
+            "cur_flex_nodes": cur_flex,
+            "plan_flex_nodes": plan_flex,
+            "delta_flex_pts": (plan_flex - cur_flex) * 5,
+            "realloc_flex_pts": plan_flex * 5,
+        }
+    except Exception:
+        return {"has_plan": False}
+
+
+def _load_live_rune_and_socket_prices() -> dict[str, float]:
+    """从 P2V 实时行情库读取工匠石、四抗符文/塔卡提混沌灵核的国服实时价格（E）。"""
+    out = {
+        "artificer": 0.6,
+        "fire_rune": 3.0,
+        "cold_rune": 10.0,
+        "light_rune": 3.0,
+        "chaos_core": 34.5,
+        "life_rune": 10.0,
+    }
+    try:
+        intel_p = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault\market_intelligence.json")
+        if intel_p.exists():
+            mats = (json.loads(intel_p.read_text(encoding="utf-8")).get("crafting_materials_ex") or {})
+            for k, mk in (
+                ("artificer", "工匠石"),
+                ("fire_rune", "沙漠符文"),
+                ("cold_rune", "冰川符文"),
+                ("light_rune", "风暴符文"),
+                ("chaos_core", "塔卡提的灵核"),
+                ("life_rune", "身躯符文"),
+            ):
+                if float(mats.get(mk) or 0) > 0:
+                    out[k] = float(mats[mk])
+    except Exception:
+        pass
+    return out
+
+
 def _solve_build_constraints(
     entries: list[dict[str, Any]],
     my_char: dict[str, Any],
@@ -1227,13 +1321,17 @@ def _solve_build_constraints(
                             p_res, p_attr, p_mreqs = _project_stats(work)
                             break
 
-    # 第 2 轮最终核算
+    # 第 2 轮最终核算（叠加 AI 建议天赋树洗点后的三维净变化！）
     proj_res, proj_attr, max_reqs = _project_stats(work)
+    ai_tree_adj = _compute_ai_tree_attr_adjustment() if my_char.get("ok") else {"has_plan": False}
+    if ai_tree_adj.get("has_plan"):
+        for ak in ("str", "dex", "int"):
+            proj_attr[ak] = max(0.0, proj_attr[ak] + float((ai_tree_adj.get("fixed_delta") or {}).get(ak) or 0))
     endgame_pen_warn = ""
     if char_lvl > 0 and char_lvl < 65 and budget_tier in ("mid", "endgame"):
         endgame_pen_warn = f"（注：当前 Lv.{char_lvl} 尚未进终局异界，进图后通常还会再扣 10%~20% 元素抗，建议多留 15% 抗性冗余）"
 
-    # A. 四抗缺口 + 符文插槽动态补抗建议
+    # A. 四抗缺口 + 符文/灵核插槽动态补抗建议（附国服实时盘口价与 PoB2 注入行）
     res_gaps = {
         "fire": round(max(0.0, 75.0 - proj_res["fire"]), 1),
         "cold": round(max(0.0, 75.0 - proj_res["cold"]), 1),
@@ -1245,14 +1343,37 @@ def _solve_build_constraints(
         "cold": round(max(0.0, proj_res["cold"] - 75.0), 1),
         "light": round(max(0.0, proj_res["light"] - 75.0), 1),
     }
+    r_prices = _load_live_rune_and_socket_prices()
     rune_plan: list[str] = []
+    rune_entries: list[dict[str, Any]] = []
     sockets_used = 0
-    for rk, r_name, per_rune in (("fire", "沙漠符文(+12%火抗)", 12.0), ("cold", "冰川符文(+12%冰抗)", 12.0), ("light", "风暴符文(+12%电抗)", 12.0), ("chaos", "混沌抗性符文/灵核(+7%混抗)", 7.0)):
+    total_rune_cost_ex = 0.0
+    for rk, r_name, per_rune, p_key, pob_res_name in (
+        ("fire", "沙漠符文(+12%火抗)", 12.0, "fire_rune", "Fire"),
+        ("cold", "冰川符文(+12%冰抗)", 12.0, "cold_rune", "Cold"),
+        ("light", "风暴符文(+12%电抗)", 12.0, "light_rune", "Lightning"),
+        ("chaos", "塔卡提的灵核(+11%混抗)", 11.0, "chaos_core", "Chaos"),
+    ):
         g = res_gaps[rk]
         if g > 0:
             cnt = int(math.ceil(g / per_rune))
+            unit_ex = float(r_prices.get(p_key) or 3.0)
+            cost_ex = round(cnt * unit_ex, 1)
             sockets_used += cnt
-            rune_plan.append(f"补 {rk.upper()} 缺口 {g:g}% → 护甲/鞋/头插 **{cnt} 颗 {r_name}**（共 +{int(cnt*per_rune)}%）")
+            total_rune_cost_ex = round(total_rune_cost_ex + cost_ex, 1)
+            gain_v = int(cnt * per_rune)
+            rune_entries.append({
+                "rk": rk,
+                "name": r_name,
+                "cnt": cnt,
+                "gain_pct": gain_v,
+                "unit_ex": unit_ex,
+                "cost_ex": cost_ex,
+                "pob_line": f"+{gain_v}% to {pob_res_name} Resistance",
+            })
+            rune_plan.append(
+                f"补 {rk.upper()} 缺口 {g:g}% → 护甲/鞋/头插 **{cnt} 颗 {r_name}**（共 +{gain_v}%，市价约 `{cost_ex:g}E`）"
+            )
 
     # B. 按部位逐件独立校验等级 + 三维门槛（扣除单件自身加的属性，防止“靠自己满足自己”误判！）
     attr_cn = {"str": "力量", "dex": "敏捷", "int": "智慧"}
@@ -1319,15 +1440,42 @@ def _solve_build_constraints(
             attr_surplus[ak] = max(0, int(round(proj_attr[ak])) - need)
 
     passive_plan: list[str] = []
+    ai_tree_note = ""
+    if ai_tree_adj.get("has_plan"):
+        fd = ai_tree_adj["fixed_delta"]
+        pflex = int(ai_tree_adj.get("plan_flex_nodes") or 0)
+        dflex = int(ai_tree_adj.get("delta_flex_pts") or 0)
+        ai_tree_note = (
+            f"已按 **AI 建议天赋树（{ai_tree_adj['plan_nodes_count']}点）**核算洗点后三维：固定变化 "
+            f"`{fd['str']:+d}力 / {fd['dex']:+d}敏 / {fd['int']:+d}智`，含 **{pflex} 个 `[+5 任意能力]` 过路小点（共 {pflex * 5} 点自由三维，较当前 {dflex:+d}）**"
+        )
+        # 若建议天赋树新增了自由属性点或存在可自由重分配小点，优先用建议天赋树过路小点补平缺口！
+        free_pool = max(0, dflex)
+        if any(v > 0 for v in attr_gaps.values()) and free_pool > 0:
+            used_free = []
+            for ak in ("str", "dex", "int"):
+                if attr_gaps[ak] > 0 and free_pool > 0:
+                    take = min(attr_gaps[ak], free_pool)
+                    # 按 5 点一档分配
+                    take_n = int(math.ceil(take / 5.0)) * 5
+                    if take_n <= free_pool:
+                        attr_gaps[ak] = max(0, attr_gaps[ak] - take_n)
+                        proj_attr[ak] += take_n
+                        free_pool -= take_n
+                        used_free.append(f"+{take_n}{attr_cn[ak]}")
+            if used_free:
+                ai_tree_note += f" → 已从新增过路小点直接分配 `{' / '.join(used_free)}`"
+
     if any(v > 0 for v in attr_gaps.values()):
         donor = max(attr_surplus.items(), key=lambda x: x[1])
+        max_realloc = int(ai_tree_adj.get("realloc_flex_pts") or 40) if ai_tree_adj.get("has_plan") else 40
         for ak, deficit in attr_gaps.items():
             if deficit <= 0:
                 continue
             nodes = int(math.ceil(deficit / 5.0))
-            if donor[1] >= nodes * 5 and nodes <= 8:
+            if donor[1] >= nodes * 5 and nodes * 5 <= max_realloc:
                 passive_plan.append(
-                    f"缺 **{deficit} 点{attr_cn[ak]}** → 最省钱方案：在天赋树用金币把 **{nodes} 个** 溢出的 `[+5 {attr_cn[donor[0]]}]` 过路小点切换为 `[+5 {attr_cn[ak]}]`（零通货成本，立刻达标！）"
+                    f"缺 **{deficit} 点{attr_cn[ak]}** → 按建议天赋树把 **{nodes} 个** 溢出的 `[+5 {attr_cn[donor[0]]}]` 过路小点切换为 `[+5 {attr_cn[ak]}]`（零通货成本，立刻达标！）"
                 )
             else:
                 passive_plan.append(
@@ -1347,9 +1495,13 @@ def _solve_build_constraints(
         "projected_attrs": proj_attr,
         "max_reqs": max_reqs,
         "attr_req_modifiers": active_req_mods,
+        "ai_tree_adjustment": ai_tree_adj,
+        "ai_tree_note": ai_tree_note,
         "attr_gaps": attr_gaps,
         "auto_trade_patches": auto_patches,
         "rune_plan": rune_plan,
+        "rune_entries": rune_entries,
+        "rune_cost_ex": total_rune_cost_ex,
         "rune_sockets_needed": sockets_used,
         "passive_tree_plan": passive_plan,
         "level_blocks": level_blocks,
