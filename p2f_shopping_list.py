@@ -1191,14 +1191,24 @@ def _compute_ai_tree_attr_adjustment() -> dict[str, Any]:
 
 
 def _load_live_rune_and_socket_prices() -> dict[str, float]:
-    """从 P2V 实时行情库读取工匠石、四抗符文/塔卡提混沌灵核的国服实时价格（E）。"""
+    """从 P2V 实时行情库读取 PoE2 1.0 五类镶嵌物（普通/完美/远古/结界符文 + 灵核）与工匠石的国服实时价格（E）。"""
     out = {
         "artificer": 0.6,
         "fire_rune": 3.0,
         "cold_rune": 10.0,
         "light_rune": 3.0,
+        "perf_fire_rune": 175.0,
+        "perf_cold_rune": 175.0,
+        "perf_light_rune": 175.0,
         "chaos_core": 34.5,
-        "life_rune": 10.0,
+        "iron_rune": 5.0,
+        "perf_iron_rune": 131.0,
+        "body_rune": 10.0,
+        "citaqualotl_core": 31.0,
+        "jiquani_core": 21.5,
+        "hayoxi_core": 50.0,
+        "zalatl_core": 42.5,
+        "topotante_core": 89.0,
     }
     try:
         intel_p = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault\market_intelligence.json")
@@ -1209,8 +1219,18 @@ def _load_live_rune_and_socket_prices() -> dict[str, float]:
                 ("fire_rune", "沙漠符文"),
                 ("cold_rune", "冰川符文"),
                 ("light_rune", "风暴符文"),
+                ("perf_fire_rune", "完美沙漠符文"),
+                ("perf_cold_rune", "完美冰川符文"),
+                ("perf_light_rune", "完美风暴符文"),
                 ("chaos_core", "塔卡提的灵核"),
-                ("life_rune", "身躯符文"),
+                ("iron_rune", "钢铁符文"),
+                ("perf_iron_rune", "完美钢铁符文"),
+                ("body_rune", "身躯符文"),
+                ("citaqualotl_core", "奇塔夸雷特的灵核"),
+                ("jiquani_core", "佳华尼的灵核"),
+                ("hayoxi_core", "海幽夏的耐热灵核"),
+                ("zalatl_core", "扎拉迪的绝缘灵核"),
+                ("topotante_core", "托钵塔特的抑制灵核"),
             ):
                 if float(mats.get(mk) or 0) > 0:
                     out[k] = float(mats[mk])
@@ -1348,23 +1368,30 @@ def _solve_build_constraints(
     rune_entries: list[dict[str, Any]] = []
     sockets_used = 0
     total_rune_cost_ex = 0.0
-    for rk, r_name, per_rune, p_key, pob_res_name in (
-        ("fire", "沙漠符文(+12%火抗)", 12.0, "fire_rune", "Fire"),
-        ("cold", "冰川符文(+12%冰抗)", 12.0, "cold_rune", "Cold"),
-        ("light", "风暴符文(+12%电抗)", 12.0, "light_rune", "Lightning"),
-        ("chaos", "塔卡提的灵核(+11%混抗)", 11.0, "chaos_core", "Chaos"),
+    # 按 PoB2 1.0 ModRunes.lua 真实数值：普通三抗符文 +14%、完美三抗符文 +22%、塔卡提灵核 +13% 混抗
+    for rk, r_name, per_rune, p_key, perf_name, perf_per, perf_key, pob_res_name in (
+        ("fire", "沙漠符文(+14%火抗)", 14.0, "fire_rune", "完美沙漠符文(+22%火抗)", 22.0, "perf_fire_rune", "Fire"),
+        ("cold", "冰川符文(+14%冰抗)", 14.0, "cold_rune", "完美冰川符文(+22%冰抗)", 22.0, "perf_cold_rune", "Cold"),
+        ("light", "风暴符文(+14%电抗)", 14.0, "light_rune", "完美风暴符文(+22%电抗)", 22.0, "perf_light_rune", "Lightning"),
+        ("chaos", "塔卡提的灵核(+13%混抗)", 13.0, "chaos_core", "", 0.0, "", "Chaos"),
     ):
         g = res_gaps[rk]
         if g > 0:
-            cnt = int(math.ceil(g / per_rune))
-            unit_ex = float(r_prices.get(p_key) or 3.0)
+            use_perf = bool(perf_name and budget_tier == "endgame" and g >= 18.0)
+            chosen_nm = perf_name if use_perf else r_name
+            chosen_per = perf_per if use_perf else per_rune
+            chosen_pk = perf_key if use_perf else p_key
+            cnt = int(math.ceil(g / chosen_per))
+            unit_ex = float(r_prices.get(chosen_pk) or 3.0)
             cost_ex = round(cnt * unit_ex, 1)
             sockets_used += cnt
             total_rune_cost_ex = round(total_rune_cost_ex + cost_ex, 1)
-            gain_v = int(cnt * per_rune)
+            gain_v = int(cnt * chosen_per)
             rune_entries.append({
                 "rk": rk,
-                "name": r_name,
+                "category": "SoulCore" if "灵核" in chosen_nm else "Rune",
+                "slot_type": "armour",
+                "name": chosen_nm,
                 "cnt": cnt,
                 "gain_pct": gain_v,
                 "unit_ex": unit_ex,
@@ -1372,7 +1399,7 @@ def _solve_build_constraints(
                 "pob_line": f"+{gain_v}% to {pob_res_name} Resistance",
             })
             rune_plan.append(
-                f"补 {rk.upper()} 缺口 {g:g}% → 护甲/鞋/头插 **{cnt} 颗 {r_name}**（共 +{gain_v}%，市价约 `{cost_ex:g}E`）"
+                f"补 {rk.upper()} 缺口 {g:g}% → 护甲/鞋/头插 **{cnt} 颗 {chosen_nm}**（共 +{gain_v}%，市价约 `{cost_ex:g}E`）"
             )
 
     # B. 按部位逐件独立校验等级 + 三维门槛（扣除单件自身加的属性，防止“靠自己满足自己”误判！）

@@ -1954,6 +1954,160 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
         return {"ok": False, "error": str(e)}
 
 
+def _plan_bonus_socketables(
+    slot_bundles: list[dict[str, Any]],
+    chosen_idxs: list[int],
+    constraints: dict[str, Any],
+    weight_profile: dict[str, Any],
+    rem_budget_ex: float,
+    budget_tier: str,
+) -> tuple[list[dict[str, Any]], list[str], float]:
+    """
+    PoE2 1.0 五类镶嵌物（普通/完美/远古/结界符文 + 灵核）空孔智能填充：
+    补完抗性缺口后，按本 BD 权重蓝图与剩余预算，自动规划「武器输出孔 + 剩余防具生存孔」的最优符文/灵核，
+    全部使用 PoB2 ModRunes.lua 官方精确词缀注入 PoB2 重算真实 DPS & EHP！
+    """
+    r_prices = sl._load_live_rune_and_socket_prices()
+    sw, _ = _get_blueprint_weights(weight_profile)
+    bonus_entries: list[dict[str, Any]] = []
+    bonus_notes: list[str] = []
+    budget_left = max(0.0, float(rem_budget_ex))
+    added_cost = 0.0
+
+    # 1. 武器输出孔（检查是否买了/穿着可插孔武器，默认规划 1~2 孔）
+    wpn_sockets = 0
+    for i, b in enumerate(slot_bundles):
+        sl_l = str(b.get("slot") or "").lower()
+        if any(k in sl_l for k in ("武器", "主手", "weapon")):
+            pk = b["options"][chosen_idxs[i]]
+            wpn_sockets = max(1, int(pk.get("max_sockets") or 2) - int(pk.get("corrupted_missing_sockets") or 0))
+            break
+    if wpn_sockets > 0:
+        is_spell = float(sw.get("plus_spell_lv", 0.0)) >= 1.0 or float(sw.get("inc_spell", 0.0)) >= 1.0
+        is_ele_atk = (not is_spell) and (float(sw.get("inc_ele_atk", 0.0)) >= 0.9 or float(sw.get("flat_fire", 0.0)) >= 1.1)
+        if is_ele_atk:
+            # 元素攻击武器：奇塔夸雷特的灵核 (+40% 攻击元素伤) vs 沙漠符文 (+7-11火伤)
+            c_ex = float(r_prices.get("citaqualotl_core") or 31.0)
+            if budget_left >= c_ex:
+                cnt = min(wpn_sockets, int(budget_left // c_ex))
+                if cnt >= 1:
+                    cost = round(cnt * c_ex, 1)
+                    bonus_entries.append({
+                        "rk": "weapon_wed", "category": "SoulCore", "slot_type": "weapon",
+                        "name": "奇塔夸雷特的灵核(+40%攻击元素伤)", "cnt": cnt, "unit_ex": c_ex, "cost_ex": cost,
+                        "pob_line": f"{40 * cnt}% increased Elemental Damage with Attack Skills",
+                    })
+                    bonus_notes.append(f"武器输出孔 → 插 **{cnt} 颗 奇塔夸雷特的灵核**（+{40 * cnt}% 攻击元素伤，市价约 `{cost:g}E`）")
+                    budget_left -= cost
+                    added_cost += cost
+            elif budget_left >= float(r_prices.get("fire_rune") or 3.0):
+                u_ex = float(r_prices.get("fire_rune") or 3.0)
+                cnt = min(wpn_sockets, int(budget_left // u_ex))
+                if cnt >= 1:
+                    cost = round(cnt * u_ex, 1)
+                    bonus_entries.append({
+                        "rk": "weapon_fire", "category": "Rune", "slot_type": "weapon",
+                        "name": "沙漠符文(武器+7-11火伤)", "cnt": cnt, "unit_ex": u_ex, "cost_ex": cost,
+                        "pob_line": f"Adds {7 * cnt} to {11 * cnt} Fire Damage to Attacks",
+                    })
+                    bonus_notes.append(f"武器输出孔 → 插 **{cnt} 颗 沙漠符文**（附加 {7 * cnt}-{11 * cnt} 火伤，市价约 `{cost:g}E`）")
+                    budget_left -= cost
+                    added_cost += cost
+        elif is_spell:
+            u_ex = float(r_prices.get("iron_rune") or 5.0)
+            if budget_left >= u_ex:
+                cnt = min(wpn_sockets, int(budget_left // u_ex))
+                cost = round(cnt * u_ex, 1)
+                bonus_entries.append({
+                    "rk": "weapon_spell", "category": "Rune", "slot_type": "weapon",
+                    "name": "钢铁符文(法杖+40%法伤)", "cnt": cnt, "unit_ex": u_ex, "cost_ex": cost,
+                    "pob_line": f"{40 * cnt}% increased Spell Damage",
+                })
+                bonus_notes.append(f"法术武器孔 → 插 **{cnt} 颗 钢铁符文**（+{40 * cnt}% 法术伤害，市价约 `{cost:g}E`）")
+                budget_left -= cost
+                added_cost += cost
+        else:
+            u_ex = float(r_prices.get("iron_rune") or 5.0)
+            if budget_left >= u_ex:
+                cnt = min(wpn_sockets, int(budget_left // u_ex))
+                cost = round(cnt * u_ex, 1)
+                bonus_entries.append({
+                    "rk": "weapon_phys", "category": "Rune", "slot_type": "weapon",
+                    "name": "钢铁符文(+16%物理伤)", "cnt": cnt, "unit_ex": u_ex, "cost_ex": cost,
+                    "pob_line": f"{16 * cnt}% increased Physical Damage",
+                })
+                bonus_notes.append(f"物理武器孔 → 插 **{cnt} 颗 钢铁符文**（+{16 * cnt}% 物理伤害，市价约 `{cost:g}E`）")
+                budget_left -= cost
+                added_cost += cost
+
+    # 2. 剩余防具空孔（全身防具常规共 6 孔，扣除补抗已用孔数）
+    res_sockets_used = int(constraints.get("rune_sockets_needed") or 0)
+    spare_armour_sockets = max(0, 6 - res_sockets_used)
+    if spare_armour_sockets > 0 and budget_left >= 5.0:
+        wants_life = float(sw.get("life", 1.0)) >= 0.8
+        wants_a2e = float(sw.get("armour_to_ele", 0.0)) >= 1.0
+        # 2a) 高预算血甲护甲转元素流：头/鞋优先插海幽夏/扎拉迪灵核 (+40% 护甲作用于冰/电伤)
+        if wants_a2e and budget_tier == "endgame":
+            for nm_c, pk_c, el_en, sl_cn in (
+                ("海幽夏的耐热灵核(头盔+40%护甲转冰)", "hayoxi_core", "Cold", "头盔"),
+                ("扎拉迪的绝缘灵核(鞋子+40%护甲转电)", "zalatl_core", "Lightning", "鞋子"),
+            ):
+                u_ex = float(r_prices.get(pk_c) or 50.0)
+                if spare_armour_sockets > 0 and budget_left >= u_ex:
+                    bonus_entries.append({
+                        "rk": f"a2e_{el_en.lower()}", "category": "SoulCore", "slot_type": "armour",
+                        "name": nm_c, "cnt": 1, "unit_ex": u_ex, "cost_ex": u_ex,
+                        "pob_line": f"+40% of Armour also applies to {el_en} Damage",
+                    })
+                    bonus_notes.append(f"{sl_cn}空孔 → 插 **1 颗 {nm_c}**（市价约 `{u_ex:g}E`）")
+                    spare_armour_sockets -= 1
+                    budget_left -= u_ex
+                    added_cost += u_ex
+
+        # 2b) 胸甲空孔优先插 佳华尼的灵核 (+5% 最大生命)，其余防具空孔插 身躯符文 (+60 最大生命) 或 钢铁符文 (+16% 护甲/护盾)
+        if wants_life:
+            jq_ex = float(r_prices.get("jiquani_core") or 21.5)
+            if spare_armour_sockets > 0 and budget_left >= jq_ex:
+                bonus_entries.append({
+                    "rk": "chest_life_pct", "category": "SoulCore", "slot_type": "armour",
+                    "name": "佳华尼的灵核(胸甲+5%最大生命)", "cnt": 1, "unit_ex": jq_ex, "cost_ex": jq_ex,
+                    "pob_line": "5% increased maximum Life",
+                })
+                bonus_notes.append(f"胸甲空孔 → 插 **1 颗 佳华尼的灵核**（+5% 最大生命，市价约 `{jq_ex:g}E`）")
+                spare_armour_sockets -= 1
+                budget_left -= jq_ex
+                added_cost += jq_ex
+            bd_ex = float(r_prices.get("body_rune") or 10.0)
+            if spare_armour_sockets > 0 and budget_left >= bd_ex:
+                cnt = min(spare_armour_sockets, int(budget_left // bd_ex))
+                if cnt >= 1:
+                    cost = round(cnt * bd_ex, 1)
+                    bonus_entries.append({
+                        "rk": "armour_life_flat", "category": "Rune", "slot_type": "armour",
+                        "name": "身躯符文(+60最大生命)", "cnt": cnt, "unit_ex": bd_ex, "cost_ex": cost,
+                        "pob_line": f"+{60 * cnt} to maximum Life",
+                    })
+                    bonus_notes.append(f"剩余防具空孔 → 插 **{cnt} 颗 身躯符文**（共 +{60 * cnt} 最大生命，市价约 `{cost:g}E`）")
+                    budget_left -= cost
+                    added_cost += cost
+        else:
+            ir_ex = float(r_prices.get("iron_rune") or 5.0)
+            if spare_armour_sockets > 0 and budget_left >= ir_ex:
+                cnt = min(spare_armour_sockets, int(budget_left // ir_ex))
+                if cnt >= 1:
+                    cost = round(cnt * ir_ex, 1)
+                    bonus_entries.append({
+                        "rk": "armour_def_pct", "category": "Rune", "slot_type": "armour",
+                        "name": "钢铁符文(+16%护甲/闪避/护盾)", "cnt": cnt, "unit_ex": ir_ex, "cost_ex": cost,
+                        "pob_line": f"{16 * cnt}% increased Armour, Evasion and Energy Shield",
+                    })
+                    bonus_notes.append(f"剩余防具空孔 → 插 **{cnt} 颗 钢铁符文**（+{16 * cnt}% 全局防御，市价约 `{cost:g}E`）")
+                    budget_left -= cost
+                    added_cost += cost
+
+    return bonus_entries, bonus_notes, round(added_cost, 1)
+
+
 def _evaluate_full_plan_with_pob2(
     slot_bundles: list[dict[str, Any]],
     chosen_idxs: list[int],
@@ -2783,18 +2937,26 @@ def run_optimize_budget_purchase(
         chosen_entries_for_check, my_char, req_idx, budget_tier, extra_attr_reqs=eff_extra_reqs or None, req_mods=req_mods
     )
 
-    # 选定整套方案并算出补抗符文后，把「全部入选装备 + 规划插入的符文/灵核」合并跑一次 PoB2 全局总面板重算！
-    pob_global_eval = _evaluate_full_plan_with_pob2(
-        slot_bundles, chosen_idxs, rune_entries=constraints.get("rune_entries") or []
-    )
-
-    # 核算真实总落地支出（装备本体 + 装备缺孔工匠石 + 补抗符文/灵核）
+    # 核算基础落地支出（装备本体 + 装备缺孔工匠石 + 补抗符文/灵核），并用剩余预算智能填满武器/防具空孔（PoE2 1.0 五类镶嵌物）！
     gear_socket_cost_ex = round(sum(
         float(slot_bundles[i]["options"][chosen_idxs[i]].get("socket_craft_ex") or 0.0)
         for i in range(len(slot_bundles)) if chosen_idxs[i] != 0
     ), 1)
-    rune_cost_ex = round(float(constraints.get("rune_cost_ex") or 0.0), 1)
+    base_rune_cost_ex = round(float(constraints.get("rune_cost_ex") or 0.0), 1)
+    rem_for_bonus_runes = max(0.0, budget_ex - spent_ex - gear_socket_cost_ex - base_rune_cost_ex)
+    bonus_rune_entries, bonus_rune_notes, bonus_rune_cost_ex = _plan_bonus_socketables(
+        slot_bundles, chosen_idxs, constraints, weight_profile, rem_for_bonus_runes, budget_tier
+    )
+    all_rune_entries = list(constraints.get("rune_entries") or []) + bonus_rune_entries
+    if bonus_rune_notes:
+        constraints["rune_plan"] = list(constraints.get("rune_plan") or []) + bonus_rune_notes
+    rune_cost_ex = round(base_rune_cost_ex + bonus_rune_cost_ex, 1)
     grand_spent_ex = round(spent_ex + gear_socket_cost_ex + rune_cost_ex, 1)
+
+    # 选定整套方案并填满全部 5 类符文/灵核插槽后，合并跑一次 PoB2 全局总面板重算！
+    pob_global_eval = _evaluate_full_plan_with_pob2(
+        slot_bundles, chosen_idxs, rune_entries=all_rune_entries
+    )
 
     # 按 ROI 从高到低排购买顺序（保留现穿的排最后）
     buy_rows = [r for r in plan_rows if not r["picked"].get("is_keep")]
