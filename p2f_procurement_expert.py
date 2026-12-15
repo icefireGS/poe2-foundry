@@ -1619,8 +1619,8 @@ def _solve_mckp_dp(
         is_jewel_b = ("珠宝" in str(bundle.get("slot") or "")) or ("jewel" in str(bundle.get("slot") or "").lower())
         is_rand_uniq = any(k in f"{bundle.get('resolved_name', '')} {cand.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权"))
         is_off = _is_offense_slot(str(bundle.get("slot") or ""))
-        # 只有真正绑定构筑机制的非珠宝 P0 核心暗金（如欧罗/索伏）才给启动加分；随机词缀暗金珠宝绝不给启动加分！
-        core_bonus = (18.0 if "P0" in prio_s else 6.0) if (is_uniq and not is_jewel_b and not is_rand_uniq) else 0.0
+        # 只有真正绑定构筑机制、且身上尚未拥有的非珠宝 P0 核心暗金（如欧罗/索伏）才给启动加分；已拥有同款暗金升级只看真实 PoB 净提升！
+        core_bonus = (18.0 if "P0" in prio_s else 6.0) if (is_uniq and not is_jewel_b and not is_rand_uniq and not bundle.get("already_owned")) else 0.0
 
         dq = max(2.0, float(cand["quality"]) - float(keep_opt["quality"]))
         d_off = max(0.0, float(cand.get("offense_score") or 0.0) - float(keep_opt.get("offense_score") or 0.0))
@@ -2156,7 +2156,31 @@ def run_optimize_budget_purchase(
         new_opts: list[dict[str, Any]] = []
         live_info: dict[str, Any] = {"url": sl._make_direct_trade_url(base_url, league, payload), "pareto": [], "total": None, "price_source": "已拥有" if already_owned else "P2V预估"}
 
-        if not already_owned:
+        if already_owned and cookie and budget_ex >= div_rate * 1.0:
+            # 已拥有同款暗金不再直接跳过：主动拉取高 Roll / 多孔 / 瓦尔腐化升级档，与现穿暗金一起进 PoB2 算真实净提升并参与全局 DP 竞标！
+            upg_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+            u_min_d = max(0.5, round((budget_ex * 0.15) / max(1.0, div_rate), 1))
+            u_max_d = max(u_min_d + 0.5, round((budget_ex * 0.90) / max(1.0, div_rate), 1))
+            tf_u = upg_payload["query"].setdefault("filters", {}).setdefault("trade_filters", {"disabled": False, "filters": {}})
+            tf_u.setdefault("filters", {})["price"] = {"min": u_min_d, "max": u_max_d, "option": "divine"}
+            live_info = _fetch_and_pareto_prune(
+                upg_payload, entry, base_url, league, cookie, div_rate,
+                rates=currency_rates,
+                offense_profile=offense_profile,
+                req_mods=req_mods,
+                char_lvl=char_lvl,
+                enforce_wearable_now=enforce_wearable_now,
+            )
+            if live_info.get("pareto"):
+                live_queried += 1
+                for po in live_info["pareto"][:2]:
+                    if float(po["price_ex"]) <= budget_ex * 0.90:
+                        po["name"] = f"{resolved_name}·高Roll升级"
+                        po["tier_tag"] = "👑 同款暗金升级"
+                        po["price_source"] = f"升级实盘({live_info.get('total', 0)}条)"
+                        new_opts.append(po)
+            time.sleep(0.65)
+        elif not already_owned:
             live_info = _fetch_and_pareto_prune(
                 payload, entry, base_url, league, cookie, div_rate,
                 rates=currency_rates,
