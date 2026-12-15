@@ -1953,6 +1953,15 @@ def install_into_p2f() -> None:
         "多少钱", "造价", "怎么买", "买什么", "性价比", "划算", "省钱配装", "买哪件", "先买", "市集查价",
     )
 
+    def _extract_user_intent_text(msgs: list) -> str:
+        """只提取用户真正输入的提问正文，剥离网页扩展自动拼接的 PoB/WeGame 档案与天赋预算提示（防止误触发采购流水线！）。"""
+        raw = str((msgs[-1].get("content") if msgs else "") or "")
+        for sep in ("\n### 【已由 P2F", "\n### 【已绑定", "\n- **来源页面**", "### 【已由 P2F", "### 【已绑定"):
+            idx = raw.find(sep)
+            if idx >= 0:
+                raw = raw[:idx]
+        return raw.strip().lower()
+
     if not getattr(multi_agent.local_route_query, "_p2f_proc_wrapped", False):
         orig_route = multi_agent.local_route_query
 
@@ -1964,7 +1973,7 @@ def install_into_p2f() -> None:
                     "reason": "多专家深度构筑模式（5 专家并发协作 · 含🛒采购与预算优化专家）",
                     "tasks": {},
                 }
-            q = (user_messages[-1]["content"] if user_messages else "").strip().lower()
+            q = _extract_user_intent_text(user_messages)
             hit_proc = any(k in q for k in _PROC_KWS)
             if hit_proc:
                 deep_bd_kws = ("机制", "天赋路线", "升华", "拆解", "技能连线", "避坑")
@@ -2175,7 +2184,7 @@ def install_into_p2f() -> None:
             # 1) 用户开了强制多专家模式 (mode='multi') 且问题涉及采购/预算/比价；
             # 2) 自动模式下用户在同一句话里同时问「BD深度拆解 + 采购/预算」
             if user_msgs:
-                q_last = str(user_msgs[-1].get("content") or "").lower()
+                q_last = _extract_user_intent_text(user_msgs)
                 hit_proc = any(k in q_last for k in _PROC_KWS)
                 hit_deep_bd = any(k in q_last for k in ("机制", "天赋路线", "升华", "拆解", "技能连线", "避坑"))
                 if hit_proc and (mode_val == "multi" or hit_deep_bd):

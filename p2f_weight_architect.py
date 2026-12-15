@@ -891,7 +891,12 @@ def install_into_p2f() -> None:
         orig_route = multi_agent.local_route_query
 
         def wrapped_route_wa(user_messages: list) -> dict:
-            q = (user_messages[-1]["content"] if user_messages else "").strip().lower()
+            raw_q = str((user_messages[-1].get("content") if user_messages else "") or "")
+            for sep in ("\n### 【已由 P2F", "\n### 【已绑定", "\n- **来源页面**", "### 【已由 P2F", "### 【已绑定"):
+                idx = raw_q.find(sep)
+                if idx >= 0:
+                    raw_q = raw_q[:idx]
+            q = raw_q.strip().lower()
             wa_kws = ("权重", "打分权重", "重构权重", "调高权重", "调低权重", "权重蓝图", "屏蔽暴击", "词缀权重")
             if any(k in q for k in wa_kws) and not any(k in q for k in ("采购清单", "购物清单", "买哪件", "多少钱")):
                 return {
