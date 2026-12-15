@@ -124,12 +124,40 @@ MY_CHAR_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 
+def _estimate_general_main_budget(level: int, node_ids: Any, matched_main_cnt: int) -> dict[str, Any]:
+    """估算「常规主天赋树」可用点数，明确排除武器组被动。
+
+    1.0 角色常规点 = (等级 - 1) + 战役任务点 24；万兵之主「多重大师」(50042) 会把 6 点常规点
+    转成武器组被动（weaponPassivePointsGranted=6 / passivePointsGranted=-6）。当前树里被 WeGame
+    标成 hashes 的节点不区分主树/武器组；若直接拿「非升华匹配节点数」当主树预算，会把仍留在
+    主树图里的武器组被动也算进去（本角色为 3 个双手武器伤害点），导致 AI 多规划 3 点。
+    """
+    lvl = int(level or 0)
+    ids = {str(x) for x in (node_ids or [])}
+    converted = 6 if "50042" in ids else 0
+    quest_points = 24
+    cap = max(0, (lvl - 1) + quest_points - converted) if lvl > 0 else 0
+    raw = int(matched_main_cnt or 0)
+    budget = raw
+    if cap > 0 and (budget <= 0 or budget > cap):
+        budget = cap
+    return {
+        "budget": max(10, int(budget)),
+        "level": lvl,
+        "quest_points": quest_points,
+        "converted": converted,
+        "general_cap": cap,
+        "matched_raw": raw,
+        "excluded_weapon_points": max(0, raw - max(10, int(budget))),
+    }
+
+
 PLAN_TREE_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": PLAN_TREE_TOOL_NAME,
         "description": (
-            "按用户当前实际可用的天赋点数预算（如 Lv.62 只有 81~97 点，严禁直接照搬满级 128 点树），在本地 5,157 节点真实天赋图上规划一条"
+            "按用户当前实际可用的**常规主天赋树**点数预算（不含武器组被动；如 Lv.62 常规约 79 点，严禁直接照搬满级 128 点树），在本地 5,157 节点真实天赋图上规划一条"
             "严格 ≤ budget_points、100% 连通、0 孤立点的【现阶段可执行加点方案】，同时精确计算与用户国服当前天赋树的洗点差异（保留/洗掉/新增点数），"
             "并自动将该现阶段加点方案同步绘制到右侧天赋树视图！"
             "凡涉及「按我当前等级/点数怎么加点」「现阶段转型天赋怎么点」「给我一套 XX 点天赋方案」时，天赋树专家必须调用此工具！"
@@ -139,7 +167,7 @@ PLAN_TREE_TOOL_SCHEMA: dict[str, Any] = {
             "properties": {
                 "budget_points": {
                     "type": "integer",
-                    "description": "当前主天赋树可用点数上限（如 81 或 97；留空/传 0 则自动读取用户当前国服角色的实际主树点数）",
+                    "description": "当前常规主天赋树可用点数上限（不含武器组被动；留空/传 0 则按等级、战役任务与多重大师 6 点转换自动计算，避免把武器组被动算进主树）",
                 },
                 "priority_targets": {
                     "type": "array",
@@ -1677,7 +1705,12 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 g_tmp = _load_local_passive_graph()
                 g_nodes = (g_tmp or {}).get("nodes") or {}
                 my_main_cnt = sum(1 for i in my_ids if i in g_nodes and not g_nodes[i].get("asc") and g_nodes[i].get("t") != "职业起点")
-                eff_budget = my_main_cnt if my_main_cnt >= 20 else (my_tot if isinstance(my_tot, int) and my_tot > 0 else 81)
+                _gb = _estimate_general_main_budget(int(my_lvl or 0), my_ids, my_main_cnt)
+                eff_budget = _gb["budget"] if my_main_cnt >= 20 else (my_tot if isinstance(my_tot, int) and my_tot > 0 else _gb["budget"])
+                _wpn_note = (
+                    f"其中约 **{_gb['excluded_weapon_points']}** 个是武器组被动（已从主树预算扣除，武器组被动另计 26 点，不能算进主树）；"
+                    if _gb["excluded_weapon_points"] > 0 else "武器组被动另计，不计入主树预算；"
+                )
                 if my_ids:
                     my_char_tree_sync = {
                         "kind": "mine",
@@ -1689,7 +1722,8 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 final_prompt += (
                     "\n\n---\n**【对比优化指令】** 请把上方目标构筑与下方【我的国服当前角色】逐项对比（装备部位、抗性、技能连线、升华与天赋），"
                     "明确指出当前最大短板，并按预算/性价比列出下一步转型与换装优先级！\n"
-                    f"**【现阶段天赋规划铁律（必做）】** 用户当前仅为 **Lv.{my_lvl}**（总已点约 **{my_tot}** 节点，主天赋树可用预算约 **{eff_budget}** 点），"
+                    f"**【现阶段天赋规划铁律（必做）】** 用户当前仅为 **Lv.{my_lvl}**（总已点约 **{my_tot}** 节点，**常规主天赋树可用预算约 {eff_budget} 点**；"
+                    f"按 Lv.{my_lvl} 等级点 + 战役任务点 24 - 万兵之主「多重大师」6 点转换计算；{_wpn_note}），"
                     "**严禁直接照搬满级目标的 128 点树**！请天赋树专家务必调用 `plan_passive_tree_for_budget("
                     f"budget_points={eff_budget}, priority_targets=[按当前转型优先级排序的核心基石/大点], ascendancy_targets=[优先升华大点])`，"
                     "生成一套严格 ≤ 当前点数的现阶段可执行加点与洗点差异清单——调用后系统会自动将该现阶段方案同步绘制到右侧天赋树视图！\n\n"
@@ -2108,7 +2142,8 @@ def run_plan_passive_tree_for_budget(
             pass
 
     if not budget_points or budget_points <= 0:
-        budget_points = len(my_main_ids) if len(my_main_ids) >= 20 else (max(40, my_lvl + 18) if my_lvl else 85)
+        _gb2 = _estimate_general_main_budget(my_lvl, my_ids, len(my_main_ids))
+        budget_points = _gb2["budget"] if len(my_main_ids) >= 20 else (max(40, my_lvl + 18) if my_lvl else 85)
     budget_points = max(10, min(123, int(budget_points)))
     asc_budget = max(0, min(8, int(asc_budget if asc_budget is not None else 6)))
 
@@ -2422,6 +2457,7 @@ def run_plan_passive_tree_for_budget(
         "asc_choices": _extract_asc_choices(all_plan_ids),
         "attr_choices": plan_attr_choices,
         "budget_points": budget_points,
+        "general_budget_note": "常规主树预算（不含武器组被动；万兵之主多重大师已扣除 6 点转换）",
         "spent_main": spent_main_final,
         "spent_asc": spent_asc_final,
         "refund_count": len(to_refund),
