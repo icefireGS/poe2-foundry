@@ -219,13 +219,371 @@ def _extract_weapon_dps_and_skill_lv(item_obj: dict[str, Any]) -> tuple[float, i
     return dps, sk_lv
 
 
+def _infer_build_offense_profile(
+    build_name: str,
+    target_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    自动读取最近导入的 PoB（last_pob_debug.xml）+ BD 名称 + 目标装备列表，
+    识别当前构筑的伤害体系画像（元素/物理/混沌、攻击/法术/近战、暴击/非暴击、异常状态），
+    用于精准指导市集查价打分与三层预算分配（屏蔽无效词缀溢价，如非暴击欧罗屏蔽暴击/物理偷取）！
+    """
+    blob_parts = [str(build_name or "")]
+    for it in target_items or []:
+        blob_parts.append(str(it.get("name") or ""))
+        blob_parts.append(str(it.get("note") or ""))
+        blob_parts.extend(str(m) for m in (it.get("mods") or []))
+
+    pob_crit: float | None = None
+    try:
+        xml_p = P2F_ROOT / "last_pob_debug.xml"
+        if xml_p.exists():
+            import p2f_build_importer as _bi
+            b = getattr(_bi, "_LAST_PARSED_BUILD", None)
+            if not isinstance(b, dict):
+                b = _bi._parse_pob_xml(xml_p.read_text(encoding="utf-8", errors="replace"), None)
+            if isinstance(b, dict):
+                st = b.get("stats") or {}
+                cc_raw = st.get("CritChance") or st.get("EffectiveCritChance")
+                if cc_raw is not None:
+                    try:
+                        pob_crit = float(cc_raw)
+                    except Exception:
+                        pass
+                for u in (b.get("uniques_used") or []):
+                    u_slot = str(u.get("slot") or "").lower()
+                    if any(k in u_slot for k in ("flask", "charm", "药剂", "咒符")):
+                        continue
+                    blob_parts.append(str(u.get("name") or ""))
+                    blob_parts.extend(str(m) for m in (u.get("mods") or [])[:8])
+                pt = b.get("passive_tree") or {}
+                blob_parts.extend(str(x) for x in (pt.get("keystones") or []))
+                blob_parts.extend(str(x) for x in (pt.get("notables") or [])[:12])
+                for sg in (b.get("skill_groups") or [])[:5]:
+                    for gm in (sg.get("gems") or [])[:4]:
+                        blob_parts.append(str(gm.get("name") or ""))
+    except Exception:
+        pass
+
+    blob = " ".join(blob_parts)
+    low = blob.lower()
+
+    # 1. 主元素 / 伤害属性
+    elem_scores = {
+        "fire": sum(1 for k in ("火焰", "火伤", "点燃", "欧罗", "索伏", "火之化身", "oro", "xoph", "ignite", "fire", "infernal", "immolate", "molten") if k in low),
+        "cold": sum(1 for k in ("冰霜", "冰伤", "冻结", "冰缓", "cold", "freeze", "chill", "frost") if k in low),
+        "lightning": sum(1 for k in ("闪电", "电伤", "感电", "lightning", "shock", "spark", "arc") if k in low),
+        "chaos": sum(1 for k in ("混沌", "中毒", "毒伤", "chaos", "poison", "wither", "contagion") if k in low),
+        "phys": sum(1 for k in ("纯物理", "流血", "穿刺", "bleed", "impale", "brutality") if k in low),
+    }
+    no_phys = any(k in low for k in ("欧罗", "oro's sacrifice", "火之化身", "avatar of fire", "no physical damage", "没有物理伤害"))
+    if no_phys:
+        elem_scores["fire"] += 4
+        elem_scores["phys"] = 0
+    best_elem, best_es = max(elem_scores.items(), key=lambda x: x[1])
+    primary_elem = best_elem if best_es > 0 else "any"
+
+    # 2. 攻击 / 近战 / 投射物 / 法术 / 召唤
+    is_minion = any(k in low for k in ("召唤", "仆从", "骷髅", "minion", "skeleton", "zombie"))
+    is_spell = (not is_minion) and any(k in low for k in ("法术", "施法", "法杖", "咒术", "spell", "spark", "comet", "arc", "fireball")) and not any(k in low for k in ("近战", "剔骨", "剑", "斧", "锤", "弓", "弩", "eviscerate", "attack", "melee"))
+    is_melee = (not is_spell and not is_minion) and any(k in low for k in ("近战", "剔骨", "双手剑", "单手剑", "斧", "锤", "矛", "盾击", "eviscerate", "melee", "sword", "mace", "axe", "oro"))
+    is_projectile = (not is_melee and not is_minion) and any(k in low for k in ("投射物", "弓", "弩", "箭袋", "projectile", "bow", "crossbow", "quiver"))
+    is_attack = not is_spell and not is_minion
+
+    # 3. 是否吃暴击（优先以 PoB 实算暴击率为准：<16% 判定非暴击流，权重置 0！）
+    if pob_crit is not None and pob_crit > 0:
+        uses_crit = pob_crit >= 20.0
+    else:
+        uses_crit = any(k in low for k in ("暴击流", "满暴", "暴伤", "crit build", "critical")) and not any(k in low for k in ("不堆暴击", "非暴击", "坚毅之心", "resolute technique"))
+    if any(k in low for k in ("坚毅之心", "resolute technique", "不堆暴击", "非暴击")):
+        uses_crit = False
+
+    # 4. 异常状态（忽略解毒/解冻结咒符的被动触发词，优先以主元素和核心伤害机制为准）
+    ailment = ""
+    if any(k in low for k in ("点燃", "献祭", "欧罗", "ignite", "immolate", "flammability", "易燃", "oro's sacrifice")):
+        ailment = "ignite"
+    elif any(k in low for k in ("流血", "bleed")) and not no_phys:
+        ailment = "bleed"
+    elif primary_elem == "chaos" and any(k in low for k in ("中毒", "poison")):
+        ailment = "poison"
+
+    elem_cn = {"fire": "火焰", "cold": "冰霜", "lightning": "闪电", "chaos": "混沌", "phys": "物理", "any": "综合"}[primary_elem]
+    style_cn = "召唤" if is_minion else ("法术" if is_spell else ("近战" if is_melee else ("投射物攻击" if is_projectile else "攻击")))
+    crit_cn = "暴击流" if uses_crit else "非暴击流"
+    ail_cn = {"ignite": " · 点燃", "bleed": " · 流血", "poison": " · 中毒", "": ""}[ailment]
+    skip_tags = []
+    if not uses_crit:
+        skip_tags.append("暴击")
+    if no_phys:
+        skip_tags.append("物理点伤/物偷")
+    skip_s = f"（已屏蔽{'/'.join(skip_tags)}无效溢价）" if skip_tags else ""
+
+    return {
+        "primary_elem": primary_elem,
+        "is_attack": is_attack,
+        "is_melee": is_melee,
+        "is_spell": is_spell,
+        "is_projectile": is_projectile,
+        "is_minion": is_minion,
+        "uses_crit": uses_crit,
+        "no_phys": no_phys,
+        "ailment": ailment,
+        "pob_crit": pob_crit,
+        "summary": f"{elem_cn}{style_cn}{ail_cn} · {crit_cn}{skip_s}",
+    }
+
+
+def _is_offense_slot(slot: str) -> bool:
+    """区分进攻主力槽（武器/手套/戒指/项链/箭袋）与生存承载槽（头盔/胸甲/鞋子/腰带/盾）。"""
+    _, sg, wg = sl._resolve_slot_info(slot)
+    s_low = str(slot or "").lower()
+    if sg in ("weapon_attack", "weapon_caster", "quiver", "ring", "amulet"):
+        return True
+    if any(k in s_low for k in ("手", "glove", "武器", "主手", "weapon", "戒", "ring", "项链", "amulet", "箭袋", "quiver")):
+        return True
+    return False
+
+
+def _extract_live_item_requirements(
+    item_obj: dict[str, Any],
+    entry: dict[str, Any],
+    req_mods: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """直接从国服 Trade2 fetch 的 item['requirements'] 提取该件挂单真实的独立穿戴门槛（等级/力/敏/智），并仅对军用武器叠加升华/巨人之血修正！"""
+    raw = {
+        "req_level": 0,
+        "req_str": 0,
+        "req_dex": 0,
+        "req_int": 0,
+        "base_type": _strip_cn_markup(item_obj.get("baseType") or item_obj.get("typeLine") or entry.get("base_type") or ""),
+        "mods": [],
+        "from_live_listing": True,
+    }
+    for rq in item_obj.get("requirements") or []:
+        if not isinstance(rq, dict):
+            continue
+        rn = _strip_cn_markup(rq.get("name") or "").lower()
+        vals = rq.get("values") or []
+        v0 = _strip_cn_markup(str(vals[0][0])) if vals and isinstance(vals[0], list) and vals[0] else ""
+        m = re.search(r"(\d+)", v0)
+        if not m:
+            continue
+        iv = int(m.group(1))
+        if "等级" in rn or "level" in rn:
+            raw["req_level"] = iv
+        elif "力量" in rn or rn == "str" or "strength" in rn:
+            raw["req_str"] = iv
+        elif "敏捷" in rn or rn == "dex" or "dexterity" in rn:
+            raw["req_dex"] = iv
+        elif "智慧" in rn or rn == "int" or "intelligence" in rn:
+            raw["req_int"] = iv
+    if req_mods:
+        return sl._apply_item_req_modifiers(entry, str(entry.get("name") or ""), raw, req_mods)
+    raw["effective_factor"] = 1.0
+    raw["is_martial"] = False
+    return raw
+
+
+def _format_req_tag(reqs: dict[str, Any] | None, char_lvl: int = 0) -> str:
+    """将单件装备的独立穿戴门槛格式化为紧凑标注，如 'Lv60 · 108力' 或 'Lv54 · 93力/66敏(×1.5)'。"""
+    if not reqs:
+        return "无硬门槛"
+    parts: list[str] = []
+    rl = int(reqs.get("req_level") or 0)
+    if rl > 0:
+        if char_lvl > 0 and rl > char_lvl:
+            parts.append(f"⚠️Lv{rl}(超{rl - char_lvl}级)")
+        else:
+            parts.append(f"Lv{rl}")
+    attrs = []
+    for k, cn in (("req_str", "力"), ("req_dex", "敏"), ("req_int", "智")):
+        v = int(reqs.get(k) or 0)
+        if v > 0:
+            attrs.append(f"{v}{cn}")
+    if attrs:
+        eff = float(reqs.get("effective_factor") or 1.0)
+        tag = "/".join(attrs)
+        if abs(eff - 1.0) >= 0.02:
+            tag += f"(×{eff:g})"
+        parts.append(tag)
+    return " · ".join(parts) if parts else "无硬门槛"
+
+
+def _parse_offense_mods(
+    mod_texts: list[str],
+    profile: dict[str, Any],
+) -> tuple[float, list[str]]:
+    """
+    按当前 BD 伤害画像定量解析挂单/装备的全部输出端词缀，返回 (offense_score 0~100, 伤害亮点标签)：
+    - 点伤：火焰/冰霜/闪电/物理/混沌平均点伤（按主元素加权，欧罗/火之化身屏蔽物理点伤）
+    - 增伤：攻击元素伤(WED)/元素伤/主元素伤/近战伤/法术伤/点燃与易燃幅度
+    - 速度：攻速 / 施法速
+    - 技能等级：+近战 / +法术 / +投射物 / +全技能等级
+    - 暴击/暴伤：仅在 uses_crit=True 时计分，非暴击流权重置 0！
+    - 续航/精魂：+精魂、击杀回蓝
+    """
+    pe = str(profile.get("primary_elem") or "any")
+    is_atk = bool(profile.get("is_attack", True))
+    is_melee = bool(profile.get("is_melee", False))
+    is_spell = bool(profile.get("is_spell", False))
+    is_proj = bool(profile.get("is_projectile", False))
+    uses_crit = bool(profile.get("uses_crit", False))
+    no_phys = bool(profile.get("no_phys", False))
+    ailment = str(profile.get("ailment") or "")
+
+    flat_eff = 0.0
+    inc_eff = 0.0
+    spd_val = 0.0
+    plus_lv = 0
+    crit_eff = 0.0
+    ail_val = 0.0
+    spirit_val = 0.0
+    mana_kill = 0.0
+    flat_primary_tag = ""
+
+    for mt in mod_texts:
+        s = str(mt or "")
+        sl_low = s.lower()
+        # 1. 点伤：附加 X 到 Y / X - Y 火焰/冰霜/闪电/物理/混沌伤害
+        mf = re.search(r"附加\s*(\d+(?:\.\d+)?)\s*(?:到|-|—|~|至)\s*(\d+(?:\.\d+)?)\s*(?:点)?(?:基础)?(火焰|冰霜|闪电|物理|混沌)伤害", s)
+        if not mf:
+            mf = re.search(r"adds\s*(\d+(?:\.\d+)?)\s*to\s*(\d+(?:\.\d+)?)\s*(fire|cold|lightning|physical|chaos)\s*damage", sl_low)
+        if mf:
+            avg_d = (float(mf.group(1)) + float(mf.group(2))) / 2.0
+            raw_el = mf.group(3)
+            el_key = {"火焰": "fire", "冰霜": "cold", "闪电": "lightning", "物理": "phys", "混沌": "chaos", "physical": "phys"}.get(raw_el, raw_el)
+            if el_key == "phys" and no_phys:
+                w = 0.0
+            elif pe == "any" or el_key == pe:
+                w = 1.0
+                if not flat_primary_tag:
+                    el_short = {"fire": "火", "cold": "冰", "lightning": "电", "phys": "物", "chaos": "混"}.get(el_key, "")
+                    flat_primary_tag = f"附{el_short}{int(float(mf.group(1)))}-{int(float(mf.group(2)))}"
+            elif el_key in ("fire", "cold", "lightning") and pe in ("fire", "cold", "lightning"):
+                w = 0.25 if not no_phys else 0.15
+            else:
+                w = 0.15
+            if is_spell and ("攻击" in s or "attacks" in sl_low) and ("法术" not in s):
+                w = 0.0
+            if is_atk and ("法术" in s or "spells" in sl_low) and ("攻击" not in s):
+                w = 0.0
+            flat_eff += avg_d * w
+            continue
+
+        # 2. +技能等级（匹配 BD 体系）
+        mp = re.search(r"(所有(?:近战|法术|投射物|召唤物)?技能(?:的)?等级)\s*\+?(\d+)|\+(\d+)\s*.*(?:近战|法术|投射物|全部|所有).*技能等级", s)
+        if mp:
+            lv_n = int(mp.group(2) or mp.group(3) or 0)
+            if "近战" in s:
+                if is_melee or (is_atk and not is_proj):
+                    plus_lv += lv_n
+            elif "法术" in s:
+                if is_spell:
+                    plus_lv += lv_n
+            elif "投射物" in s:
+                if is_proj:
+                    plus_lv += lv_n
+            else:
+                plus_lv += lv_n
+            continue
+
+        # 3. 攻速 / 施法速
+        if is_atk:
+            mas = re.search(r"攻击速度提高\s*(\d+(?:\.\d+)?)%|(\d+(?:\.\d+)?)%\s*increased attack speed", sl_low)
+            if mas:
+                spd_val += float(mas.group(1) or mas.group(2))
+                continue
+        if is_spell:
+            mcs = re.search(r"施法速度提高\s*(\d+(?:\.\d+)?)%|(\d+(?:\.\d+)?)%\s*increased cast speed", sl_low)
+            if mcs:
+                spd_val += float(mcs.group(1) or mcs.group(2))
+                continue
+
+        # 4. 百分比增伤（攻击元素伤 WED / 主元素伤 / 近战伤 / 攻击伤 / 法术伤）
+        mwed = re.search(r"攻击(?:技能)?的元素伤害提高\s*(\d+(?:\.\d+)?)%|(\d+(?:\.\d+)?)%\s*increased elemental damage with attack", sl_low)
+        if mwed and is_atk and pe in ("fire", "cold", "lightning", "any"):
+            inc_eff += float(mwed.group(1) or mwed.group(2)) * 1.15
+            continue
+        mel = re.search(r"(火焰|冰霜|闪电|元素|混沌|近战|攻击|法术|物理)伤害提高\s*(\d+(?:\.\d+)?)%", s)
+        if mel:
+            kind, val = mel.group(1), float(mel.group(2))
+            if kind == "物理" and no_phys:
+                pass
+            elif kind == "法术" and not is_spell:
+                pass
+            elif kind in ("近战", "攻击") and not is_atk:
+                pass
+            elif (kind == "火焰" and pe in ("fire", "any")) or (kind == "冰霜" and pe in ("cold", "any")) or (kind == "闪电" and pe in ("lightning", "any")) or (kind == "混沌" and pe in ("chaos", "any")) or kind in ("元素", "近战", "攻击", "法术", "物理"):
+                inc_eff += val
+            continue
+
+        # 5. 点燃/易燃/异常状态幅度
+        if ailment == "ignite":
+            mig = re.search(r"(?:易燃|点燃)(?:强度|幅度)提高\s*(\d+(?:\.\d+)?)%|(\d+(?:\.\d+)?)%\s*increased (?:ignite|flammability)", sl_low)
+            if mig:
+                ail_val += float(mig.group(1) or mig.group(2))
+                continue
+
+        # 6. 暴击 / 暴伤（仅暴击流计分！）
+        if uses_crit:
+            mcr = re.search(r"暴击率提高\s*(\d+(?:\.\d+)?)%|暴击伤害加成\s*\+?(\d+(?:\.\d+)?)%", s)
+            if mcr:
+                crit_eff += float(mcr.group(1) or mcr.group(2))
+                continue
+
+        # 7. 精魂 / 击杀回蓝
+        msp = re.search(r"\+?(\d+)\s*精魂|精魂\s*\+?(\d+)", s)
+        if msp and "%" not in s:
+            spirit_val += float(msp.group(1) or msp.group(2))
+            continue
+        mmk = re.search(r"每击败一名敌人获得\s*(\d+)\s*点魔力|gain\s*(\d+)\s*mana per enemy killed", sl_low)
+        if mmk:
+            mana_kill += float(mmk.group(1) or mmk.group(2))
+
+    # 汇总 0~100 伤害分
+    off_score = (
+        min(36.0, plus_lv * 18.0)
+        + min(28.0, flat_eff * 0.95)
+        + min(24.0, inc_eff * 0.60)
+        + min(20.0, spd_val * 1.45)
+        + min(14.0, ail_val * 0.40)
+        + min(22.0, crit_eff * 0.55)
+        + min(16.0, spirit_val * 0.45)
+        + min(10.0, mana_kill * 0.45)
+    )
+    off_score = round(min(100.0, off_score), 1)
+
+    tags: list[str] = []
+    if plus_lv > 0:
+        tags.append(f"+{plus_lv}技能")
+    if flat_primary_tag:
+        tags.append(flat_primary_tag)
+    if spd_val >= 5:
+        tags.append(f"+{int(round(spd_val))}%{'攻速' if is_atk else '施速'}")
+    if inc_eff >= 12:
+        tags.append(f"+{int(round(inc_eff))}%增伤")
+    if ail_val >= 10:
+        tags.append(f"+{int(round(ail_val))}%点燃")
+    if uses_crit and crit_eff >= 15:
+        tags.append(f"+{int(round(crit_eff))}%暴击")
+    if spirit_val >= 15:
+        tags.append(f"+{int(round(spirit_val))}精魂")
+    if mana_kill >= 10:
+        tags.append(f"击杀回{int(round(mana_kill))}蓝")
+
+    return off_score, tags
+
+
 def _score_live_listing(
     row: dict[str, Any],
     entry: dict[str, Any],
     div_rate: float,
     rates: dict[str, float],
+    offense_profile: dict[str, Any] | None = None,
+    req_mods: dict[str, Any] | None = None,
+    char_lvl: int = 0,
 ) -> dict[str, Any] | None:
-    """对单条国服实时挂单做完整解析与定量品质打分（0~100）。"""
+    """对单条国服实时挂单做完整解析：真实独立穿戴门槛 + BD自适应伤害分(offense) + 生存分(defense) + 综合品质分(0~100)。"""
     listing = row.get("listing") or {}
     item = row.get("item") or {}
     p = listing.get("price") or {}
@@ -240,15 +598,20 @@ def _score_live_listing(
     corrupted = bool(item.get("corrupted"))
     sockets_n = len(item.get("sockets") or [])
     rarity_want = str(entry.get("rarity") or "rare").lower()
+    slot_str = str(entry.get("slot") or "")
+    offense_slot = _is_offense_slot(slot_str)
+    prof = offense_profile or {"primary_elem": "any", "is_attack": True, "uses_crit": False}
+
     mod_texts, roll_pcts = _extract_mod_texts_and_rolls(item)
     dps, sk_lv = _extract_weapon_dps_and_skill_lv(item)
+    live_reqs = _extract_live_item_requirements(item, entry, req_mods)
+    req_tag = _format_req_tag(live_reqs, char_lvl=char_lvl)
     parsed_st = sl._parse_mods_res_and_attrs(mod_texts)
     res_total = parsed_st["fire"] + parsed_st["cold"] + parsed_st["light"] + parsed_st["chaos"] * 1.5
     attr_total = parsed_st["str"] + parsed_st["dex"] + parsed_st["int"]
 
     life_val = 0.0
     ms_val = 0.0
-    plus_lv = 0
     armour_to_ele = 0.0
     for mt in mod_texts:
         ml = re.search(r"\+?(\d+)\s*(?:最大)?生命|生命上限\s*\+?(\d+)", mt)
@@ -257,12 +620,18 @@ def _score_live_listing(
         mm = re.search(r"移动速度提高\s*(\d+)%", mt)
         if mm:
             ms_val = max(ms_val, float(mm.group(1)))
-        mp = re.search(r"技能等级\s*\+(\d+)|\+(\d+)\s*.*技能等级", mt)
-        if mp:
-            plus_lv += int(mp.group(1) or mp.group(2))
         ma = re.search(r"(\d+)%\s*的?护甲.*作用于.*(?:元素|火焰|冰霜|闪电)", mt)
         if ma:
             armour_to_ele = max(armour_to_ele, float(ma.group(1)))
+
+    offense_score, off_tags = _parse_offense_mods(mod_texts, prof)
+    defense_score = round(min(100.0, (
+        min(36.0, life_val * 0.22)
+        + min(34.0, res_total * 0.34)
+        + min(14.0, attr_total * 0.24)
+        + min(18.0, ms_val * 0.52)
+        + min(18.0, armour_to_ele * 0.42)
+    )), 1)
 
     quality = 50.0
     highlights: list[str] = []
@@ -280,6 +649,8 @@ def _score_live_listing(
             quality += 2.0
         if not corrupted:
             quality += 3.0  # 未腐化可继续打孔/瓦尔
+        if offense_slot:
+            offense_score = max(offense_score, round(min(95.0, 45.0 + avg_roll * 0.45), 1))
         if dps > 0:
             highlights.append(f"DPS {int(round(dps))}")
         if roll_pcts:
@@ -291,7 +662,7 @@ def _score_live_listing(
         if corrupted:
             highlights.append("已腐化")
     else:
-        # 稀有装：优先走 P2V ItemScoringEngine 真实定量打分！
+        # 稀有装：融合 P2V 市场评分 + 分槽位【伤害分 / 生存分】实战打分！
         scorer = _get_p2v_scorer()
         p2v_score = 0.0
         if scorer is not None:
@@ -299,7 +670,7 @@ def _score_live_listing(
                 fake_item = {
                     "name": _strip_cn_markup(item.get("name") or ""),
                     "base_type": _strip_cn_markup(item.get("baseType") or item.get("typeLine") or ""),
-                    "item_class": str(entry.get("slot") or ""),
+                    "item_class": slot_str,
                     "rarity": "Rare",
                     "ilvl": ilvl or 75,
                     "corrupted": corrupted,
@@ -309,46 +680,53 @@ def _score_live_listing(
                 p2v_score = float(sc.get("score") or 0.0)
             except Exception:
                 p2v_score = 0.0
-        # 融合 P2V 分 + 实战生命/抗性/移速/+技能/护甲转元素
-        practical_score = (
-            30.0
-            + min(25.0, life_val * 0.16)
-            + min(24.0, res_total * 0.24)
-            + min(10.0, attr_total * 0.16)
-            + min(12.0, ms_val * 0.35)
-            + min(18.0, plus_lv * 7.5)
-            + min(12.0, armour_to_ele * 0.28)
-            + (3.0 if not corrupted else -2.0)
-        )
-        quality = round(0.55 * p2v_score + 0.45 * practical_score, 1) if p2v_score > 0 else round(practical_score, 1)
-        if p2v_score > 0:
-            highlights.append(f"P2V分 {int(round(p2v_score))}")
+        # 进攻槽（手套/戒指/项链/武器/箭袋）重伤害分；防御槽（头/胸/鞋/腰/盾）重生存分同时兼顾增伤/精魂
+        if offense_slot:
+            practical_score = 20.0 + 0.62 * offense_score + 0.34 * defense_score + (3.0 if not corrupted else -2.0)
+        else:
+            practical_score = 22.0 + 0.28 * offense_score + 0.68 * defense_score + (3.0 if not corrupted else -2.0)
+        quality = round(0.35 * p2v_score + 0.65 * practical_score, 1) if p2v_score > 0 else round(practical_score, 1)
+
+        # 亮点摘要：进攻槽优先亮伤害，防御槽优先亮生存，两端都清晰可见！
+        def_tags: list[str] = []
         if life_val >= 40:
-            highlights.append(f"+{int(round(life_val))}命")
+            def_tags.append(f"+{int(round(life_val))}命")
         if res_total >= 20:
-            highlights.append(f"{int(round(res_total))}%总抗")
+            def_tags.append(f"{int(round(res_total))}%总抗")
         if ms_val >= 15:
-            highlights.append(f"{int(round(ms_val))}%移速")
-        if plus_lv > 0:
-            highlights.append(f"+{plus_lv}技能")
+            def_tags.append(f"{int(round(ms_val))}%移速")
         if armour_to_ele >= 15:
-            highlights.append(f"{int(round(armour_to_ele))}%护甲转元素")
+            def_tags.append(f"{int(round(armour_to_ele))}%护甲转元素")
         if attr_total >= 15:
-            highlights.append(f"+{int(round(attr_total))}三维")
+            def_tags.append(f"+{int(round(attr_total))}三维")
+
+        highlights.append(f"攻{int(round(offense_score))}/防{int(round(defense_score))}")
+        if offense_slot:
+            highlights.extend(off_tags[:3])
+            highlights.extend(def_tags[:2])
+        else:
+            highlights.extend(def_tags[:3])
+            highlights.extend(off_tags[:2])
 
     quality = round(max(10.0, min(99.0, quality)), 1)
+    wearable_lvl_ok = (char_lvl <= 0) or (int(live_reqs.get("req_level") or 0) <= char_lvl)
     return {
         "price_ex": round(price_ex, 1),
         "price_display": sl._fmt_price(price_ex, div_rate),
         "quality": quality,
+        "offense_score": offense_score,
+        "defense_score": defense_score,
         "res": {k: round(parsed_st[k], 1) for k in ("fire", "cold", "light", "chaos")},
         "attrs": {k: round(parsed_st[k], 1) for k in ("str", "dex", "int")},
         "mods": mod_texts,
+        "live_reqs": live_reqs,
+        "req_tag": req_tag,
+        "wearable_lvl_ok": wearable_lvl_ok,
         "ilvl": ilvl,
         "corrupted": corrupted,
         "sockets": sockets_n,
         "account": acc,
-        "summary": " / ".join(highlights[:4]) if highlights else f"iLvl {ilvl}",
+        "summary": " / ".join(highlights[:5]) if highlights else f"iLvl {ilvl}",
     }
 
 
@@ -360,8 +738,12 @@ def _fetch_and_pareto_prune(
     cookie: str,
     div_rate: float,
     rates: dict[str, float] | None = None,
+    offense_profile: dict[str, Any] | None = None,
+    req_mods: dict[str, Any] | None = None,
+    char_lvl: int = 0,
+    enforce_wearable_now: bool = True,
 ) -> dict[str, Any]:
-    """拉取国服前 10 条真实挂单，执行防钓鱼过滤 + 帕累托前沿剪枝，提炼 地板 / 甜点性价比 / 高Roll 档位。"""
+    """拉取国服前 10 条真实挂单，执行防钓鱼过滤 + 等级可穿筛选 + 帕累托前沿剪枝，提炼 地板 / 甜点性价比 / 高Roll 档位。"""
     direct_url = sl._make_direct_trade_url(base_url, league, payload)
     if not cookie or "在这里填入" in cookie:
         return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V离线预估"}
@@ -408,11 +790,20 @@ def _fetch_and_pareto_prune(
         rates = rates or {"exalted": 1.0, "divine": div_rate, "chaos": 2.0, "vaal": 1.5, "annul": 15.0}
         scored: list[dict[str, Any]] = []
         for row in fdata.get("result") or []:
-            one = _score_live_listing(row, entry, div_rate, rates)
+            one = _score_live_listing(
+                row, entry, div_rate, rates,
+                offense_profile=offense_profile, req_mods=req_mods, char_lvl=char_lvl,
+            )
             if one:
                 scored.append(one)
         if not scored:
             return {"url": short_url, "total": total, "listings": [], "pareto": [], "price_source": f"实时市集({total}条)"}
+
+        # 0. 若强制现阶段可穿（enforce_wearable_now），优先剔除真实 req_level > char_lvl 的超级挂单！
+        if enforce_wearable_now and char_lvl > 0:
+            wearable = [x for x in scored if x.get("wearable_lvl_ok", True)]
+            if wearable:
+                scored = wearable
 
         # 1. 过滤极低价钓鱼单（当挂单总数 >= 15 且明显低于 P25 的 45% 时剔除）
         scored.sort(key=lambda x: (x["price_ex"], -x["quality"]))
@@ -435,7 +826,7 @@ def _fetch_and_pareto_prune(
             floor_it = dict(frontier[0], tier_tag="💰 地板价", trade_url=short_url)
             picks.append(floor_it)
 
-            # 甜点性价比：综合 (品质分 + 20) / sqrt(价格 + 15) 最大（兼顾加少量预算换大幅品质跃迁）
+            # 甜点性价比：综合 (品质分 + 15) / sqrt(价格 + 18) 最大（兼顾加少量预算换大幅品质/伤害跃迁）
             sweet_it = max(frontier, key=lambda x: (x["quality"] + 15.0) / math.sqrt(x["price_ex"] + 18.0))
             if sweet_it is not frontier[0]:
                 picks.append(dict(sweet_it, tier_tag="🏆 甜点性价比", trade_url=short_url))
@@ -444,7 +835,7 @@ def _fetch_and_pareto_prune(
 
             top_it = frontier[-1]
             if top_it is not frontier[0] and top_it is not sweet_it and top_it["quality"] >= sweet_it["quality"] + 5.0:
-                picks.append(dict(top_it, tier_tag="💎 高Roll精选", trade_url=short_url))
+                picks.append(dict(top_it, tier_tag="💎 高配/高Roll精选", trade_url=short_url))
 
         return {
             "url": short_url,
@@ -458,8 +849,12 @@ def _fetch_and_pareto_prune(
         return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V预估"}
 
 
-def _score_worn_item(worn: dict[str, Any] | None, slot_label: str) -> dict[str, Any]:
-    """评估用户当前身上已穿装备的品质分与抗性/三维，用于算「换装后的真实净提升 ΔQ」。"""
+def _score_worn_item(
+    worn: dict[str, Any] | None,
+    slot_label: str,
+    offense_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """评估用户当前身上已穿装备的伤害分 + 生存分 + 综合品质分，用于算「换装后的真实净提升 ΔQ」。"""
     if not worn:
         return {
             "tier_tag": "🛡️ 保留空位",
@@ -467,8 +862,11 @@ def _score_worn_item(worn: dict[str, Any] | None, slot_label: str) -> dict[str, 
             "price_ex": 0.0,
             "price_display": "0 E",
             "quality": 5.0,
+            "offense_score": 0.0,
+            "defense_score": 5.0,
             "res": {"fire": 0.0, "cold": 0.0, "light": 0.0, "chaos": 0.0},
             "attrs": {"str": 0.0, "dex": 0.0, "int": 0.0},
+            "req_tag": "现穿",
             "summary": "当前无装备",
             "is_keep": True,
         }
@@ -480,16 +878,25 @@ def _score_worn_item(worn: dict[str, Any] | None, slot_label: str) -> dict[str, 
         ml = re.search(r"\+?(\d+)\s*(?:最大)?生命|生命上限\s*\+?(\d+)", str(m))
         if ml and "%" not in str(m):
             life_val += float(ml.group(1) or ml.group(2))
-    q = min(65.0, 22.0 + min(18.0, life_val * 0.14) + min(18.0, res_sum * 0.2) + (8.0 if str(worn.get("rarity", "")).lower() == "unique" else 0.0))
+    prof = offense_profile or {"primary_elem": "any", "is_attack": True, "uses_crit": False}
+    off_s, _ = _parse_offense_mods(mods, prof)
+    def_s = round(min(85.0, min(32.0, life_val * 0.20) + min(30.0, res_sum * 0.30)), 1)
+    if _is_offense_slot(slot_label):
+        q = min(70.0, 18.0 + 0.58 * off_s + 0.32 * def_s + (6.0 if str(worn.get("rarity", "")).lower() == "unique" else 0.0))
+    else:
+        q = min(70.0, 20.0 + 0.25 * off_s + 0.65 * def_s + (6.0 if str(worn.get("rarity", "")).lower() == "unique" else 0.0))
     return {
         "tier_tag": "🛡️ 保留现穿",
         "name": str(worn.get("name") or "现穿装备"),
         "price_ex": 0.0,
         "price_display": "0 E",
         "quality": round(q, 1),
+        "offense_score": off_s,
+        "defense_score": def_s,
         "res": {k: round(st[k], 1) for k in ("fire", "cold", "light", "chaos")},
         "attrs": {k: round(st[k], 1) for k in ("str", "dex", "int")},
-        "summary": f"保留 [{str(worn.get('name') or '')[:14]}]",
+        "req_tag": "现穿",
+        "summary": f"保留 [{str(worn.get('name') or '')[:14]}] (攻{int(round(off_s))}/防{int(round(def_s))})",
         "is_keep": True,
     }
 
@@ -519,42 +926,80 @@ def _make_transitional_rare_option(
     league: str,
     use_lvl_cap: int,
     div_rate: float,
+    offense_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """当某件 P0/P1 高价暗金（如 19D 索伏之血）超出预算时，自动生成一条高性价比稀有过渡替代件与直达市集链接！"""
+    """当某件 P0/P1 高价暗金（如 19D 索伏之血）超出预算时，按槽位分工生成高性价比过渡稀有替代件（进攻槽优先带伤害词缀，防御槽优先血抗）！"""
     slot = str(entry.get("slot") or "")
     _, sg, _ = sl._resolve_slot_info(slot)
     if sg not in ("amulet", "ring", "belt", "armour", "boots"):
         return None
+    prof = offense_profile or {"primary_elem": "any", "is_attack": True, "is_melee": False, "is_spell": False}
+    pe = str(prof.get("primary_elem") or "any")
+    elem_cn = {"fire": "火焰", "cold": "冰霜", "lightning": "闪电", "chaos": "混沌", "phys": "物理"}.get(pe, "元素")
+    is_off = _is_offense_slot(slot)
+
     top_res = sorted((("火焰抗性", res_gaps["fire"]), ("冰霜抗性", res_gaps["cold"]), ("闪电抗性", res_gaps["light"])), key=lambda x: x[1], reverse=True)
-    mods = ["+70 生命上限"]
-    if top_res[0][1] > 5:
-        mods.append(f"{top_res[0][0]} +30%")
-    if top_res[1][1] > 5:
-        mods.append(f"{top_res[1][0]} +25%")
-    if sg == "boots":
-        mods.insert(0, "移动速度提高 25%")
+    mods: list[str] = []
+    if is_off:
+        # 进攻主力槽（项链/戒指/手套）：优先配 1 条 BD 匹配的伤害核心词缀 + 生命 + 仅补最大 1 项抗性缺口
+        if sg == "amulet":
+            if prof.get("is_melee"):
+                mods.append("所有近战技能等级 +1")
+            elif prof.get("is_spell"):
+                mods.append("所有法术技能等级 +1")
+            elif prof.get("is_projectile"):
+                mods.append("所有投射物技能等级 +1")
+            else:
+                mods.append(f"{elem_cn}伤害提高 25%")
+        elif sg == "ring":
+            if prof.get("is_attack") and pe in ("fire", "cold", "lightning"):
+                mods.append(f"攻击附加 10-20 基础{elem_cn}伤害")
+            else:
+                mods.append(f"{elem_cn}伤害提高 20%")
+        else:
+            mods.append("攻击速度提高 8%" if prof.get("is_attack") else "施法速度提高 8%")
+        mods.append("+70 生命上限")
+        if top_res[0][1] > 10:
+            mods.append(f"{top_res[0][0]} +25%")
+    else:
+        if sg == "boots":
+            mods.append("移动速度提高 25%")
+        mods.append("+75 生命上限")
+        if top_res[0][1] > 10:
+            mods.append(f"{top_res[0][0]} +30%")
+        if top_res[1][1] > 15:
+            mods.append(f"{top_res[1][0]} +25%")
+
     trans_entry = {
         "slot": slot,
         "priority": entry.get("priority", "P1高优先"),
         "rarity": "rare",
-        "name": f"过渡高血双抗{slot}",
+        "name": f"过渡{'输出' if is_off else '血抗'}{slot}",
         "base_type": "",
         "mods": mods,
     }
     payload, _, labels = sl._build_trade2_query(trans_entry, "starter", db, smap, items_idx, max_req_level=use_lvl_cap)
     url = sl._make_direct_trade_url(base_url, league, payload)
     st = sl._parse_mods_res_and_attrs(mods)
+    off_s, _ = _parse_offense_mods(mods, prof)
+    def_s = round(min(70.0, 20.0 + (st["fire"] + st["cold"] + st["light"]) * 0.35), 1)
     est_p = 25.0 if sg != "boots" else 35.0
+    req_tag = f"Lv≤{use_lvl_cap}" if use_lvl_cap > 0 else "按需筛选"
     return {
         "tier_tag": "🔄 预算过渡替代",
         "name": f"过渡稀有{slot}（替代高价 {entry.get('name')}）",
         "price_ex": est_p,
         "price_display": sl._fmt_price(est_p, div_rate),
-        "quality": 54.0,
+        "quality": round(max(52.0, 26.0 + 0.50 * off_s + 0.40 * def_s), 1),
+        "offense_score": off_s,
+        "defense_score": def_s,
         "res": {k: round(st[k], 1) for k in ("fire", "cold", "light", "chaos")},
         "attrs": {k: round(st[k], 1) for k in ("str", "dex", "int")},
         "mods": mods,
-        "summary": "；".join(labels[:3]),
+        "live_reqs": {"req_level": min(use_lvl_cap, 58) if use_lvl_cap > 0 else 0, "req_str": 0, "req_dex": 0, "req_int": 0, "effective_factor": 1.0},
+        "req_tag": req_tag,
+        "wearable_lvl_ok": True,
+        "summary": f"攻{int(round(off_s))}/防{int(round(def_s))} · " + ("；".join(labels[:3]) if labels else "过渡替代"),
         "trade_url": url,
         "is_keep": False,
         "is_transitional": True,
@@ -567,12 +1012,14 @@ def _solve_mckp_dp(
     cur_res: dict[str, float],
     cur_attr: dict[str, float],
     target_chaos: float,
+    char_lvl: int = 0,
+    enforce_wearable_now: bool = True,
 ) -> tuple[list[int], float, float]:
     """
-    精确多选背包动态规划（Multi-Choice Knapsack DP）：
-    - 每个装备槽 i 恰好选择 1 个候选方案 j（保留现穿 0E / 过渡替代 / 地板价 / 甜点性价比 / 高Roll精选）
-    - 严格满足 sum(price) <= budget_ex，最大化全局「战力净提升 + 满抗补缺口收益」
-    - 返回 (每个槽选中索引 chosen_idx, 实际总花销 spent_ex, 总收益 total_utility)
+    三层目标精确多选背包动态规划（Multi-Choice Knapsack DP）：
+    - 第 1 层（基础生存 + 逐件穿戴底线）：优先补平三抗缺口（超过 75% 的溢出抗性收益归零，绝不为 263% 冰抗浪费预算！），惩罚穿不上的超等级/超三维单件；
+    - 第 2 层（达标后全力拉高伤害）：对进攻主力槽（武器/手套/戒指/项链/箭袋）给予高额 Δoffense_score 伤害权重，优先买高点伤/高攻速/+技能等级/高增伤；
+    - 第 3 层（结余拉高上限）：剩余预算自动升级至帕累托甜点/高配档位（高 Roll 暗金、高血池、护甲转元素）。
     """
     n_slots = len(slot_bundles)
     if n_slots == 0:
@@ -587,12 +1034,12 @@ def _solve_mckp_dp(
             return 0
         return int(math.ceil(price / step))
 
-    # 预计算当前抗性缺口权重，引导背包优先买能补冰/火/混抗短板的挂单！
-    res_gap_w = {
-        "fire": 0.45 if cur_res.get("fire", 0) < 75 else 0.04,
-        "cold": 0.45 if cur_res.get("cold", 0) < 75 else 0.04,
-        "light": 0.45 if cur_res.get("light", 0) < 75 else 0.04,
-        "chaos": 0.50 if cur_res.get("chaos", 0) < target_chaos else 0.08,
+    # 计算当前抗性缺口（缺口为 0 时溢出抗性权重直接置 0，绝不花冤枉钱堆溢出抗！）
+    res_gaps = {
+        "fire": max(0.0, 75.0 - float(cur_res.get("fire") or 0.0)),
+        "cold": max(0.0, 75.0 - float(cur_res.get("cold") or 0.0)),
+        "light": max(0.0, 75.0 - float(cur_res.get("light") or 0.0)),
+        "chaos": max(0.0, target_chaos - float(cur_res.get("chaos") or 0.0)),
     }
 
     def _cand_utility(bundle: dict[str, Any], cand: dict[str, Any]) -> float:
@@ -600,18 +1047,49 @@ def _solve_mckp_dp(
         if cand.get("is_keep"):
             return 0.0
         prio_s = str(bundle.get("priority") or "")
-        pw = 2.2 if "P0" in prio_s else (1.35 if "P1" in prio_s else 0.85)
+        pw = 2.1 if "P0" in prio_s else (1.35 if "P1" in prio_s else 0.90)
         is_uniq = (str(bundle.get("rarity") or "").lower() == "unique") and not cand.get("is_transitional")
-        # 核心 P0 暗金（如欧罗）拥有体系质变加成
+        is_off = _is_offense_slot(str(bundle.get("slot") or ""))
         core_bonus = (28.0 if "P0" in prio_s else 12.0) if is_uniq else 0.0
+
         dq = max(2.0, float(cand["quality"]) - float(keep_opt["quality"]))
-        d_res_score = sum(
-            max(-15.0, float(cand["res"][rk]) - float(keep_opt["res"][rk])) * res_gap_w[rk]
-            for rk in ("fire", "cold", "light", "chaos")
-        )
-        # 保留现穿但已达标时不惩罚，过渡替代给适度折扣避免盖过买得起的核心暗金
-        trans_factor = 0.72 if cand.get("is_transitional") else 1.0
-        return round((pw * dq + core_bonus + d_res_score) * trans_factor, 3)
+        d_off = max(0.0, float(cand.get("offense_score") or 0.0) - float(keep_opt.get("offense_score") or 0.0))
+        d_def = max(0.0, float(cand.get("defense_score") or 0.0) - float(keep_opt.get("defense_score") or 0.0))
+
+        # 第 1 层：有效抗性收益（严格封顶在真实缺口内，超 75% 溢出不给分！）
+        d_res_score = 0.0
+        for rk in ("fire", "cold", "light", "chaos"):
+            delta_r = float(cand["res"][rk]) - float(keep_opt["res"][rk])
+            gap_r = res_gaps[rk]
+            if delta_r > 0:
+                eff_gain = min(delta_r, gap_r)
+                w_r = 0.55 if rk == "chaos" else 0.45
+                d_res_score += eff_gain * w_r
+            elif delta_r < 0:
+                # 拆掉身上原有抗性且会导致低于 75% 时扣分
+                cur_r = float(cur_res.get(rk) or 0.0)
+                if cur_r + delta_r < (target_chaos if rk == "chaos" else 75.0):
+                    d_res_score += max(-15.0, delta_r) * 0.30
+
+        # 第 2 层：伤害端加权（进攻主力槽强拉高伤害，防御槽兼顾基础生存）
+        off_bonus = d_off * (1.35 if is_off else 0.35)
+        def_bonus = d_def * (0.25 if is_off else 0.55)
+
+        # 逐件独立穿戴门槛惩罚（超等级或单件三维远超当前面板时重扣分）
+        wear_pen = 0.0
+        lrq = cand.get("live_reqs") or {}
+        rl = int(lrq.get("req_level") or 0)
+        if enforce_wearable_now and char_lvl > 0 and rl > char_lvl:
+            wear_pen += 75.0
+        if cur_attr:
+            for ak, rkey in (("str", "req_str"), ("dex", "req_dex"), ("int", "req_int")):
+                need = int(lrq.get(rkey) or 0)
+                have = float(cur_attr.get(ak) or 0.0)
+                if need > 0 and have > 0 and need > have + 25.0:
+                    wear_pen += min(30.0, (need - have - 25.0) * 0.6)
+
+        trans_factor = 0.78 if cand.get("is_transitional") else 1.0
+        return round((pw * dq + core_bonus + d_res_score + off_bonus + def_bonus - wear_pen) * trans_factor, 3)
 
     NEG = -1e15
     dp = [[NEG] * (B + 1) for _ in range(n_slots + 1)]
@@ -720,6 +1198,7 @@ def run_optimize_budget_purchase(
     budget_tier = "starter" if budget_ex < div_rate * 1.5 else ("mid" if budget_ex < div_rate * 12 else "endgame")
     target_chaos = {"starter": 15.0, "mid": 35.0, "endgame": 60.0}.get(budget_tier, 35.0)
     req_mods = sl._extract_attr_req_modifiers(my_char, include_target_pob=bool(use_latest_build))
+    offense_profile = _infer_build_offense_profile(build_name, target_items)
 
     # 限最多查 10 个核心部位，避免过多请求触发国服市集限速
     work_items = target_items[:10]
@@ -744,7 +1223,7 @@ def run_optimize_budget_purchase(
         # 区分左戒/右戒，但合并同部位重复条目（防止 MCKP 同时买两条腰带！）
         slot_key = "左戒" if "左" in slot and "戒" in slot else ("右戒" if "右" in slot and "戒" in slot else (wg_slot or slot))
         worn = my_slots.get(wg_slot)
-        keep_opt = _score_worn_item(worn, slot)
+        keep_opt = _score_worn_item(worn, slot, offense_profile=offense_profile)
 
         payload, resolved_name, matched_labels = sl._build_trade2_query(
             entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap
@@ -759,7 +1238,14 @@ def run_optimize_budget_purchase(
         live_info: dict[str, Any] = {"url": sl._make_direct_trade_url(base_url, league, payload), "pareto": [], "total": None, "price_source": "已拥有" if already_owned else "P2V预估"}
 
         if not already_owned:
-            live_info = _fetch_and_pareto_prune(payload, entry, base_url, league, cookie, div_rate, rates=currency_rates)
+            live_info = _fetch_and_pareto_prune(
+                payload, entry, base_url, league, cookie, div_rate,
+                rates=currency_rates,
+                offense_profile=offense_profile,
+                req_mods=req_mods,
+                char_lvl=char_lvl,
+                enforce_wearable_now=enforce_wearable_now,
+            )
             if live_info.get("pareto"):
                 live_queried += 1
                 for po in live_info["pareto"]:
@@ -776,7 +1262,10 @@ def run_optimize_budget_purchase(
                 unlisted_notes.append(
                     f"⚠️ **【{slot} · {resolved_name}】国服市集按此名称暂无挂单**（可能是 1.0 新增暗金尚未对齐中文译名），已跳过虚拟估价，建议在国服市集核对中文名后再查。"
                 )
-                trans = _make_transitional_rare_option(entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate)
+                trans = _make_transitional_rare_option(
+                    entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
+                    offense_profile=offense_profile,
+                )
                 if trans:
                     trans["price_source"] = "过渡替代(原暗金无挂单)"
                     new_opts.append(trans)
@@ -784,15 +1273,23 @@ def run_optimize_budget_purchase(
                 # 离线兜底候选
                 off_ex = sl._offline_estimate_ex(entry, budget_tier, div_rate)
                 st_off = sl._parse_mods_res_and_attrs(list(entry.get("mods") or []))
+                off_s, _ = _parse_offense_mods(list(entry.get("mods") or []), offense_profile)
+                rq_off_raw = sl._lookup_item_reqs(entry, resolved_name, req_idx)
+                rq_off = sl._apply_item_req_modifiers(entry, resolved_name, rq_off_raw, req_mods)
                 new_opts.append({
                     "tier_tag": "📊 预估档",
                     "name": resolved_name,
                     "price_ex": off_ex,
                     "price_display": sl._fmt_price(off_ex, div_rate),
                     "quality": 70.0 if str(entry.get("rarity") or "").lower() == "unique" else 62.0,
+                    "offense_score": off_s,
+                    "defense_score": 45.0,
                     "res": {k: round(st_off[k], 1) for k in ("fire", "cold", "light", "chaos")},
                     "attrs": {k: round(st_off[k], 1) for k in ("str", "dex", "int")},
                     "mods": list(entry.get("mods") or []),
+                    "live_reqs": rq_off,
+                    "req_tag": _format_req_tag(rq_off, char_lvl=char_lvl),
+                    "wearable_lvl_ok": (char_lvl <= 0) or (int(rq_off.get("req_level") or 0) <= char_lvl),
                     "summary": "；".join(matched_labels[:3]) or "离线估价",
                     "trade_url": live_info["url"],
                     "price_source": live_info.get("price_source") or "P2V预估",
@@ -802,7 +1299,10 @@ def run_optimize_budget_purchase(
             # 若最便宜的非现穿候选仍超过预算 65%（典型如 19D 索伏之血 vs 285E 预算），自动加入低价稀有过渡替代选项！
             min_buy_p = min((float(o["price_ex"]) for o in new_opts), default=0.0)
             if str(entry.get("rarity") or "").lower() == "unique" and min_buy_p > budget_ex * 0.65 and not any(o.get("is_transitional") for o in new_opts):
-                trans = _make_transitional_rare_option(entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate)
+                trans = _make_transitional_rare_option(
+                    entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
+                    offense_profile=offense_profile,
+                )
                 if trans:
                     trans["price_source"] = "过渡替代"
                     new_opts.append(trans)
@@ -842,10 +1342,13 @@ def run_optimize_budget_purchase(
             slot_bundles.append(bundle_obj)
             slot_key_to_bundle[slot_key] = bundle_obj
 
-    # 执行精确 MCKP 动态规划求解！
-    chosen_idxs, spent_ex, total_u = _solve_mckp_dp(slot_bundles, budget_ex, cur_res, cur_attr, target_chaos)
+    # 执行三层目标精确 MCKP 动态规划求解（基础生存底线 → 进攻槽高伤害 → 结余拉上限）！
+    chosen_idxs, spent_ex, total_u = _solve_mckp_dp(
+        slot_bundles, budget_ex, cur_res, cur_attr, target_chaos,
+        char_lvl=char_lvl, enforce_wearable_now=enforce_wearable_now,
+    )
 
-    # 组装选中的实际采购条目，送入 v2 穿戴约束联合校验器做最终四抗/三维/符文/天赋小点核算！
+    # 组装选中的实际采购条目，送入 v2 穿戴约束联合校验器做最终逐件独立门槛 + 四抗/三维/符文/天赋小点核算！
     chosen_entries_for_check: list[dict[str, Any]] = []
     plan_rows: list[dict[str, Any]] = []
     next_upgrades: list[tuple[float, str]] = []
@@ -858,7 +1361,7 @@ def run_optimize_budget_purchase(
         dq = round(max(0.0, float(picked["quality"]) - float(keep_opt["quality"])), 1)
         roi = round(dq / max(5.0, float(picked["price_ex"])) * 100.0, 1) if not picked.get("is_keep") else 0.0
 
-        # 构造穿戴门槛检验条目（只校验实际要买的新件）
+        # 构造逐件独立穿戴门槛检验条目（直接透传国服市集真实挂单的 live_reqs！）
         if not picked.get("is_keep"):
             e_chk = dict(entry)
             if picked.get("is_transitional"):
@@ -867,6 +1370,8 @@ def run_optimize_budget_purchase(
                 e_chk["mods"] = list(picked.get("mods") or [])
             else:
                 e_chk["mods"] = list(picked.get("mods") or entry.get("mods") or [])
+            if isinstance(picked.get("live_reqs"), dict):
+                e_chk["live_reqs"] = picked["live_reqs"]
             chosen_entries_for_check.append(e_chk)
 
         # 查找“下一步攒钱最值得升级”的更高档候选
@@ -922,24 +1427,26 @@ def run_optimize_budget_purchase(
 
     rem_ex = round(max(0.0, budget_ex - spent_ex), 1)
     md_lines = [
-        f"### 🏆 {build_name or '目标构筑'} · 预算内最优采购方案（帕累托比价 + 多选背包 MCKP）",
+        f"### 🏆 {build_name or '目标构筑'} · 预算内最优采购方案（三层预算 × 帕累托比价 × 多选背包 MCKP）",
         f"- **设定总预算**：**{budget_disp}** ｜ **最优组合实花**：**{sl._fmt_price(spent_ex, div_rate)}** ｜ **结余**：`{sl._fmt_price(rem_ex, div_rate)}`",
+        f"- **BD 伤害画像**：`{offense_profile['summary']}`（基础生存达标后优先拉伤害，溢出抗性不加分）",
         f"- **国服实时汇率**：{rate_badge}",
-        f"- **赛季与数据来源**：`{league}` ｜ 实盘逐件比价 `{live_queried}/{len(slot_bundles)}` 个部位（已过滤低价钓鱼单与溢价坑货）",
+        f"- **赛季与数据来源**：`{league}` ｜ 实盘逐件比价 `{live_queried}/{len(slot_bundles)}` 个部位（已过滤钓鱼单、溢价坑货与超等级件）",
         "",
-        "| 购买顺序 | 部位 | 最优入选方案与实盘词缀/Roll | 入选档位 | 净提升 / ROI | 实盘价格 | 国服市集直达 |",
-        "|---|---|---|---|---|---|---|",
+        "| 购买顺序 | 部位 | 最优入选方案与攻/防亮点 | 单件门槛 | 入选档位 | 净提升 / ROI | 实盘价格 | 国服市集直达 |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for order_no, r in enumerate(buy_rows, 1):
         pk = r["picked"]
+        rq_tag = pk.get("req_tag") or "无硬门槛"
         md_lines.append(
-            f"| #{order_no} ({r['priority'][:2]}) | {r['slot']} | **{pk['name']}** · {pk['summary']} | {pk['tier_tag']} | +{r['dq']:g}分 (ROI {r['roi']:g}) | **{pk['price_display']}** ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
+            f"| #{order_no} ({r['priority'][:2]}) | {r['slot']} | **{pk['name']}** · {pk['summary']} | {rq_tag} | {pk['tier_tag']} | +{r['dq']:g}分 (ROI {r['roi']:g}) | **{pk['price_display']}** ({r['price_source']}) | [🛒 前往采购]({r['trade_url']}) |"
         )
     for r in keep_rows:
         pk = r["picked"]
         status = "✅ 已拥有" if r["already_owned"] else "🛡️ 暂留现穿(省预算)"
         md_lines.append(
-            f"| 暂缓 | {r['slot']} | {pk['summary']} | {status} | 0 | 0 E | [🛒 查看市集]({r['trade_url']}) |"
+            f"| 暂缓 | {r['slot']} | {pk['summary']} | 现穿 | {status} | 0 | 0 E | [🛒 查看市集]({r['trade_url']}) |"
         )
 
     if pareto_notes:
@@ -975,7 +1482,13 @@ def run_optimize_budget_purchase(
             f"- **三维属性（力/敏/智）**：当前 `{int(ca['str'])} / {int(ca['dex'])} / {int(ca['int'])}` → 买完预计 **`{int(pa['str'])} / {int(pa['dex'])} / {int(pa['int'])}`** ｜ 修正后最高需求：`{mr['req_str']}力 / {mr['req_dex']}敏 / {mr['req_int']}智`",
         ])
         if rm.get("sources"):
-            md_lines.append(f"- **⚙️ 已计入升华/天赋需求修正**：{' + '.join(rm['sources'])} → 军用武器倍率 `×{rm.get('net_martial_factor', 1.0):g}`")
+            md_lines.append(f"- **⚙️ 已计入升华/天赋需求修正**：{' + '.join(rm['sources'])} → 军用武器倍率 `×{rm.get('net_martial_factor', 1.0):g}`（防具/首饰按各自原始底材独立判定）")
+        p_blocks = constraints.get("per_item_blocks") or []
+        p_checks = constraints.get("per_item_checks") or []
+        if p_blocks:
+            md_lines.append("- **🚨 按部位逐件独立穿戴告警（已扣除单件自身属性防误判）**：" + "；".join(p_blocks))
+        elif p_checks:
+            md_lines.append(f"- **✅ 逐件独立穿戴校验**：全部 {len(p_checks)} 件已选装备各自的等级与三维门槛均通过校验（已扣除单件自身属性）")
         if constraints["rune_plan"]:
             md_lines.append(f"- **💎 剩余抗性符文补平（共 {constraints['rune_sockets_needed']} 孔）**：" + "；".join(constraints["rune_plan"]))
         if constraints["passive_tree_plan"]:
@@ -1058,10 +1571,11 @@ def install_into_p2f() -> None:
                     "【核心铁律】\n"
                     "1. 凡涉及「预算内怎么买」「帮我配采购清单」「比价/性价比/造价/市集链接」，**必须优先调用 `optimize_budget_purchase`**（传入用户的 `budget` 字符串，如 `'2D'` 或 `'300E'`）；若只需全套参考价不限预算则调用 `generate_build_shopping_list`。\n"
                     "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
-                    "3. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
-                    "4. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🛒 前往采购](https://...)` 链接**，严禁删改或截断 URL！\n"
-                    "5. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱 Roll 或品质分跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 下一步攒钱最先升哪一件。\n"
-                    "6. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
+                    "3. **三层配装与槽位分工铁律**：① 生存承载槽（头/胸/鞋/腰/盾）主扛满三抗 + 生命 + 护甲转元素；② 进攻主力槽（武器/手套/戒指/项链/箭袋）在满足基础生存后必须优先放 **BD 匹配的高伤害词缀**（如火焰近战放 `+2近战技能等级`、`攻击附加基础火焰伤害`、`攻击速度提高`、`火焰/攻击元素增伤`），严禁把所有戒指/手套都搜成纯抗性砖头；③ 严禁为非暴击流买暴击词缀，严禁为欧罗/火之化身买物理点伤或物理偷取！\n"
+                    "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
+                    "5. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🛒 前往采购](https://...)` 链接**，严禁删改或截断 URL！\n"
+                    "6. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱伤害分或 Roll 跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 逐件穿戴门槛有无超标及下一步攒钱最先升哪一件。\n"
+                    "7. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
                     f"{logic_block}"
                 )
             return orig_bep(expert_key, concise=concise, for_multi=for_multi)

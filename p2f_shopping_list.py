@@ -134,17 +134,29 @@ COMMON_STAT_HINTS: list[tuple[re.Pattern[str], list[str]]] = [
     (re.compile(r"冰霜抗性|cold resistance", re.I), ["+#% 冰霜抗性"]),
     (re.compile(r"闪电抗性|lightning resistance", re.I), ["+#% 闪电抗性"]),
     (re.compile(r"混沌抗性|chaos resistance", re.I), ["+#% 混沌抗性"]),
-    (re.compile(r"所有近战技能等级|level of all melee skills", re.I), ["所有近战技能的等级 +#"]),
-    (re.compile(r"所有法术技能等级|level of all spell skills", re.I), ["所有法术技能的等级 +#"]),
-    (re.compile(r"所有投射物技能等级|level of all projectile skills", re.I), ["所有投射物技能的等级 +#"]),
-    (re.compile(r"所有技能等级|level of all skills", re.I), ["所有技能的等级 +#"]),
+    (re.compile(r"所有近战技能等级|level of all melee skills", re.I), ["所有近战技能等级 #", "所有近战技能的等级 +#"]),
+    (re.compile(r"所有法术技能等级|level of all spell skills", re.I), ["所有法术技能等级 #", "所有法术技能的等级 +#"]),
+    (re.compile(r"所有投射物技能等级|level of all projectile skills", re.I), ["所有投射物技能等级 #", "所有投射物技能的等级 +#"]),
+    (re.compile(r"所有技能等级|level of all skills", re.I), ["所有技能等级 #", "所有技能的等级 +#"]),
+    (re.compile(r"附加.*火焰伤害|adds.*fire damage", re.I), ["攻击附加 ## 基础火焰伤害"]),
+    (re.compile(r"附加.*冰霜伤害|adds.*cold damage", re.I), ["攻击附加 ## 基础冰霜伤害"]),
+    (re.compile(r"附加.*闪电伤害|adds.*lightning damage", re.I), ["攻击附加 ## 基础闪电伤害"]),
+    (re.compile(r"附加.*物理伤害|adds.*physical damage", re.I), ["攻击附加 ## 物理伤害"]),
+    (re.compile(r"火焰伤害提高|increased fire damage", re.I), ["火焰伤害提高 #%"]),
+    (re.compile(r"冰霜伤害提高|increased cold damage", re.I), ["冰霜伤害提高 #%"]),
+    (re.compile(r"闪电伤害提高|increased lightning damage", re.I), ["闪电伤害提高 #%"]),
+    (re.compile(r"混沌伤害提高|increased chaos damage", re.I), ["混沌伤害提高 #%"]),
+    (re.compile(r"近战伤害提高|increased melee damage", re.I), ["近战伤害提高 #%"]),
     (re.compile(r"物理伤害提高|increased physical damage", re.I), ["物理伤害提高 #%"]),
     (re.compile(r"攻击速度提高|increased attack speed", re.I), ["攻击速度提高 #%"]),
     (re.compile(r"施法速度提高|increased cast speed", re.I), ["施法速度提高 #%"]),
     (re.compile(r"暴击率提高|critical.*chance", re.I), ["暴击率提高 #%"]),
     (re.compile(r"暴击伤害加成|critical.*bonus|critical.*multiplier", re.I), ["+#% 暴击伤害加成"]),
     (re.compile(r"法术伤害提高|increased spell damage", re.I), ["法术伤害提高 #%"]),
-    (re.compile(r"元素伤害提高|increased elemental damage", re.I), ["攻击的元素伤害提高 #%", "元素伤害提高 #%"]),
+    (re.compile(r"攻击.*元素伤害|元素伤害提高|increased elemental damage", re.I), ["攻击技能的元素伤害提高 #%", "元素伤害提高 #%"]),
+    (re.compile(r"易燃|点燃幅度|ignite.*magnitude|flammability", re.I), ["易燃强度提高 #%"]),
+    (re.compile(r"护甲.*作用于.*元素|armour.*applies.*elemental", re.I), ["#% 的护甲同样作用于元素伤害"]),
+    (re.compile(r"击败.*获得.*魔力|mana on kill", re.I), ["每击败一名敌人获得 # 点魔力"]),
     (re.compile(r"全属性|所有属性|all attributes", re.I), ["+# 全属性"]),
     (re.compile(r"力量|to strength", re.I), ["+# 力量"]),
     (re.compile(r"敏捷|to dexterity", re.I), ["+# 敏捷"]),
@@ -834,6 +846,17 @@ def _fmt_price(ex: float, div_rate: float) -> str:
 
 
 def _lookup_item_reqs(entry: dict[str, Any], resolved_name: str, req_idx: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    live_rq = entry.get("live_reqs")
+    if isinstance(live_rq, dict) and any(int(live_rq.get(k) or 0) > 0 for k in ("req_level", "req_str", "req_dex", "req_int")):
+        return {
+            "req_level": int(live_rq.get("req_level") or 0),
+            "req_str": int(live_rq.get("req_str") or 0),
+            "req_dex": int(live_rq.get("req_dex") or 0),
+            "req_int": int(live_rq.get("req_int") or 0),
+            "mods": list(live_rq.get("mods") or []),
+            "base_type": str(live_rq.get("base_type") or entry.get("base_type") or ""),
+            "from_live_listing": True,
+        }
     for cand in (resolved_name, entry.get("name"), entry.get("base_type")):
         c = str(cand or "").strip().lower()
         if c and c in req_idx:
@@ -984,14 +1007,15 @@ def _apply_item_req_modifiers(
         resolved_name or str(entry.get("name") or ""),
     )
     local_red = 0.0
-    for m in list(entry.get("mods") or []) + list(req_info.get("mods") or []):
-        ms = str(m or "")
-        lm = (
-            re.search(r"(?:属性|能力值)需求降低\s*(\d+(?:\.\d+)?)%", ms)
-            or re.search(r"(\d+(?:\.\d+)?)%\s*reduced attribute requirements", ms.lower())
-        )
-        if lm:
-            local_red += float(lm.group(1))
+    if not req_info.get("from_live_listing"):
+        for m in list(entry.get("mods") or []) + list(req_info.get("mods") or []):
+            ms = str(m or "")
+            lm = (
+                re.search(r"(?:属性|能力值)需求降低\s*(\d+(?:\.\d+)?)%", ms)
+                or re.search(r"(\d+(?:\.\d+)?)%\s*reduced attribute requirements", ms.lower())
+            )
+            if lm:
+                local_red += float(lm.group(1))
     local_red = min(80.0, local_red)
 
     base_factor = float(req_mods.get("net_martial_factor" if is_mw else "net_other_factor", 1.0))
@@ -1137,16 +1161,65 @@ def _solve_build_constraints(
             sockets_used += cnt
             rune_plan.append(f"补 {rk.upper()} 缺口 {g:g}% → 护甲/鞋/头插 **{cnt} 颗 {r_name}**（共 +{int(cnt*per_rune)}%）")
 
-    # B. 三维属性缺口 + PoE2 天赋 +5 过路小点动态切换建议（若古灵军团 Adaptive Capability 则以最高属性校验）
+    # B. 按部位逐件独立校验等级 + 三维门槛（扣除单件自身加的属性，防止“靠自己满足自己”误判！）
     attr_cn = {"str": "力量", "dex": "敏捷", "int": "智慧"}
+    per_item_checks: list[dict[str, Any]] = []
+    per_item_blocks: list[str] = []
+    level_blocks: list[str] = []
+    worst_deficit = {"str": 0, "dex": 0, "int": 0}
+
+    for e in work:
+        rq_raw = _lookup_item_reqs(e, str(e.get("name") or ""), req_idx)
+        # 若 live_reqs 来自国服市集真实挂单且已含本地减需求，仍需叠加角色升华/巨人之血对军用武器的修正
+        rq = _apply_item_req_modifiers(e, str(e.get("name") or ""), rq_raw, active_req_mods)
+        rl = int(rq.get("req_level") or 0)
+        own_st = _parse_mods_res_and_attrs(list(e.get("mods") or []) + list(rq_raw.get("mods") or []))
+        item_issues: list[str] = []
+        if char_lvl > 0 and rl > char_lvl:
+            msg = f"【{e.get('slot')} · {e.get('name')}】需 Lv.{rl}（当前 Lv.{char_lvl}，差 {rl - char_lvl} 级）"
+            level_blocks.append(msg)
+            item_issues.append(f"差{rl - char_lvl}级")
+        for ak, rkey in (("str", "req_str"), ("dex", "req_dex"), ("int", "req_int")):
+            need = int(rq.get(rkey) or 0)
+            if need <= 0:
+                continue
+            # 装备穿戴时不能靠这件装备自己提供的属性词缀去满足自己
+            avail_ak = int(round(proj_attr[ak] - own_st[ak]))
+            if active_req_mods.get("adaptive_capability"):
+                avail_ak = max(
+                    int(round(proj_attr["str"] - own_st["str"])),
+                    int(round(proj_attr["dex"] - own_st["dex"])),
+                    int(round(proj_attr["int"] - own_st["int"])),
+                )
+            if need > avail_ak:
+                diff = need - avail_ak
+                worst_deficit[ak] = max(worst_deficit[ak], diff)
+                item_issues.append(f"需{need}{attr_cn[ak]}(扣除自身后仅{avail_ak}，差{diff})")
+        if item_issues:
+            per_item_blocks.append(f"【{e.get('slot')} · {e.get('name')}】" + "、".join(item_issues))
+        per_item_checks.append({
+            "slot": str(e.get("slot") or ""),
+            "name": str(e.get("name") or ""),
+            "req_level": rl,
+            "req_str": int(rq.get("req_str") or 0),
+            "req_dex": int(rq.get("req_dex") or 0),
+            "req_int": int(rq.get("req_int") or 0),
+            "effective_factor": float(rq.get("effective_factor") or 1.0),
+            "ok": len(item_issues) == 0,
+            "issues": item_issues,
+        })
+
+    # 同时校验 extra_attr_reqs（如排除在购物预算外但仍需穿戴的主手武器/宝石门槛）
     attr_gaps: dict[str, int] = {}
     attr_surplus: dict[str, int] = {}
     max_proj_attr = max(int(round(proj_attr["str"])), int(round(proj_attr["dex"])), int(round(proj_attr["int"])))
     for ak, rk in (("str", "req_str"), ("dex", "req_dex"), ("int", "req_int")):
         need = int(max_reqs[rk])
         have = max_proj_attr if active_req_mods.get("adaptive_capability") else int(round(proj_attr[ak]))
-        if need > have:
-            attr_gaps[ak] = need - have
+        global_def = max(0, need - have)
+        eff_def = max(global_def, worst_deficit[ak])
+        if eff_def > 0:
+            attr_gaps[ak] = eff_def
             attr_surplus[ak] = 0
         else:
             attr_gaps[ak] = 0
@@ -1168,15 +1241,6 @@ def _solve_build_constraints(
                     f"缺 **{deficit} 点{attr_cn[ak]}**（需 {nodes} 个小点）→ 建议「天赋切 {min(4, nodes)} 个过路小点 + 项链/戒指补 `+{max(15, deficit-15)} 全属性/{attr_cn[ak]}` 或插属性符文」联合补平"
                 )
 
-    # C. 等级门槛汇总
-    level_blocks: list[str] = []
-    if char_lvl > 0:
-        for e in work:
-            rq = _lookup_item_reqs(e, str(e.get("name") or ""), req_idx)
-            rl = int(rq.get("req_level") or 0)
-            if rl > char_lvl:
-                level_blocks.append(f"【{e.get('slot')} · {e.get('name')}】需 Lv.{rl}（当前 Lv.{char_lvl}，差 {rl - char_lvl} 级）")
-
     report = {
         "has_character": bool(my_char.get("ok")),
         "char_name": my_char.get("name", ""),
@@ -1196,6 +1260,8 @@ def _solve_build_constraints(
         "rune_sockets_needed": sockets_used,
         "passive_tree_plan": passive_plan,
         "level_blocks": level_blocks,
+        "per_item_checks": per_item_checks,
+        "per_item_blocks": per_item_blocks,
     }
     return work, report
 
