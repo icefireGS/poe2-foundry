@@ -79,6 +79,13 @@ P2V 侧：`currency_rates.py`（国服 `poecurrency.top` 汇率与 518+ 材料�
    - **实盘名称与跨槽位去重（2026-12-15）**：`_score_live_listing` 记录实际挂单的 `listing_id` / `live_display_name`；普通、组合、顶配、高T、过渡等所有实盘候选都改用**实际底材 + 稀有名**（如 `珠玉戒指「颅祭 灵指」`），不再套用目标配装里的理想名称（如 `棱镜戒指…`）；报告表后附注说明。`_solve_mckp_dp` 末尾按 `listing_id` 去重，保留先出现槽位，冲突槽位改选同预算内未占用最高收益候选或保留现穿（修复左右戒重复买同一 `slunt#4683` 挂单）。抗性摘要改为逐项显示（如 `电抗+40%`），不再用易误解的 `40%总抗`。采购专家/主控/单 Agent prompt 同步加入「实盘名称以实际挂单为准、与目标不符须说明」规则。
    - **最大生命/魔力/护盾解析（2026-12-15）**：最大池词缀必须带「最大生命/生命上限/最大魔力/魔力上限/最大能量护盾/能量护盾上限」语义，禁止把「攻击每击中一名敌人获得 4 点生命」「每击败一名敌人获得 16 点生命/17 点魔力」等回复/击杀词缀算进最大生命/魔力；`_score_live_listing` 单独识别并显示 `击中回N命` / `击杀回N命`，`_score_worn_item`、`_parse_offense_mods`、`_cn_mods_to_pob_lines` 同步收紧，避免 PoB2 把击中回血注入成 `+4 to maximum Life`。
    - **符文羁绊（Bonded）过滤（2026-12-15）**：符文在护甲上的羁绊（如高级冰川符文提供 `+20 生命上限 / +20 魔力上限`）仅在萨满升华**「圣贤智慧」Wisdom of the Maji**（天赋节点 `42253`）等显式效果下生效；WeGame/PoB 原始数据会带出未激活羁绊词缀。现 `p2f_wegame_importer`、`p2f_build_importer`、`p2f_shopping_list._load_my_character_full`、采购实盘 `_extract_mod_texts_and_rolls` 均按 `42253` 判断，未激活时剔除并记录 `ignored_bonded_mods`；档案/报告会注明「已忽略未生效符文羁绊」。PoB2 本体经实测不计算 Bonded 行（同 XML 加/去 Bonded 后 Life/EHP 完全一致），无需改 XML。
+9. **已购自动抵扣与按现状重算（2026-12-15）**：
+   - 入口参数：`budget_mode='total'`（默认）把 `budget` 当原总预算，自动对照当前穿戴与上一份清单/`last_purchase_state.json` 识别已购件并按上次清单价累计抵扣；`budget_mode='remaining'` 把 `budget` 当本次可用余额、不再重复扣减；`reset_purchases=true` 清空历史已购记录。
+   - 已购件（当前仍穿戴）会在 MCKP 前锁定为「现穿 0 成本」，不再进购买表，并在报告头部显示 `总预算 / 已购抵扣 / 本次可用预算`，另附「🧾 已购装备自动抵扣」段；保留区标示 `✅ 已购买并穿戴`。
+   - 状态文件 `last_purchase_state.json`（已 gitignore）：`tracked_items` = 当前待购项（下一轮按穿戴匹配），`purchased_items` = 累计已购（含标价/成交参考/穿戴状态）。首次无状态文件时会从 `last_shopping_list.md` 的买入行回填待购项，兼容旧版。
+   - 修复 `_resolve_slot_info('右戒')` 之前被映射为左戒导致保留/现穿摘要取错装备；`p2f_shopping_list.SLOT_MAP` 已拆分左右戒。
+   - WeGame 分享接口偶发只返回一枚戒指但面板属性仍按双戒计算；`p2f_wegame_importer._merge_missing_rings_from_cache` 会在角色名与核心面板完全一致时用旧档案补回缺失戒指（本次右戒 `魔暴 螺旋` 即由 23:04 快照补回并锁定）。
+   - 权重规则引擎 `p2f_weight_architect` 的召唤判定改为只看构筑名/目标装备/技能组，避免前序报告里的「召唤物伤 0×」把欧罗火近战误判成召唤流；本 BD 已重建为 `fire_melee`。
 
 ### 3.3 穿戴约束与抗性（`_solve_build_constraints`）
 - 能力需求：叠加瓦尔神器 −30%、多重大师 −20%、巨人之血 ×3（仅军用武器），逐件独立校验且**扣除该件自带三维**。
@@ -106,6 +113,7 @@ P2V 侧：`currency_rates.py`（国服 `poecurrency.top` 汇率与 518+ 材料�
 9. 天赋树 `unmatched_nodes = 16`（部分 1.0 新节点在本地图鉴缺失）。
 10. 仓库里 `git` 会提示 LF→CRLF 警告，无功能影响。
 11. **LLM 汇总表格文字仍可能被改写**：`🎯 精准直达` / `同类` URL 已由服务端用原始清单强制校正（历史消息也会在刷新时修复），但表格里的价格/描述文字仍以模型复述为准；最终核对以 `last_shopping_list.md` 为准。
+12. **已购识别只覆盖“当前穿戴”**：买了但放背包/仓库、或未同步到 WeGame 的装备不会被自动识别；已购抵扣按上一份清单标价估算，实际成交价不同或买了清单外装备时需手工修正（`reset_purchases=true` 可重新开始，或告知我调整状态）。WeGame 偶发漏戒指时依赖旧档案补回，若你确实摘掉了某枚戒指且面板未变，也可能被误补；以游戏内实际穿戴为准。
 
 ---
 

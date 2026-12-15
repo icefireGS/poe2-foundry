@@ -136,7 +136,8 @@ SLOT_MAP: list[tuple[tuple[str, ...], str, str, str]] = [
     (("鞋", "靴", "boots", "boot"), "armour.boots", "boots", "鞋子"),
     (("项链", "护身符", "amulet"), "accessory.amulet", "amulet", "项链"),
     (("腰带", "belt"), "accessory.belt", "belt", "腰带"),
-    (("左戒", "右戒", "戒指", "ring"), "accessory.ring", "ring", "左戒"),
+    (("右戒", "右戒指", "ring2"), "accessory.ring", "ring", "右戒"),
+    (("左戒", "左戒指", "戒指", "ring"), "accessory.ring", "ring", "左戒"),
     (("珠宝", "jewel"), "jewel", "jewel", "珠宝"),
 ]
 
@@ -2084,6 +2085,7 @@ def install_into_p2f() -> None:
                 "- 当用户只问全套参考造价与市集采购清单（不限预算）时，调用 `generate_build_shopping_list`。\n"
                 "- 若核心技能宝石有额外三维要求，传入 `extra_attr_reqs`；请将工具生成的 `markdown_table` **原样完整保留并呈现在回答中**，绝不删改 `[🎯 精准直达]` / `[🛒 前往采购]` 链接！\n"
                 "- 实盘稀有装的名称/底材/词缀必须以工具返回的实际挂单为准（如 `珠玉戒指「颅祭 灵指」`）；目标配装里的理想名称只是需求描述，不得把它当成实际在售件，实际与目标明显不符时必须明确说明差异。\n"
+                "- 用户说「我买了一些装备 / 按我现在身上重新算 / 自动扣除已购预算」时，仍调用 `optimize_budget_purchase`，`budget` 传原总预算、`budget_mode` 用默认 `total`；工具会自动对照当前穿戴与上一份清单识别已购、累计抵扣并锁定已购部位，不要先自行减预算或把已购件再次列进购买表。只有用户明确说「只剩 X / 可用余额 X」时才传 `budget_mode='remaining'`，只有说「重新开始 / 别扣已购」才传 `reset_purchases=true`。\n"
             )
             return base + addon
 

@@ -68,6 +68,55 @@ SLOT_ORDER = [
     "Helm", "BodyArmour", "Gloves", "Boots", "Amulet", "Ring", "Ring2", "Ring3", "Belt", "Flask",
 ]
 
+_SLOT_CN_ORDER = {cn: SLOT_ORDER.index(inv) for inv, cn in SLOT_CN_MAP.items()}
+
+
+def _equipped_sort_key(it: dict[str, Any]) -> int:
+    sl = str(it.get("slot") or "")
+    if sl in _SLOT_CN_ORDER:
+        return _SLOT_CN_ORDER[sl]
+    return 100 if "药剂" in sl or "咒符" in sl else 99
+
+
+def _stats_signature(st: dict[str, Any] | None) -> tuple[str, ...]:
+    s = st or {}
+    keys = ("生命", "魔力", "能量护盾", "属性(力/敏/智)", "抗性(火/冰/电/混)")
+    return tuple(str(s.get(k) or "").strip() for k in keys)
+
+
+def _merge_missing_rings_from_cache(
+    old_saved: dict[str, Any],
+    new_overview: dict[str, Any],
+    new_stats: dict[str, Any],
+    equipped_list: list[dict[str, Any]],
+) -> None:
+    """WeGame 公开分享接口偶尔会只返回一枚戒指（属性仍按双戒计算）。
+
+    若同一角色、核心面板完全一致，而旧缓存中的戒指在本次接口响应里消失，则把旧缓存里的
+    缺失戒指补回当前穿戴，避免把已购/已戴戒指误判为“没穿”而重复购买。
+    """
+    old_ov = old_saved.get("overview") or {}
+    if str(old_ov.get("name") or "") != str(new_overview.get("name") or ""):
+        return
+    if _stats_signature(old_saved.get("stats")) != _stats_signature(new_stats):
+        return
+    old_eq = old_saved.get("equipped_items") or []
+    ring_slots = ("左戒", "右戒", "第三戒指")
+    new_slots = {str(it.get("slot") or "") for it in equipped_list}
+    new_names = {str(it.get("name") or "") for it in equipped_list}
+    added = False
+    for it in old_eq:
+        if not isinstance(it, dict):
+            continue
+        sl = str(it.get("slot") or "")
+        nm = str(it.get("name") or "")
+        if sl in ring_slots and sl not in new_slots and nm and nm not in new_names:
+            equipped_list.append(dict(it))
+            new_names.add(nm)
+            added = True
+    if added:
+        equipped_list.sort(key=_equipped_sort_key)
+
 CLASS_CN_MAP = {
     "Knight": "骑士 (Knight)",
     "Duelist": "决斗者 (Duelist)",
@@ -182,6 +231,13 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
     share_code, full_url = extract_wegame_share_code(share_url_or_code)
     if not share_code:
         raise ValueError("未识别到有效的 WeGame 角色分享链接（格式应为 https://www.wegame.com.cn/helper/poe2/#/share/...）")
+    old_saved: dict[str, Any] = {}
+    if save_as_mine:
+        try:
+            if MY_CHAR_FILE.exists():
+                old_saved = json.loads(MY_CHAR_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            old_saved = {}
 
     base_req: dict[str, Any] = {"share_code": share_code, "area": 0, "from_src": "poe2_helper"}
     role_info = _post_wegame("GetRoleInfo", base_req)
@@ -468,6 +524,9 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
                         jewel_list.append(f"{jnm}：{' ; '.join(jmods)}" if jmods else jnm)
         except Exception:
             pass
+
+    if old_saved:
+        _merge_missing_rings_from_cache(old_saved, overview, stats, equipped_list)
 
     parsed = {
         "ok": True,

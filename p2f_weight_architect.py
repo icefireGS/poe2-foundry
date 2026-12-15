@@ -421,7 +421,23 @@ def build_rule_weight_profile(
     # --- 2. 伤害体系判定 ---
     has_avatar_of_fire = any(k in low for k in ("火之化身", "avatar of fire", "索伏之血", "xoph's blood", "xoph"))
     no_phys = has_avatar_of_fire or any(k in low for k in ("欧罗", "oro's sacrifice", "no physical damage", "没有物理伤害"))
-    is_minion = any(k in low for k in ("召唤", "仆从", "骷髅", "minion", "skeleton", "zombie", "spectre", "幽魂"))
+    # 召唤判定只看构筑名/目标装备/技能组，不能因为前序专家报告里出现「召唤物伤已置 0×」或「召唤流不吃…」
+    # 这类反向说明就误判成召唤流（曾把欧罗火近战错判为火焰召唤点燃）。
+    _minion_scope_parts = [str(build_name or ""), str(user_preference or "")]
+    for _it in (target_items or []):
+        _minion_scope_parts.extend([
+            str(_it.get("name") or ""),
+            str(_it.get("note") or ""),
+            *[str(_m) for _m in (_it.get("mods") or [])],
+        ])
+    if isinstance(b, dict):
+        for _sg in (b.get("skill_groups") or []):
+            for _gm in (_sg.get("gems") or []):
+                _minion_scope_parts.append(str(_gm.get("name") or ""))
+    _minion_scope = " ".join(_minion_scope_parts).lower()
+    is_minion = any(k in _minion_scope for k in (
+        "召唤", "仆从", "骷髅", "僵尸", "幽魂", "minion", "skeleton", "zombie", "spectre", "summon",
+    ))
     is_spell = (not is_minion) and any(k in low for k in ("法术", "施法", "法杖", "咒术", "spell", "spark", "comet", "arc", "fireball", "stormweaver", "风暴编织者", "巫妖", "血法师")) and not any(k in low for k in ("近战", "剔骨", "剑", "斧", "锤", "弓", "弩", "eviscerate", "melee", "attack"))
     is_melee = (not is_spell and not is_minion) and any(k in low for k in ("近战", "剔骨", "双手剑", "单手剑", "斧", "锤", "矛", "盾击", "eviscerate", "melee", "sword", "mace", "axe", "oro"))
     is_proj = (not is_melee and not is_minion) and any(k in low for k in ("投射物", "弓", "弩", "箭袋", "projectile", "bow", "crossbow", "quiver", "锐眼", "deadeye"))
