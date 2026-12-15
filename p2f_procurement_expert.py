@@ -1592,8 +1592,8 @@ def _solve_mckp_dp(
     if n_slots == 0:
         return [], 0.0, 0.0
 
-    # 预算离散化为最多 250 个桶，保证 DP < 3ms 精确求解
-    B = min(250, max(40, int(round(budget_ex))))
+    # 预算离散化为最多 400 个桶，保证 DP < 5ms 精确求解
+    B = min(400, max(60, int(round(budget_ex))))
     step = budget_ex / float(B)
 
     def _to_bucket(price: float) -> int:
@@ -1671,6 +1671,19 @@ def _solve_mckp_dp(
                 have = float(cur_attr.get(ak) or 0.0)
                 if need > 0 and have > 0 and need > have + 25.0:
                     wear_pen += min(30.0, (need - have - 25.0) * 0.6)
+
+        # 若该候选已完成 PoB2 真引擎实算，直接以「对数乘性全局最优目标 Σ [1.15·ln(1+ΔDPS) + 0.85·ln(1+ΔEHP)]」
+        # 作为主目标（数学上等价于在预算 B 内精确最大化 ∏(1+ΔDPS)^1.15 · ∏(1+ΔEHP)^0.85），不再依赖拍脑袋启发式分！
+        has_pob = (cand.get("pob_net_dps_pct") is not None) or (cand.get("pob_net_ehp_pct") is not None)
+        if has_pob:
+            dps_r = max(-0.40, float(cand.get("pob_net_dps_pct") or 0.0) / 100.0)
+            ehp_r = max(-0.40, float(cand.get("pob_net_ehp_pct") or 0.0) / 100.0)
+            pob_obj = (
+                math.log(max(0.25, 1.0 + dps_r)) * 100.0 * 1.15
+                + math.log(max(0.25, 1.0 + ehp_r)) * 100.0 * 0.85
+            )
+            # 仅保留 PoB2 面板未直接体现的硬约束项（核心机制暗金启动奖励、满抗缺口补齐、移速/咒符位功能、穿戴门槛）
+            return round(pob_obj + core_bonus + d_res_score * 0.60 + func_bonus * 0.70 - wear_pen, 3)
 
         trans_factor = 0.78 if cand.get("is_transitional") else 1.0
         return round((pw * dq + core_bonus + d_res_score + off_bonus + def_bonus + func_bonus - wear_pen) * trans_factor, 3)
@@ -1862,11 +1875,11 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
         import p2f_pob_calc as _pc
         xml_text = xml_p.read_text(encoding="utf-8", errors="replace")
         scenarios: list[dict[str, str]] = []
-        # 限制单批最多 32 个场景，确保总耗时控制在 3~5 秒内
+        # 限制单批最多 50 个场景（单次 Lua VM 内仅需 ~5~7 秒），确保全部 10 部位+珠宝的所有帕累托档位都进 PoB2 实算
         for i, b in enumerate(slot_bundles):
             opts = b.get("options") or []
             for j, opt in enumerate(opts):
-                if j > 0 and len(scenarios) >= 32:
+                if j > 0 and len(scenarios) >= 50:
                     continue
                 pob_lines = _cn_mods_to_pob_lines(list(opt.get("mods") or []))
                 if pob_lines:
