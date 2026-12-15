@@ -377,9 +377,20 @@ def _extract_defensive_properties(item_obj: dict[str, Any]) -> dict[str, float]:
     return out
 
 
-def _parse_charm_slots(mod_texts: list[str]) -> int:
-    """解析腰带的咒符/护符栏位数（1~3 槽；未标明时默认 1）。"""
-    slots = 1
+def _parse_charm_slots(mod_texts: list[str], item_obj: dict[str, Any] | None = None) -> int:
+    """解析腰带的咒符/护符栏位数（同时读 properties 与 implicit/explicit 词缀；1~3 槽，默认 1）。"""
+    found: list[int] = []
+    if isinstance(item_obj, dict):
+        for p in item_obj.get("properties") or []:
+            if not isinstance(p, dict):
+                continue
+            pn = _strip_cn_markup(p.get("name") or "").lower()
+            if any(k in pn for k in ("咒符", "护符", "charm")):
+                vals = p.get("values") or []
+                v0 = _strip_cn_markup(str(vals[0][0])) if vals and isinstance(vals[0], list) and vals[0] else ""
+                m = re.search(r"(\d+)", v0)
+                if m and 1 <= int(m.group(1)) <= 4:
+                    found.append(int(m.group(1)))
     for mt in mod_texts or []:
         s = str(mt or "")
         m = (
@@ -390,8 +401,8 @@ def _parse_charm_slots(mod_texts: list[str]) -> int:
         if m:
             v = int(m.group(1))
             if 1 <= v <= 4:
-                slots = max(slots, v)
-    return slots
+                found.append(v)
+    return max(found) if found else 1
 
 
 def _boots_ms_utility(ms_val: float) -> float:
@@ -505,7 +516,9 @@ def _extract_live_item_requirements(
         elif "智慧" in rn or rn == "int" or "intelligence" in rn:
             raw["req_int"] = iv
     if req_mods:
-        return sl._apply_item_req_modifiers(entry, str(entry.get("name") or ""), raw, req_mods)
+        out_rq = sl._apply_item_req_modifiers(entry, str(entry.get("name") or ""), raw, req_mods)
+        out_rq["already_modified"] = True
+        return out_rq
     raw["effective_factor"] = 1.0
     raw["is_martial"] = False
     return raw
@@ -841,7 +854,7 @@ def _score_live_listing(
     mod_texts, roll_pcts = _extract_mod_texts_and_rolls(item)
     dps, sk_lv = _extract_weapon_dps_and_skill_lv(item)
     def_props = _extract_defensive_properties(item)
-    charm_slots = _parse_charm_slots(mod_texts) if is_belt else 0
+    charm_slots = _parse_charm_slots(mod_texts, item) if is_belt else 0
     live_reqs = _extract_live_item_requirements(item, entry, req_mods)
     req_tag = _format_req_tag(live_reqs, char_lvl=char_lvl)
     parsed_st = sl._parse_mods_res_and_attrs(mod_texts)
@@ -946,6 +959,10 @@ def _score_live_listing(
             highlights.append(f"Lv{sk_lv}技能")
         if sockets_n > 0:
             highlights.append(f"{sockets_n}孔")
+        if is_belt and charm_slots >= 1:
+            highlights.append(f"{charm_slots}咒符位")
+        if any(k in f"{entry.get('name', '')} {item.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权")):
+            highlights.append("⚠️随机词缀暗金(买前核对词条)")
         if corrupted:
             highlights.append("已腐化")
     else:
@@ -1308,8 +1325,13 @@ def _make_transitional_rare_option(
     rates: dict[str, float] | None = None,
     req_mods: dict[str, Any] | None = None,
     char_lvl: int = 0,
+    budget_ex: float = 300.0,
 ) -> dict[str, Any] | None:
-    """当某件 P0/P1 高价暗金（如 19D 索伏之血）超出预算时，按槽位分工生成高性价比过渡稀有替代件（进攻槽优先带伤害词缀，防御槽优先血抗）！"""
+    """
+    当某件高价暗金（如 16D 索伏之血）超出预算时，自动分级降级生成可买到的过渡稀有替代件：
+    - 第 1 档（进阶过渡）：进攻槽带 +技能等级/点伤 + 血抗；
+    - 第 2 档（超预算自动二次降级！）：若第 1 档实盘仍 > 总预算 35%（如 4D 的 +1近战项链），自动去掉昂贵 +技能等级，降级为「元素增伤/点伤 + 血抗」平价实盘件！
+    """
     slot = str(entry.get("slot") or "")
     _, sg, _ = sl._resolve_slot_info(slot)
     if sg not in ("amulet", "ring", "belt", "armour", "boots"):
@@ -1317,67 +1339,100 @@ def _make_transitional_rare_option(
     prof = offense_profile or {"primary_elem": "any", "is_attack": True, "is_melee": False, "is_spell": False}
     pe = str(prof.get("primary_elem") or "any")
     elem_cn = {"fire": "火焰", "cold": "冰霜", "lightning": "闪电", "chaos": "混沌", "phys": "物理"}.get(pe, "元素")
-    is_off = _is_offense_slot(slot)
+    is_off = _is_offense_slot(slot, entry)
 
     top_res = sorted((("火焰抗性", res_gaps["fire"]), ("冰霜抗性", res_gaps["cold"]), ("闪电抗性", res_gaps["light"])), key=lambda x: x[1], reverse=True)
-    mods: list[str] = []
+    mods_tier1: list[str] = []
+    mods_tier2: list[str] = []
     if is_off:
-        # 进攻主力槽（项链/戒指/手套）：优先配 1 条 BD 匹配的伤害核心词缀 + 生命 + 仅补最大 1 项抗性缺口
         if sg == "amulet":
             if prof.get("is_melee"):
-                mods.append("所有近战技能等级 +1")
+                mods_tier1.append("所有近战技能等级 +1")
             elif prof.get("is_spell"):
-                mods.append("所有法术技能等级 +1")
+                mods_tier1.append("所有法术技能等级 +1")
             elif prof.get("is_projectile"):
-                mods.append("所有投射物技能等级 +1")
+                mods_tier1.append("所有投射物技能等级 +1")
             else:
-                mods.append(f"{elem_cn}伤害提高 25%")
+                mods_tier1.append(f"{elem_cn}伤害提高 25%")
+            # 第 2 档平价降级（去掉昂贵 +技能等级，改用主元素增伤 + 生命 + 补抗）
+            mods_tier2 = [f"{elem_cn}伤害提高 20%", "+60 生命上限"]
         elif sg == "ring":
             if prof.get("is_attack") and pe in ("fire", "cold", "lightning"):
-                mods.append(f"攻击附加 10-20 基础{elem_cn}伤害")
+                mods_tier1.append(f"攻击附加 10-20 基础{elem_cn}伤害")
+                mods_tier2 = [f"{elem_cn}伤害提高 18%", "+60 生命上限"]
             else:
-                mods.append(f"{elem_cn}伤害提高 20%")
+                mods_tier1.append(f"{elem_cn}伤害提高 20%")
+                mods_tier2 = ["+60 生命上限"]
         else:
-            mods.append("攻击速度提高 8%" if prof.get("is_attack") else "施法速度提高 8%")
-        mods.append("+70 生命上限")
+            mods_tier1.append("攻击速度提高 8%" if prof.get("is_attack") else "施法速度提高 8%")
+            mods_tier2 = ["+60 生命上限"]
+        mods_tier1.append("+70 生命上限")
         if top_res[0][1] > 10:
-            mods.append(f"{top_res[0][0]} +25%")
+            mods_tier1.append(f"{top_res[0][0]} +25%")
+            mods_tier2.append(f"{top_res[0][0]} +25%")
     else:
         if sg == "boots":
-            mods.append("移动速度提高 25%")
-        mods.append("+75 生命上限")
+            mods_tier1.append("移动速度提高 25%")
+            mods_tier2 = ["移动速度提高 20%", "+60 生命上限"]
+        else:
+            mods_tier2 = ["+65 生命上限"]
+        mods_tier1.append("+75 生命上限")
         if top_res[0][1] > 10:
-            mods.append(f"{top_res[0][0]} +30%")
+            mods_tier1.append(f"{top_res[0][0]} +30%")
+            mods_tier2.append(f"{top_res[0][0]} +25%")
         if top_res[1][1] > 15:
-            mods.append(f"{top_res[1][0]} +25%")
+            mods_tier1.append(f"{top_res[1][0]} +25%")
 
-    trans_entry = {
-        "slot": slot,
-        "priority": entry.get("priority", "P1高优先"),
-        "rarity": "rare",
-        "name": f"过渡{'输出' if is_off else '血抗'}{slot}",
-        "base_type": "",
-        "mods": mods,
-    }
-    payload, _, labels = sl._build_trade2_query(trans_entry, "starter", db, smap, items_idx, max_req_level=use_lvl_cap)
-    url = sl._make_direct_trade_url(base_url, league, payload)
+    slot_budget_cap = max(40.0, budget_ex * 0.35)
 
-    # 若已登录国服市集，直接对过渡稀有替代件也拉实盘挂单与真实价格（不再写死 25E 预估！）
-    if cookie and "在这里填入" not in cookie:
-        time.sleep(1.1)
-        t_live = _fetch_and_pareto_prune(
-            payload, trans_entry, base_url, league, cookie, div_rate,
-            rates=rates, offense_profile=prof, req_mods=req_mods, char_lvl=char_lvl, enforce_wearable_now=(use_lvl_cap > 0),
-        )
-        if t_live.get("pareto"):
-            best_t = dict(t_live["pareto"][min(1, len(t_live["pareto"]) - 1)])
-            best_t["tier_tag"] = "🔄 实盘过渡替代"
-            best_t["name"] = f"过渡稀有{slot}（替代高价 {entry.get('name')}）"
-            best_t["price_source"] = t_live.get("price_source") or "实时市集"
-            best_t["is_keep"] = False
-            best_t["is_transitional"] = True
-            return best_t
+    def _try_live_trans(mod_list: list[str], tier_label: str) -> tuple[dict[str, Any] | None, dict[str, Any], list[str], str]:
+        te = {
+            "slot": slot,
+            "priority": entry.get("priority", "P1高优先"),
+            "rarity": "rare",
+            "name": f"过渡{'输出' if is_off else '血抗'}{slot}",
+            "base_type": "",
+            "mods": mod_list,
+        }
+        pl, _, lbls = sl._build_trade2_query(te, "starter", db, smap, items_idx, max_req_level=use_lvl_cap)
+        u = sl._make_direct_trade_url(base_url, league, pl)
+        if cookie and "在这里填入" not in cookie:
+            time.sleep(1.1)
+            tl = _fetch_and_pareto_prune(
+                pl, te, base_url, league, cookie, div_rate,
+                rates=rates, offense_profile=prof, req_mods=req_mods, char_lvl=char_lvl, enforce_wearable_now=(use_lvl_cap > 0),
+            )
+            pareto = tl.get("pareto") or []
+            if pareto:
+                # 优先在 ≤ slot_budget_cap 内选品质最高的，绝不盲选超预算的 4D 甜点单！
+                within = [x for x in pareto if float(x["price_ex"]) <= slot_budget_cap]
+                chosen = dict(within[-1] if within else pareto[0])
+                chosen["tier_tag"] = tier_label
+                chosen["name"] = f"过渡稀有{slot}（替代高价 {entry.get('name')}）"
+                chosen["price_source"] = tl.get("price_source") or "实时市集"
+                chosen["is_keep"] = False
+                chosen["is_transitional"] = True
+                return chosen, pl, lbls, u
+        return None, pl, lbls, u
 
+    opt1, _, labels, url = _try_live_trans(mods_tier1, "🔄 实盘过渡替代")
+    if opt1 is not None:
+        if float(opt1["price_ex"]) <= slot_budget_cap:
+            return opt1
+        # 第 1 档过渡装实盘依然超单件预算上限（如 4D 的 +1近战项链）→ 自动二次降级到平价第 2 档！
+        if mods_tier2 and mods_tier2 != mods_tier1:
+            opt2, _, _, _ = _try_live_trans(mods_tier2, "🔄 平价降级过渡")
+            if opt2 is not None and float(opt2["price_ex"]) < float(opt1["price_ex"]):
+                return opt2
+        return opt1
+    elif mods_tier2 and mods_tier2 != mods_tier1:
+        opt2, _, labels2, url2 = _try_live_trans(mods_tier2, "🔄 平价降级过渡")
+        if opt2 is not None:
+            return opt2
+        labels, url = labels2, url2
+        mods_tier1 = mods_tier2
+
+    mods = mods_tier1
     st = sl._parse_mods_res_and_attrs(mods)
     off_s, _ = _parse_offense_mods(mods, prof)
     def_s = round(min(70.0, 20.0 + (st["fire"] + st["cold"] + st["light"]) * 0.35), 1)
@@ -1611,7 +1666,8 @@ def run_optimize_budget_purchase(
     cur_attr = dict(my_char.get("attrs") or {"str": 0.0, "dex": 0.0, "int": 0.0})
     use_lvl_cap = char_lvl if (char_lvl > 0 and enforce_wearable_now) else 0
     budget_tier = "starter" if budget_ex < div_rate * 1.5 else ("mid" if budget_ex < div_rate * 12 else "endgame")
-    req_mods = sl._extract_attr_req_modifiers(my_char, include_target_pob=bool(use_latest_build))
+    # 始终读取目标 PoB 的巨人之血/升华需求修正（防止手传 items 时漏算巨人之血 ×3！）
+    req_mods = sl._extract_attr_req_modifiers(my_char, include_target_pob=True)
     # 调用「⚖️ BD 权重拆解专家」获取或生成当前 BD 专属 45 维打分权重蓝图（按 PoB 指纹自动缓存，换 BD 自动重算！）
     weight_profile = wa.get_or_build_weight_profile(
         build_name=build_name,
@@ -1630,8 +1686,10 @@ def run_optimize_budget_purchase(
     else:
         target_chaos = float(hf.get("target_chaos_res") or {"starter": 15.0, "mid": 35.0, "endgame": 60.0}.get(budget_tier, 35.0))
 
-    # 限最多查 10 个核心部位，避免过多请求触发国服市集限速
-    work_items = target_items[:10]
+    # 优先保证 10 个核心穿戴部位（武器/防具/首饰）全部入选，避免珠宝挤掉头盔/胸甲等必换防具！
+    core_gear = [x for x in target_items if "珠宝" not in str(x.get("slot") or "") and "jewel" not in str(x.get("slot") or "").lower()]
+    jewel_gear = [x for x in target_items if x not in core_gear]
+    work_items = (core_gear + jewel_gear)[:10]
     res_gaps_now = {
         "fire": max(0.0, 75.0 - cur_res["fire"]),
         "cold": max(0.0, 75.0 - cur_res["cold"]),
@@ -1694,7 +1752,7 @@ def run_optimize_budget_purchase(
                 )
                 trans = _make_transitional_rare_option(
                     entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
-                    offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl,
+                    offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl, budget_ex=budget_ex,
                 )
                 if trans:
                     trans["price_source"] = trans.get("price_source") or "过渡替代(原暗金无挂单)"
@@ -1731,7 +1789,7 @@ def run_optimize_budget_purchase(
             if str(entry.get("rarity") or "").lower() == "unique" and min_buy_p > budget_ex * 0.65 and not any(o.get("is_transitional") for o in new_opts):
                 trans = _make_transitional_rare_option(
                     entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
-                    offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl,
+                    offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl, budget_ex=budget_ex,
                 )
                 if trans:
                     trans["price_source"] = trans.get("price_source") or "过渡替代"

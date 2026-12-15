@@ -871,7 +871,9 @@ def _lookup_item_reqs(entry: dict[str, Any], resolved_name: str, req_idx: dict[s
             "req_int": int(live_rq.get("req_int") or 0),
             "mods": list(live_rq.get("mods") or []),
             "base_type": str(live_rq.get("base_type") or entry.get("base_type") or ""),
+            "effective_factor": float(live_rq.get("effective_factor") or 1.0),
             "from_live_listing": True,
+            "already_modified": bool(live_rq.get("already_modified", False)),
         }
     for cand in (resolved_name, entry.get("name"), entry.get("base_type")):
         c = str(cand or "").strip().lower()
@@ -1017,6 +1019,8 @@ def _apply_item_req_modifiers(
     req_mods: dict[str, Any],
 ) -> dict[str, Any]:
     """结合升华/天赋全局修正 + 装备本地「属性需求降低 X%」，计算单件装备在游戏内的真实穿戴三维门槛。"""
+    if req_info.get("already_modified"):
+        return dict(req_info)
     is_mw = _is_martial_weapon(
         str(entry.get("slot") or ""),
         str(entry.get("base_type") or req_info.get("base_type") or ""),
