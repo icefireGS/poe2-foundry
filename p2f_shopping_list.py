@@ -1239,6 +1239,62 @@ def _load_live_rune_and_socket_prices() -> dict[str, float]:
     return out
 
 
+def _infer_remaining_endgame_res_penalty(my_char: dict[str, Any]) -> tuple[float, str]:
+    """
+    不按等级猜章节！直接用「WeGame 面板未满抗数值 − 主套装备抗性 − 天赋树抗性」反推出当前角色面板的真实抗性基准值，
+    再与 PoE2 1.0 终局异界基准（-60% 终局惩罚 + 15% 剧情永久抗性 = -45%）求差，精确算出距终局满抗还需额外补多少抗性！
+    """
+    if not my_char or not my_char.get("ok"):
+        return 0.0, ""
+    cur_res = my_char.get("res") or {}
+    gear_tot = {"fire": 0.0, "cold": 0.0, "light": 0.0}
+    for sl_name, eq in (my_char.get("slots") or {}).items():
+        if any(k in str(sl_name) for k in ("武器套II", "副套", "药剂", "咒符")) or "swap" in str(sl_name).lower():
+            continue
+        p = _parse_mods_res_and_attrs(list(eq.get("mods") or []))
+        for rk in gear_tot:
+            gear_tot[rk] += p[rk]
+
+    tree_tot = {"fire": 0.0, "cold": 0.0, "light": 0.0}
+    try:
+        tree_p = P2F_ROOT / "output" / "passive_tree" / "raw_tree_cn.json"
+        if tree_p.exists() and MY_CHAR_PATH.exists():
+            mc_raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+            nids = (mc_raw.get("passive_tree") or {}).get("node_ids") or []
+            nodes = (json.loads(tree_p.read_text(encoding="utf-8")).get("nodes") or {})
+            t_mods: list[str] = []
+            for nid in nids:
+                nd = nodes.get(str(nid))
+                if isinstance(nd, dict):
+                    t_mods.extend(nd.get("stats") or [])
+            tp = _parse_mods_res_and_attrs(t_mods)
+            for rk in tree_tot:
+                tree_tot[rk] = tp[rk]
+    except Exception:
+        pass
+
+    bases: list[float] = []
+    for rk in ("fire", "cold", "light"):
+        pv = float(cur_res.get(rk) or 0.0)
+        # 仅用未触及 75% 上限的抗性反推基准（满抗被截断会失真）
+        if pv < 74.5:
+            bases.append(round(pv - gear_tot[rk] - tree_tot[rk], 1))
+    if not bases:
+        return 0.0, ""
+    bases.sort()
+    implied_base = bases[len(bases) // 2]
+    # PoE2 1.0 终局异界基准：-60% 章节终局惩罚 + 15% A1~A4 永久抗性奖励 = -45%
+    endgame_base = -45.0
+    rem_pen = round(max(0.0, min(60.0, implied_base - endgame_base)), 1)
+    if rem_pen <= 1.0:
+        return 0.0, ""
+    note = (
+        f"（按装备+天赋反推当前面板基准 `{implied_base:+g}%`，距 1.0 终局异界基准 `-45%` "
+        f"还需扣除 `-{int(round(rem_pen))}%` 全元素抗性；以下已按终局实际抗性核算）"
+    )
+    return rem_pen, note
+
+
 def _solve_build_constraints(
     entries: list[dict[str, Any]],
     my_char: dict[str, Any],
@@ -1347,21 +1403,11 @@ def _solve_build_constraints(
     if ai_tree_adj.get("has_plan"):
         for ak in ("str", "dex", "int"):
             proj_attr[ak] = max(0.0, proj_attr[ak] + float((ai_tree_adj.get("fixed_delta") or {}).get(ak) or 0))
-    # 按角色当前等级/剧情阶段自动推算「进终局异界前还会扣除的全元素抗性」：
-    # Lv 55~62（第五章，需过第五→六章 -10% + 第六章→异界 -10%）= -20%；Lv 63~64（第六章→异界）= -10%；Lv 65+（已进异界）= 0%
-    if 0 < char_lvl <= 54:
-        endgame_ele_pen = 30.0
-    elif 55 <= char_lvl <= 62:
-        endgame_ele_pen = 20.0
-    elif 63 <= char_lvl <= 64:
-        endgame_ele_pen = 10.0
-    else:
-        endgame_ele_pen = 0.0
-    endgame_pen_warn = ""
+    # 不按等级猜章节！直接从当前角色面板 − 装备抗性 − 天赋抗性反推真实基准，精确扣除距 1.0 终局异界(-45%)的剩余抗性差额！
+    endgame_ele_pen, endgame_pen_warn = _infer_remaining_endgame_res_penalty(my_char)
     if endgame_ele_pen > 0:
         for _ek in ("fire", "cold", "light"):
             proj_res[_ek] = round(proj_res[_ek] - endgame_ele_pen, 1)
-        endgame_pen_warn = f"（已按 Lv.{char_lvl} 剧情阶段自动预扣 -{int(endgame_ele_pen)}% 进异界前剩余全元素抗性损失，以下为终局异界实际抗性）"
 
     # A. 四抗缺口 + 符文/灵核插槽动态补抗建议（附国服实时盘口价与 PoB2 注入行）
     res_gaps = {

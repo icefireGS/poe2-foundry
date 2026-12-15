@@ -1645,6 +1645,7 @@ def _solve_mckp_dp(
     target_chaos: float,
     char_lvl: int = 0,
     enforce_wearable_now: bool = True,
+    endgame_ele_pen: float = 0.0,
 ) -> tuple[list[int], float, float]:
     """
     三层目标精确多选背包动态规划（Multi-Choice Knapsack DP）：
@@ -1665,9 +1666,8 @@ def _solve_mckp_dp(
             return 0
         return int(math.ceil(price / step))
 
-    # 按角色当前剧情阶段自动预扣进异界前剩余全元素抗性损失（Lv55~62 第五章 -20% → 面板目标 95%；Lv63~64 第六章 -10% → 85%；Lv65+ 75%）
-    _endgame_pen = 30.0 if (0 < char_lvl <= 54) else (20.0 if (55 <= char_lvl <= 62) else (10.0 if (63 <= char_lvl <= 64) else 0.0))
-    target_ele_res = 75.0 + _endgame_pen
+    # 直接使用角色真实面板反推的终局剩余抗性扣减（不按等级猜章节！）
+    target_ele_res = 75.0 + max(0.0, float(endgame_ele_pen or 0.0))
     res_gaps = {
         "fire": max(0.0, target_ele_res - float(cur_res.get("fire") or 0.0)),
         "cold": max(0.0, target_ele_res - float(cur_res.get("cold") or 0.0)),
@@ -2958,10 +2958,12 @@ def run_optimize_budget_purchase(
         _reserve_est = min(round(budget_ex * 0.15, 1), round(_est_rune + _est_gem, 1))
     dp_budget_ex = max(20.0, round(budget_ex - _reserve_est, 1))
 
-    # 执行纯 PoB2 对数乘性全局 MCKP 动态规划求解（单件已计入缺孔工匠石费，并预留符文/技能开孔预算）！
+    # 执行纯 PoB2 对数乘性全局 MCKP 动态规划求解（单件已计入缺孔工匠石费，并按角色真实反推基准核算终局满抗）！
+    _real_endgame_pen, _ = sl._infer_remaining_endgame_res_penalty(my_char)
     chosen_idxs, spent_ex, total_u = _solve_mckp_dp(
         slot_bundles, dp_budget_ex, cur_res, cur_attr, target_chaos,
         char_lvl=char_lvl, enforce_wearable_now=enforce_wearable_now,
+        endgame_ele_pen=_real_endgame_pen,
     )
 
     # 组装选中的实际采购条目，送入 v2 穿戴约束联合校验器做最终逐件独立门槛 + 四抗/三维/符文/天赋小点核算！
