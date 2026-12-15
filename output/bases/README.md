@@ -25,7 +25,10 @@
 | 双手武器 | 陷阱 | `Traps` | 22 | 陷阱物品 |
 | 双手武器 | 魔符 | `Talismans` | 31 | 魔符物品 |
 | 副手 | 箭袋 | `Quivers` | 11 | 箭袋物品 |
+| 副手 | 塔盾 | `Tower_Shields` | 57 | 塔盾物品 |
+| 副手 | 圆盾 | `Targes` | 43 | 圆盾物品 |
 | 副手 | 轻盾 | `Bucklers` | 49 | 轻盾物品 |
+| 副手 | 纹章盾 | `Crest_Shields` | 45 | 纹章盾物品 |
 | 副手 | 法器 | `Foci` | 51 | 法器物品 |
 | 护甲 | 手套 | `Gloves` | 203 | 手套物品 |
 | 护甲 | 鞋子 | `Boots` | 191 | 鞋子物品 |
@@ -33,11 +36,8 @@
 | 护甲 | 头盔 | `Helmets` | 258 | 头盔物品 |
 | 饰品 | 项链 | `Amulets` | 24 | 项链物品 |
 | 饰品 | 戒指 | `Rings` | 27 | 戒指物品 |
-| 腰带 | 腰带 | `Belts` | 18 | 腰带物品 |
+| 饰品 | 腰带 | `Belts` | 18 | 腰带物品 |
 | 药剂 | 生命药剂 | `Life_Flasks` | 9 | 生命药剂物品 |
 | 药剂 | 魔力药剂 | `Mana_Flasks` | 10 | 魔力药剂物品 |
 | 药剂 | 咒符 | `Charms` | 13 | 咒符物品 |
 | 珠宝 | 珠宝 | `Jewels` | 9 | 珠宝物品 |
-| 副手 | 塔盾 | `Tower_Shields` | 57 | TowerShields物品 |
-| 副手 | 圆盾 | `Targes` | 43 | Targes物品 |
-| 副手 | 纹章盾 | `Crest_Shields` | 45 | CrestShields物品 |

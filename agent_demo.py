@@ -1015,6 +1015,7 @@ class ModDatabase:
             "implicit_mods": u.get("implicit_mods") or [],
             "explicit_mods": u.get("explicit_mods") or [],
             "cultivated_mods": u.get("cultivated_mods") or [],
+            "affinity_mods": u.get("affinity_mods") or [],
             "flavour_text": u.get("flavour_text", ""),
             "granted_skills": granted,
             "keywords_used": u.get("keywords_used") or [],
@@ -1328,6 +1329,7 @@ class ModDatabase:
                     (u.get("implicit_mods") or [])
                     + (u.get("explicit_mods") or [])
                     + (u.get("cultivated_mods") or [])
+                    + (u.get("affinity_mods") or [])
                 )
                 matched_types = []
                 matched_lines = []
@@ -1499,6 +1501,7 @@ class ModDatabase:
                 + (u.get("implicit_mods") or [])
                 + (u.get("explicit_mods") or [])
                 + (u.get("cultivated_mods") or [])
+                + (u.get("affinity_mods") or [])
             )
             blob = " ".join(lines).lower()
             if kws_lower and not all(kw in blob for kw in kws_lower):
@@ -2263,6 +2266,8 @@ def dispatch_tool(db: ModDatabase, name: str, args: dict) -> str:
             }
             if it.get("cultivated_mods"):
                 row["cultivated_mods"] = it["cultivated_mods"]
+            if it.get("affinity_mods"):
+                row["affinity_mods"] = it["affinity_mods"]
             if it.get("custom_tags"):
                 row["custom_tags"] = it["custom_tags"]
             compact_items.append(row)

@@ -296,7 +296,9 @@ def load_overlay() -> dict:
 
 
 def apply_overlay(gem: dict) -> dict:
-    """补齐 /cn/ 缺失的 0.4 技能中文名。"""
+    """仅当编年史 /cn/ 尚未提供中文名时，用译制表兜底补齐。"""
+    if re.search(r"[\u4e00-\u9fff]", gem.get("name") or ""):
+        return gem
     names = load_overlay().get("names") or {}
     cn = names.get(gem.get("slug", ""))
     if cn:

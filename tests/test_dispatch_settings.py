@@ -105,7 +105,7 @@ class DispatchToolTests(unittest.TestCase):
         allowed = {
             "name", "base_type", "item_class", "requirements",
             "implicit_mods", "explicit_mods", "image_web_path",
-            "cultivated_mods", "custom_tags",
+            "cultivated_mods", "affinity_mods", "custom_tags",
         }
         for row in payload["items"]:
             self.assertLessEqual(set(row), allowed, f"返回给模型的字段超出白名单: {set(row) - allowed}")

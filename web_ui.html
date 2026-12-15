@@ -820,7 +820,7 @@
           </div>
           <button class="btn btn-primary" style="height:33px" onclick="runModSearch()">查询</button>
         </div>
-        <div style="font-size:12px;color:var(--muted)" id="s-meta">输入关键词筛选 18,137 条词缀。</div>
+        <div style="font-size:12px;color:var(--muted)" id="s-meta">输入关键词筛选词缀。</div>
         <div class="results-wrap">
           <table class="results-table">
             <thead>
@@ -2119,6 +2119,10 @@ async function init() {
   };
   fillSel("s-cat", st.categories);
   fillSel("s-src", st.sources);
+  const sMeta = document.getElementById("s-meta");
+  if (sMeta && st.total_records) {
+    sMeta.textContent = `输入关键词筛选 ${st.total_records.toLocaleString()} 条词缀（${st.category_count} 分类）。`;
+  }
   fillSel("b-group", st.base_groups);
   fillSel("b-cat", st.base_categories);
   fillSel("u-tab", st.unique_tabs);
@@ -2628,6 +2632,7 @@ async function openUniqueDetail(slug) {
         ${(u.explicit_mods || []).length ? `<div class="poe-sep"></div>` + u.explicit_mods.map(m => `<div class="poe-mod">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("") : ""}
         ${u.corrupted ? `<div class="poe-corrupted">已腐化</div>` : ""}
         ${(u.cultivated_mods || []).length ? `<div class="poe-cult-box"><div class="poe-cult-title">Cultivated 变异词缀池</div>${u.cultivated_mods.map(m => `<div class="poe-cult-mod">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("")}</div>` : ""}
+        ${(u.affinity_mods || []).length ? `<div class="poe-cult-box"><div class="poe-cult-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>亲和词缀池（Affinities Mods · ${u.affinity_mods.length} 条）</span><input type="text" placeholder="筛选标签/词缀…" style="width:150px;padding:2px 6px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px" oninput="const q=this.value.trim().toLowerCase();this.closest('.poe-cult-box').querySelectorAll('.poe-aff-mod').forEach(el=>{el.style.display=!q||el.textContent.toLowerCase().includes(q)?'':'none'})" /></div><div style="max-height:360px;overflow-y:auto;margin-top:6px;text-align:left">${u.affinity_mods.map(m => `<div class="poe-cult-mod poe-aff-mod" style="padding:4px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:12px;line-height:1.45">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("")}</div></div>` : ""}
         ${u.flavour_text ? `<div class="poe-sep"></div><div class="poe-flavour">${escHtml(u.flavour_text).replace(/\n/g, "<br/>")}</div>` : ""}
         ${u.english_name ? `<div class="poe-eng">${escHtml(u.english_name)}</div>` : ""}
       </div>

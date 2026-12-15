@@ -146,7 +146,12 @@ class ToolTests(unittest.TestCase):
         keywords = ["生命", "抗性"]
         res = self.db.search_uniques(keywords=keywords, same_line_only=True, limit=50)
         for item in res["items"]:
-            lines = (item.get("implicit_mods") or []) + (item.get("explicit_mods") or [])
+            lines = (
+                (item.get("implicit_mods") or [])
+                + (item.get("explicit_mods") or [])
+                + (item.get("cultivated_mods") or [])
+                + (item.get("affinity_mods") or [])
+            )
             self.assertTrue(
                 any(all(kw in ln for kw in keywords) for ln in lines),
                 f"{item['name']} 没有单行同时命中 {keywords}",

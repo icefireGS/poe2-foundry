@@ -25,22 +25,17 @@ MD_DIR = OUT / "md"
 JSONL_PATH = OUT / "poe2_mods.jsonl"
 OVERLAY_FILE = OUT / "mods_cn_overlay.json"
 
-# 词缀总页导航里要抓取的分组（装备相关）；遗物 / 石板 / 引路石 不包含
+# 词缀总页导航里要抓取的分组（全量收录编年史所有分组）
 INCLUDE_GROUPS = {
     "单手武器", "双手武器", "饰品", "Belt", "手套", "鞋子", "护甲", "头盔",
-    "副手", "珠宝", "药剂",
+    "副手", "珠宝", "药剂", "遗物", "石板", "引路石",
 }
 GROUP_RENAME = {"Belt": "饰品", "护甲": "胸甲"}
 
 GEN_TYPE = {"1": "前缀", "2": "后缀", "3": "传奇", "5": "腐化", "6": "附魔"}
 
-# 数据源权重均为占位值(1)、无法计算概率的分类：直接不输出
-EXCLUDE_SLUGS = {
-    "Claws", "Daggers", "One_Hand_Swords", "One_Hand_Axes", "Flails",
-    "Two_Hand_Swords", "Two_Hand_Axes", "Traps", "Body_Armours_str_dex_int",
-    "Ruby", "Emerald", "Sapphire", "Diamond",
-    "Time-Lost_Ruby", "Time-Lost_Emerald", "Time-Lost_Sapphire", "Time-Lost_Diamond",
-}
+# 默认不排除任何编年史分类（全量收录）
+EXCLUDE_SLUGS = set()
 # 权重全为 0 的分类表示平权，基础词缀权重统一改为 1
 EQUAL_WEIGHT_SLUGS = {"Life_Flasks", "Mana_Flasks", "Charms"}
 
@@ -69,6 +64,7 @@ SOURCE_DESC = {
     "bonded": ("镶嵌的增幅器提供的额外命定词条；正常情况下不生效，只有在拥有命定时才会起作用；"
                "词缀名称即增幅器名称。"),
     "liquid": "珠宝使用油（液化情感）后产生的定向词条。",
+    "bloodmark": "鲜血印记词缀；权重在本来源内单独计算。",
     "destruction": RUNE_DESC, "berserking": RUNE_DESC, "marksman": RUNE_DESC,
     "decay": RUNE_DESC, "chronomancy": RUNE_DESC, "soul": RUNE_DESC,
 }
@@ -100,8 +96,8 @@ def parse_index(index_html: str):
         group = m.group(1).strip()
         if group not in INCLUDE_GROUPS:
             continue
-        for href, label in re.findall(r'<a\s+href="([^"]+)#ModifiersCalc"[^>]*>([^<]+)</a>', block):
-            slug = href.rsplit("/", 1)[-1]
+        for href, label in re.findall(r'<a\s+href="([^"]+)"[^>]*>([^<]+)</a>', block):
+            slug = href.split("#", 1)[0].rsplit("/", 1)[-1]
             cats.append((GROUP_RENAME.get(group, group), label.strip(), slug))
     return cats
 
@@ -206,6 +202,8 @@ def cmd_build():
                 if src_key in ("corrupted", "corruption_upgrade") and re.fullmatch(r"[A-Za-z0-9_]+", name):
                     code, name = name, ""
                 weight = to_int(m.get("DropChance"))
+                if not isinstance(weight, (int, float)):
+                    weight = 0
                 if slug in EQUAL_WEIGHT_SLUGS and src_key == "normal":
                     weight = 1
                 rec = OrderedDict(

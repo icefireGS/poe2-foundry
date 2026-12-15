@@ -348,6 +348,10 @@ def _write_markdown(items: list[dict]) -> None:
                 lines.append("- **Cultivated 变异词缀池**：")
                 for m in it["cultivated_mods"]:
                     lines.append(f"  - {m}")
+            if it.get("affinity_mods"):
+                lines.append(f"- **亲和词缀池（Affinities Mods · {len(it['affinity_mods'])} 条）**：")
+                for m in it["affinity_mods"]:
+                    lines.append(f"  - {m}")
             lines.append("")
         (MD_DIR / f"{tab}.md").write_text("\n".join(lines), encoding="utf-8")
 
@@ -457,12 +461,27 @@ def apply_patch(items: list[dict]) -> list[dict]:
     return items
 
 
-def cmd_build():
+def cmd_build(use_patch: bool = False):
     if not CACHE_FILE.exists():
         raise FileNotFoundError(f"请先运行 fetch：{CACHE_FILE}")
     page_html = CACHE_FILE.read_text(encoding="utf-8")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    items = apply_patch(apply_overlay(parse_all(page_html)))
+    # 保留已有明细字段（english_name / flavour_text / detailed_properties / granted_skills / keywords_used）
+    old_by_slug: dict[str, dict] = {}
+    if JSONL_PATH.exists():
+        for ln in JSONL_PATH.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                r = json.loads(ln)
+                old_by_slug[r["slug"]] = r
+    items = apply_overlay(parse_all(page_html))
+    if use_patch:
+        items = apply_patch(items)
+    for it in items:
+        old = old_by_slug.get(it["slug"])
+        if old:
+            for k in ("english_name", "flavour_text", "detailed_properties", "granted_skills", "keywords_used", "affinity_mods"):
+                if k in old and k not in it:
+                    it[k] = old[k]
 
     img_ok = _mark_images(items)
     _write_jsonl(items)
@@ -498,7 +517,7 @@ if __name__ == "__main__":
     if cmd == "fetch":
         cmd_fetch()
     elif cmd == "build":
-        cmd_build()
+        cmd_build(use_patch="--apply-patch" in sys.argv[2:])
     elif cmd == "overlay":
         cmd_overlay()
     else:

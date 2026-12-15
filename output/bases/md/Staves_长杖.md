@@ -7,7 +7,7 @@
 | 枯灰长杖 | Ashen Staff | - | - | 获得技能: 火焰弹 |
 | 冰寒长杖 | Gelid Staff | 2 | - | 获得技能: 急冻碎片 |
 | 雷霆长杖 | Voltaic Staff | 2 | - | 获得技能: 闪电 |
-| 鬼灵长杖 | Druidic Staff | 11 | - | 获得技能: Crushing Earth |
+| 德鲁伊长杖 | Druidic Staff | 11 | - | 获得技能: 撕裂大地 |
 | 耐火长杖 | Pyrophyte Staff | 16 | - | 获得技能: 日曜球 |
 | 鸣谐长杖 | Chiming Staff | 25 | - | 获得技能: 威能法印 |
 | 撕裂长杖 | Rending Staff | 33 | - | 获得技能: 裂魂术 |

@@ -15,5 +15,5 @@
 | 虔诚权杖 | Devotional Sceptre | 45 | 精魂: 100 | 获得技能: 魔侍武士 |
 | 愤怒权杖 | Wrath Sceptre | 49 | 精魂: 100 | 获得技能: 轰鸣烈焰 |
 | 芳香权杖 | Aromatic Sceptre | 54 | 精魂: 100 | 获得技能: 魔侍武士 |
-| 虔信权杖 | Chronal Sceptre | 58 | 精魂: 100 | 获得技能: Transience |
+| 时序权杖 | Chronal Sceptre | 58 | 精魂: 100 | 获得技能: 刹那 |
 | 崇圣权杖 | Hallowed Sceptre | 61 | 精魂: 100 | 获得技能: 魔侍武士 |

@@ -82,12 +82,12 @@
 | 符文师匠珠饰头冠 | Runemastered Beaded Circlet | 38 | 能量护盾: 24；符文结界: 72 | - |
 | 符文师匠破旧兜帽 | Runemastered Shabby Hood | 38 | 符文结界: 201 | - |
 | 符文师匠细枝头冠 | Runemastered Twig Circlet | 38 | 能量护盾: 48；符文结界: 36 | - |
+| 符文师匠花边兜帽 | Runemastered Lace Hood | 38 | 闪避值: 90；符文结界: 72 | - |
 | 符文师匠裹布巨盔 | Runemastered Wrapped Greathelm | 38 | 护甲: 170；符文结界: 27 | - |
 | 符文师匠覆颜面具 | Runemastered Face Mask | 38 | 闪避值: 118；能量护盾: 40；符文结界: 18 | - |
 | 符文师匠铁锻王冠 | Runemastered Iron Crown | 38 | 护甲: 72；能量护盾: 21；符文结界: 72 | - |
 | 符文师匠锈蚀巨盔 | Runemastered Rusted Greathelm | 38 | 护甲: 360；符文结界: 36 | - |
 | 符文毒蝰帽 | Runeforged Viper Cap | 38 | 闪避值: 179；符文结界: 52 | - |
-| 符文花边兜帽 | Runemastered Lace Hood | 38 | 闪避值: 90；符文结界: 72 | - |
 | 烁金头冠 | Gold Circlet | 40 | 能量护盾: 62 | - |
 | 符文师匠掩面之盔 | Runemastered Cowled Helm | 40 | 护甲: 104；闪避值: 93；符文结界: 19 | - |
 | 符文师匠猎者兜帽 | Runemastered Hunter Hood | 40 | 闪避值: 73；符文结界: 75 | - |
@@ -195,10 +195,10 @@
 | 符文执政官王冠 | Runeforged Archon Crown | 61 | 护甲: 152；能量护盾: 42；符文结界: 85 | - |
 | 符文术士冠冕 | Runeforged Magus Tiara | 61 | 能量护盾: 69；符文结界: 133 | - |
 | 符文死神之面 | Runeforged Death Mask | 61 | 闪避值: 138；能量护盾: 42；符文结界: 85 | - |
+| 符文羽饰便帽 | Runeforged Plumed Cap | 61 | 闪避值: 223；符文结界: 133 | - |
 | 符文英武之盔 | Runeforged Gallant Helm | 61 | 护甲: 152；闪避值: 138；符文结界: 85 | - |
-| 符文覆甲帽 | Runeforged Plumed Cap | 61 | 闪避值: 223；符文结界: 133 | - |
+| 羽饰便帽 | Plumed Cap | 61 | 闪避值: 279 | - |
 | 英武之盔 | Gallant Helm | 61 | 护甲: 169；闪避值: 153 | - |
-| 覆甲帽 | Plumed Cap | 61 | 闪避值: 279 | - |
 | 天冠冠冕 | Skycrown Tiara | 65 | 能量护盾: 90 | - |
 | 好战者巨盔 | Warmonger Greathelm | 65 | 护甲: 325 | - |
 | 强盗面具 | Brigand Mask | 65 | 闪避值: 163；能量护盾: 50 | - |
@@ -215,8 +215,8 @@
 | 符文师匠死神之面 | Runemastered Death Mask | 65 | 闪避值: 130；能量护盾: 40；符文结界: 70 | - |
 | 符文师匠灵骨王冠 | Runemastered Spiritbone Crown | 65 | 护甲: 116；能量护盾: 32；符文结界: 113 | 有 3 个插槽 |
 | 符文师匠皮缚兜帽 | Runemastered Leatherbound Hood | 65 | 闪避值: 266；符文结界: 28 | - |
+| 符文师匠羽饰便帽 | Runemastered Plumed Cap | 65 | 闪避值: 178；符文结界: 113 | - |
 | 符文师匠翠玉冠冕 | Runemastered Jade Tiara | 65 | 能量护盾: 45；符文结界: 141 | - |
-| 符文师匠覆甲帽 | Runemastered Plumed Cap | 65 | 闪避值: 178；符文结界: 113 | - |
 | 符文师匠远古面甲 | Runemastered Ancient Visor | 65 | 护甲: 168；闪避值: 153；符文结界: 59 | - |
 | 符文师匠阴暗王冠 | Runemastered Tenebrous Crown | 65 | 护甲: 143；能量护盾: 40；符文结界: 56 | - |
 | 符文强盗面具 | Runeforged Brigand Mask | 65 | 闪避值: 160；能量护盾: 49；符文结界: 42 | - |

@@ -142,11 +142,11 @@
 | 万用裹手 | Utility Wraps | 61 | 闪避值: 77；能量护盾: 24 | - |
 | 华贵护手 | Ornate Gauntlets | 61 | 护甲: 84；闪避值: 77 | - |
 | 华饰手套 | Adorned Gloves | 61 | 能量护盾: 43 | - |
-| 堂皇护手 | Destroyer Mitts | 61 | 护甲: 153 | - |
+| 毁灭护手 | Destroyer Mitts | 61 | 护甲: 153 | - |
 | 符文万用裹手 | Runeforged Utility Wraps | 61 | 闪避值: 70；能量护盾: 22；符文结界: 48 | - |
 | 符文华贵护手 | Runeforged Ornate Gauntlets | 61 | 护甲: 78；闪避值: 70；符文结界: 48 | - |
 | 符文华饰手套 | Runeforged Adorned Gloves | 61 | 能量护盾: 39；符文结界: 48 | - |
-| 符文堂皇护手 | Runeforged Destroyer Mitts | 61 | 护甲: 141；符文结界: 48 | - |
+| 符文毁灭护手 | Runeforged Destroyer Mitts | 61 | 护甲: 141；符文结界: 48 | - |
 | 符文纹饰袖带 | Runeforged Signet Cuffs | 61 | 护甲: 78；能量护盾: 22；符文结界: 48 | - |
 | 符文雕饰护腕 | Runeforged Engraved Bracers | 61 | 闪避值: 128；符文结界: 48 | - |
 | 纹饰袖带 | Signet Cuffs | 61 | 护甲: 84；能量护盾: 24 | - |
@@ -158,6 +158,7 @@
 | 符文冷酷手套 | Runeforged Grim Gloves | 65 | 能量护盾: 42；符文结界: 28 | - |
 | 符文师匠万用裹手 | Runemastered Utility Wraps | 65 | 闪避值: 49；能量护盾: 15；符文结界: 56 | - |
 | 符文师匠恢弘袖口 | Runemastered Grand Manchettes | 65 | 护甲: 30；闪避值: 27；能量护盾: 8；符文结界: 113 | - |
+| 符文师匠扣带裹手 | Runemastered Buckled Wraps | 65 | 闪避值: 61；能量护盾: 19；符文结界: 70 | - |
 | 符文师匠泰坦护手 | Runemastered Titan Mitts | 65 | 护甲: 114；符文结界: 49 | - |
 | 符文恢弘袖口 | Runeforged Grand Manchettes | 65 | 护甲: 15；闪避值: 14；能量护盾: 4；符文结界: 123 | - |
 | 符文战争裹手 | Runeforged War Wraps | 65 | 闪避值: 76；能量护盾: 23；符文结界: 28 | - |
@@ -165,7 +166,6 @@
 | 符文缚革袖带 | Runeforged Bound Cuffs | 65 | 护甲: 84；能量护盾: 23；符文结界: 28 | - |
 | 符文钢甲手甲 | Runeforged Steelmail Gauntlets | 65 | 护甲: 84；闪避值: 76；符文结界: 28 | - |
 | 符文骑士护手 | Runeforged Knightly Mitts | 65 | 护甲: 153；符文结界: 28 | - |
-| 符炼带扣裹手 | Runemastered Buckled Wraps | 65 | 闪避值: 61；能量护盾: 19；符文结界: 70 | - |
 | 缚革袖带 | Bound Cuffs | 65 | 护甲: 89；能量护盾: 25 | - |
 | 钢甲手甲 | Steelmail Gauntlets | 65 | 护甲: 89；闪避值: 81 | - |
 | 锁魂束带 | Tethering Bands | 65 | 护甲: 98；能量护盾: 27 | - |

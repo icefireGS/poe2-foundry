@@ -12,8 +12,8 @@
 | 电流法杖 | Galvanic Wand | 25 | - | 获得技能: 电流场 |
 | 刻薄法杖 | Acrid Wand | 33 | - | 获得技能: 降解 |
 | 供奉法杖 | Offering Wand | 38 | - | 获得技能: 赤炼魔光 |
-| 严寒法杖 | Frigid Wand | 45 | - | 获得技能: Shard of Winter |
-| 炽炎法杖 | Searing Wand | 45 | - | 获得技能: Burning Effigy |
+| 严寒法杖 | Frigid Wand | 45 | - | 获得技能: 凛冬碎片 |
+| 灼热法杖 | Searing Wand | 45 | - | 获得技能: 燃烧雕塑 |
 | 煎熬法杖 | Torture Wand | 49 | - | 获得技能: 混沌箭 |
 | 批判法杖 | Critical Wand | 54 | - | 获得技能: 混沌箭 |
 | 始源法杖 | Primordial Wand | 57 | - | 获得技能: 死亡凋零 |

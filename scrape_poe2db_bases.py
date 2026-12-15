@@ -232,7 +232,7 @@ def apply_overlay(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for it in items:
         if it["slug"] in drops or it["name"].startswith("[DNT") or it["slug"].startswith("DNT"):
             continue
-        if names.get(it["slug"]):
+        if names.get(it["slug"]) and not re.search(r"[\u4e00-\u9fff]", it.get("name") or ""):
             it["name"] = names[it["slug"]]
         out.append(it)
     return out
