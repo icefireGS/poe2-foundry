@@ -15,6 +15,7 @@ import json
 import math
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -96,6 +97,7 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
 
 _P2V_SCORER: Any = None
 _P2V_SCORER_TRIED = False
+_ROUTE_TLS = threading.local()
 
 
 def _get_p2v_scorer() -> Any:
@@ -698,7 +700,7 @@ def run_optimize_budget_purchase(
     if items and isinstance(items, list):
         target_items = [x for x in items if isinstance(x, dict) and x.get("name")]
     elif use_latest_build:
-        auto_name, auto_items = sl._extract_items_from_latest_build(db)
+        auto_name, auto_items = sl._extract_items_from_latest_build()
         if not build_name and auto_name:
             build_name = auto_name
         target_items = auto_items
@@ -729,13 +731,18 @@ def run_optimize_budget_purchase(
     }
 
     slot_bundles: list[dict[str, Any]] = []
+    slot_key_to_bundle: dict[str, dict[str, Any]] = {}
     live_queried = 0
     pareto_notes: list[str] = []
     craft_vs_buy_notes: list[str] = []
+    unlisted_notes: list[str] = []
+    rem_res_gaps = dict(res_gaps_now)
 
     for entry in work_items:
         slot = str(entry.get("slot") or "")
         _, _, wg_slot = sl._resolve_slot_info(slot)
+        # 区分左戒/右戒，但合并同部位重复条目（防止 MCKP 同时买两条腰带！）
+        slot_key = "左戒" if "左" in slot and "戒" in slot else ("右戒" if "右" in slot and "戒" in slot else (wg_slot or slot))
         worn = my_slots.get(wg_slot)
         keep_opt = _score_worn_item(worn, slot)
 
@@ -748,7 +755,7 @@ def run_optimize_budget_purchase(
             and resolved_name and resolved_name in str(worn.get("name") or "")
         )
 
-        options: list[dict[str, Any]] = [keep_opt]
+        new_opts: list[dict[str, Any]] = []
         live_info: dict[str, Any] = {"url": sl._make_direct_trade_url(base_url, league, payload), "pareto": [], "total": None, "price_source": "已拥有" if already_owned else "P2V预估"}
 
         if not already_owned:
@@ -757,17 +764,27 @@ def run_optimize_budget_purchase(
                 live_queried += 1
                 for po in live_info["pareto"]:
                     po["name"] = resolved_name
-                    options.append(po)
+                    po["price_source"] = live_info.get("price_source") or "实时市集"
+                    new_opts.append(po)
                 if len(live_info["pareto"]) >= 2:
                     p0, p1 = live_info["pareto"][0], live_info["pareto"][1]
                     pareto_notes.append(
                         f"**{resolved_name}**（在线 {live_info['total']} 条）：地板 `{p0['price_display']}` ({p0['summary']}) vs 甜点 `{p1['price_display']}` ({p1['summary']})"
                     )
+            elif str(entry.get("rarity") or "").lower() == "unique" and live_info.get("total") == 0:
+                # 国服市集实时查询明确 0 挂单（如 1.0 未收录译名 Molten Tenet）：绝不编造 45E 假价，改为提示 + 生成过渡稀有替代！
+                unlisted_notes.append(
+                    f"⚠️ **【{slot} · {resolved_name}】国服市集按此名称暂无挂单**（可能是 1.0 新增暗金尚未对齐中文译名），已跳过虚拟估价，建议在国服市集核对中文名后再查。"
+                )
+                trans = _make_transitional_rare_option(entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate)
+                if trans:
+                    trans["price_source"] = "过渡替代(原暗金无挂单)"
+                    new_opts.append(trans)
             else:
                 # 离线兜底候选
                 off_ex = sl._offline_estimate_ex(entry, budget_tier, div_rate)
                 st_off = sl._parse_mods_res_and_attrs(list(entry.get("mods") or []))
-                options.append({
+                new_opts.append({
                     "tier_tag": "📊 预估档",
                     "name": resolved_name,
                     "price_ex": off_ex,
@@ -778,15 +795,20 @@ def run_optimize_budget_purchase(
                     "mods": list(entry.get("mods") or []),
                     "summary": "；".join(matched_labels[:3]) or "离线估价",
                     "trade_url": live_info["url"],
+                    "price_source": live_info.get("price_source") or "P2V预估",
                     "is_keep": False,
                 })
 
-            # 若最便宜的非现穿候选仍超过预算 70%（典型如 19D 索伏之血 vs 300E 预算），自动加入低价稀有过渡替代选项！
-            min_buy_p = min((float(o["price_ex"]) for o in options[1:]), default=0.0)
-            if str(entry.get("rarity") or "").lower() == "unique" and min_buy_p > budget_ex * 0.65:
-                trans = _make_transitional_rare_option(entry, res_gaps_now, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate)
+            # 若最便宜的非现穿候选仍超过预算 65%（典型如 19D 索伏之血 vs 285E 预算），自动加入低价稀有过渡替代选项！
+            min_buy_p = min((float(o["price_ex"]) for o in new_opts), default=0.0)
+            if str(entry.get("rarity") or "").lower() == "unique" and min_buy_p > budget_ex * 0.65 and not any(o.get("is_transitional") for o in new_opts):
+                trans = _make_transitional_rare_option(entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate)
                 if trans:
-                    options.append(trans)
+                    trans["price_source"] = "过渡替代"
+                    new_opts.append(trans)
+                    # 动态扣减已规划的过渡补抗，避免把每件过渡装都塞满同一条抗性
+                    for rk in ("fire", "cold", "light", "chaos"):
+                        rem_res_gaps[rk] = max(0.0, rem_res_gaps[rk] - float((trans.get("res") or {}).get(rk) or 0) * 0.7)
 
             # 买成品 vs P2V 自己做装对比（针对稀有装）
             craft_ex = _estimate_p2v_craft_cost_ex(entry, div_rate)
@@ -798,17 +820,27 @@ def run_optimize_budget_purchase(
             if cookie:
                 time.sleep(0.3)
 
-        slot_bundles.append({
-            "entry": entry,
-            "slot": slot,
-            "priority": str(entry.get("priority") or "P1高优先"),
-            "rarity": str(entry.get("rarity") or "rare"),
-            "resolved_name": resolved_name,
-            "matched_labels": matched_labels,
-            "already_owned": already_owned,
-            "live_info": live_info,
-            "options": options,
-        })
+        if slot_key in slot_key_to_bundle:
+            # 同一部位合并为同一个互斥槽位组，MCKP 数学保证绝不重复购买同一部位！
+            existing = slot_key_to_bundle[slot_key]
+            existing["options"].extend(new_opts)
+            if "P0" in str(entry.get("priority") or "") and "P0" not in existing["priority"]:
+                existing["priority"] = str(entry.get("priority") or existing["priority"])
+        else:
+            bundle_obj = {
+                "entry": entry,
+                "slot": slot,
+                "slot_key": slot_key,
+                "priority": str(entry.get("priority") or "P1高优先"),
+                "rarity": str(entry.get("rarity") or "rare"),
+                "resolved_name": resolved_name,
+                "matched_labels": matched_labels,
+                "already_owned": already_owned,
+                "live_info": live_info,
+                "options": [keep_opt] + new_opts,
+            }
+            slot_bundles.append(bundle_obj)
+            slot_key_to_bundle[slot_key] = bundle_obj
 
     # 执行精确 MCKP 动态规划求解！
     chosen_idxs, spent_ex, total_u = _solve_mckp_dp(slot_bundles, budget_ex, cur_res, cur_attr, target_chaos)
@@ -854,14 +886,33 @@ def run_optimize_budget_purchase(
             "picked": picked,
             "dq": dq,
             "roi": roi,
-            "price_source": bundle["live_info"].get("price_source", ""),
+            "price_source": picked.get("price_source") or bundle["live_info"].get("price_source", ""),
             "trade_url": picked.get("trade_url") or bundle["live_info"].get("url") or "",
             "already_owned": bundle["already_owned"],
         })
 
+    # 若用户排除了主手武器（如“除了主手暗金剑外预算2D”），自动把目标构筑主手武器的修正后三维需求并入校验，防止买完防具后三维掉到拿不起主手！
+    eff_extra_reqs = dict(extra_attr_reqs or {})
+    has_weapon_in_check = any("武器" in str(e.get("slot") or "") or "主手" in str(e.get("slot") or "") for e in chosen_entries_for_check)
+    if not has_weapon_in_check and use_latest_build:
+        try:
+            _, latest_items = sl._extract_items_from_latest_build()
+            for li in latest_items:
+                sl_low = str(li.get("slot") or "").lower()
+                if any(k in sl_low for k in ("weapon 1", "weapon1", "武器", "主手")) and "swap" not in sl_low:
+                    rq_w_raw = sl._lookup_item_reqs(li, str(li.get("name") or ""), req_idx)
+                    rq_w = sl._apply_item_req_modifiers(li, str(li.get("name") or ""), rq_w_raw, req_mods)
+                    for ak, rk in (("str", "req_str"), ("dex", "req_dex"), ("int", "req_int")):
+                        rv = int(rq_w.get(rk) or 0)
+                        if rv > int(eff_extra_reqs.get(ak) or 0):
+                            eff_extra_reqs[ak] = rv
+                    break
+        except Exception:
+            pass
+
     # 用 v2 约束求解器核算“按这套预算组合买完后”的真实四抗、三维（含瓦尔/多重大师/巨人之血修正）、符文与 +5 小点方案
     _, constraints = sl._solve_build_constraints(
-        chosen_entries_for_check, my_char, req_idx, budget_tier, extra_attr_reqs=extra_attr_reqs, req_mods=req_mods
+        chosen_entries_for_check, my_char, req_idx, budget_tier, extra_attr_reqs=eff_extra_reqs or None, req_mods=req_mods
     )
 
     # 按 ROI 从高到低排购买顺序（保留现穿的排最后）
@@ -902,6 +953,12 @@ def run_optimize_budget_purchase(
         md_lines.append("### ⚒️ 买成品 vs P2V 自己做装比价提醒")
         for cn in craft_vs_buy_notes:
             md_lines.append(f"- {cn}")
+
+    if unlisted_notes:
+        md_lines.append("")
+        md_lines.append("### ⚠️ 国服市集暂未收录/无挂单条目提醒")
+        for un in unlisted_notes:
+            md_lines.append(f"- {un}")
 
     # 附加换装后满抗与属性调平总账
     if constraints.get("has_character"):
@@ -982,9 +1039,9 @@ def install_into_p2f() -> None:
             "label": "🛒 采购与预算优化专家",
             "tools": [t for t in want_tools if t in multi_agent.TOOLS_BY_NAME],
         }
-    # 同时允许 gear 专家也能调用预算优化器
-    if BUDGET_OPT_TOOL_NAME not in multi_agent.EXPERT_META["gear"]["tools"]:
-        multi_agent.EXPERT_META["gear"]["tools"].append(BUDGET_OPT_TOOL_NAME)
+    # 预算优化工具由第 5 位专职「🛒 采购与预算优化专家」独占，避免 gear 专家并发时抢调并脑补额外暗金！
+    if BUDGET_OPT_TOOL_NAME in multi_agent.EXPERT_META["gear"]["tools"]:
+        multi_agent.EXPERT_META["gear"]["tools"].remove(BUDGET_OPT_TOOL_NAME)
 
     # 3. 包装 build_expert_prompt：为第 5 专家提供完整专职 Prompt（不受 200 字硬截断限制，强制保留市集按钮！）
     if not getattr(multi_agent.build_expert_prompt, "_p2f_proc_wrapped", False):
@@ -996,13 +1053,15 @@ def install_into_p2f() -> None:
                 logic_block = f"\n\n## 用户自定义底层逻辑\n{logic}\n" if logic else ""
                 return (
                     "你是《流放之路2》（PoE2）**🛒 采购与预算优化专家**（第 5 位专职专家）。\n"
-                    "你的核心职责是在用户给定预算（如 200E / 3D / 5D）内，通过国服实时市集前 10 件真实挂单的**帕累托比价 + 多选背包（MCKP）算法**，"
+                    "你的核心职责是在用户给定预算（如 200E / 2D / 5D）内，通过国服实时市集前 10 件真实挂单的**帕累托比价 + 多选背包（MCKP）算法**，"
                     "为用户挑出性价比最高、换装后能满抗且穿得上（自动计入瓦尔神器/多重大师/巨人之血等需求修正）的最优采购组合。\n"
                     "【核心铁律】\n"
-                    "1. 凡涉及「预算内怎么买」「帮我配采购清单」「比价/性价比/造价/市集链接」，**必须优先调用 `optimize_budget_purchase`**（传入用户的 `budget` 字符串，如 `'300E'` 或 `'3D'`）；若只需全套参考价不限预算则调用 `generate_build_shopping_list`。\n"
-                    "2. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🛒 前往采购](https://...)` 链接**，严禁删改或截断 URL！\n"
-                    "3. 结合帕累托比价结果，用简明中文点出：① 哪件暗金/稀有装多花一点钱 Roll 或品质分跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 下一步攒钱最先升哪一件。\n"
-                    "4. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
+                    "1. 凡涉及「预算内怎么买」「帮我配采购清单」「比价/性价比/造价/市集链接」，**必须优先调用 `optimize_budget_purchase`**（传入用户的 `budget` 字符串，如 `'2D'` 或 `'300E'`）；若只需全套参考价不限预算则调用 `generate_build_shopping_list`。\n"
+                    "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
+                    "3. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
+                    "4. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🛒 前往采购](https://...)` 链接**，严禁删改或截断 URL！\n"
+                    "5. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱 Roll 或品质分跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 下一步攒钱最先升哪一件。\n"
+                    "6. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
                     f"{logic_block}"
                 )
             return orig_bep(expert_key, concise=concise, for_multi=for_multi)
@@ -1010,19 +1069,28 @@ def install_into_p2f() -> None:
         wrapped_bep._p2f_proc_wrapped = True  # type: ignore[attr-defined]
         multi_agent.build_expert_prompt = wrapped_bep
 
-    # 4. 包装 local_route_query：纯采购/预算/比价问题直达第 5 专家；综合 BD+采购问题并发拉入第 5 专家！
+    # 4. 包装 local_route_query & run_multi_agent：
+    #    - 自动模式：纯采购/预算问题直达第 5 专家；综合 BD+采购并发拉入第 5 专家；
+    #    - 强制多专家模式（mode='multi'）：检测到采购/清单/预算/比价关键词时自动升级为「5 专家并发协作（含🛒采购与预算优化专家）」！
+    _PROC_KWS = (
+        "购物清单", "采购清单", "采购", "市集链接", "比价", "预算", "总价", "不超过",
+        "多少钱", "造价", "怎么买", "买什么", "性价比", "划算", "省钱配装", "买哪件", "先买", "市集查价",
+    )
+
     if not getattr(multi_agent.local_route_query, "_p2f_proc_wrapped", False):
         orig_route = multi_agent.local_route_query
 
         def wrapped_route(user_messages: list) -> dict:
+            if getattr(_ROUTE_TLS, "force_five", False):
+                return {
+                    "route": "multi",
+                    "experts": ["mechanism", "skill", "gear", "passive", "procurement"],
+                    "reason": "多专家深度构筑模式（5 专家并发协作 · 含🛒采购与预算优化专家）",
+                    "tasks": {},
+                }
             q = (user_messages[-1]["content"] if user_messages else "").strip().lower()
-            proc_kws = (
-                "购物清单", "采购清单", "市集链接", "比价", "预算", "多少钱", "造价", "怎么买", "买什么",
-                "性价比", "划算", "省钱配装", "买哪件", "先买", "市集查价",
-            )
-            hit_proc = any(k in q for k in proc_kws)
+            hit_proc = any(k in q for k in _PROC_KWS)
             if hit_proc:
-                # 若仅问采购/预算/比价（不是整套机制拆解），直达单专家「🛒 采购与预算优化专家」（最快、不截断）
                 deep_bd_kws = ("机制", "天赋路线", "升华", "拆解", "技能连线", "避坑")
                 if not any(k in q for k in deep_bd_kws):
                     return {
@@ -1041,6 +1109,35 @@ def install_into_p2f() -> None:
 
         wrapped_route._p2f_proc_wrapped = True  # type: ignore[attr-defined]
         multi_agent.local_route_query = wrapped_route
+
+    if not getattr(multi_agent.run_multi_agent, "_p2f_proc_five_wrapped", False):
+        orig_rma_five = multi_agent.run_multi_agent
+
+        def wrapped_rma_five(*args, **kwargs):
+            mode_val = kwargs.get("mode", "auto")
+            user_msgs = kwargs.get("user_messages")
+            if user_msgs is None and len(args) >= 2:
+                user_msgs = args[1]
+            if mode_val == "multi" and user_msgs:
+                q_last = str(user_msgs[-1].get("content") or "").lower()
+                if any(k in q_last for k in _PROC_KWS):
+                    _ROUTE_TLS.force_five = True
+                    try:
+                        if "mode" in kwargs:
+                            kwargs["mode"] = "auto"
+                        elif len(args) >= 6:
+                            args = args[:5] + ("auto",) + args[6:]
+                        else:
+                            kwargs["mode"] = "auto"
+                        return orig_rma_five(*args, **kwargs)
+                    finally:
+                        _ROUTE_TLS.force_five = False
+            return orig_rma_five(*args, **kwargs)
+
+        wrapped_rma_five._p2f_proc_five_wrapped = True  # type: ignore[attr-defined]
+        multi_agent.run_multi_agent = wrapped_rma_five
+        if hasattr(web_ui, "run_multi_agent"):
+            web_ui.run_multi_agent = wrapped_rma_five
 
     # 5. 包装 dispatch_tool 处理 optimize_budget_purchase
     if not getattr(agent_demo.dispatch_tool, "_p2f_proc_wrapped", False):

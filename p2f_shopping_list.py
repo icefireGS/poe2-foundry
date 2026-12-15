@@ -767,28 +767,59 @@ def _load_my_character_slots() -> dict[str, dict[str, Any]]:
 
 
 def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
+    _EN_SLOT_CN = {
+        "weapon 1": "主手武器",
+        "weapon 2": "副手",
+        "helmet": "头盔",
+        "body armour": "胸甲",
+        "gloves": "手套",
+        "boots": "鞋子",
+        "amulet": "项链",
+        "ring 1": "左戒",
+        "ring 2": "右戒",
+        "belt": "腰带",
+    }
     try:
         import p2f_build_importer
         b = getattr(p2f_build_importer, "_LAST_PARSED_BUILD", None)
         if not isinstance(b, dict):
+            xml_p = P2F_ROOT / "last_pob_debug.xml"
+            if xml_p.exists():
+                b = p2f_build_importer._parse_pob_xml(xml_p.read_text(encoding="utf-8", errors="replace"), None)
+        if not isinstance(b, dict):
             return "", []
-        bname = str(b.get("title") or b.get("class") or "当前导入构筑")
+        ov = b.get("overview") or {}
+        bname = str(b.get("title") or f"{ov.get('ascendancy') or ov.get('class') or '当前导入构筑'} Lv.{ov.get('level') or ''}").strip()
         out: list[dict[str, Any]] = []
-        for it in (b.get("items") or []):
-            if not isinstance(it, dict):
+
+        # 兼容两种结构：equipped_items (dict: slot->item) 与 items (list)
+        raw_pairs: list[tuple[str, dict[str, Any]]] = []
+        eq_map = b.get("equipped_items")
+        if isinstance(eq_map, dict) and eq_map:
+            for sk, iv in eq_map.items():
+                if isinstance(iv, dict):
+                    raw_pairs.append((str(sk), iv))
+        else:
+            for iv in (b.get("items") or []):
+                if isinstance(iv, dict):
+                    raw_pairs.append((str(iv.get("slot") or ""), iv))
+
+        for slot_raw, it in raw_pairs:
+            sl_low = slot_raw.lower()
+            if any(k in sl_low for k in ("flask", "charm", "swap", "jewel socket", "药剂", "咒符")):
                 continue
-            slot = str(it.get("slot") or "")
-            if any(k in slot.lower() for k in ("flask", "charm", "药剂", "咒符")):
-                continue
+            slot_cn = _EN_SLOT_CN.get(sl_low, slot_raw or "装备")
             rar = str(it.get("rarity") or "Rare").lower()
-            nm = str(it.get("name") or it.get("base_type") or slot)
+            nm = str(it.get("name") or it.get("base_type") or slot_cn)
+            # 过滤掉符文行，保留词缀
+            mods_clean = [m for m in (it.get("mods") or []) if not str(m).startswith(("Rune:", "[符文]"))][:6]
             out.append({
-                "slot": slot or "装备",
+                "slot": slot_cn,
                 "priority": "P0核心必买" if rar == "unique" else "P1高优先",
                 "rarity": "unique" if rar == "unique" else "rare",
                 "name": nm,
                 "base_type": str(it.get("base_type") or ""),
-                "mods": (it.get("mods") or [])[:5],
+                "mods": mods_clean,
                 "note": "源自目标构筑原配",
             })
         return bname, out
