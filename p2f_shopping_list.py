@@ -837,6 +837,9 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
             if any(k in sl_low for k in ("flask", "charm", "swap", "jewel socket", "药剂", "咒符")):
                 continue
             slot_cn = _EN_SLOT_CN.get(sl_low, slot_raw or "装备")
+            if sl_low.startswith("jewel"):
+                m_jid = re.search(r"(\d+)", slot_raw)
+                slot_cn = f"珠宝(孔{m_jid.group(1)})" if m_jid else "珠宝"
             rar = str(it.get("rarity") or "Rare").lower()
             nm = str(it.get("name") or it.get("base_type") or slot_cn)
             # 过滤掉符文行，保留词缀

@@ -1145,16 +1145,21 @@ def _fetch_and_pareto_prune(
         # 若稀有装因 3~4 条词缀 AND 过严导致 0 挂单，自动放宽次要词缀重试 1 次拿真实在售挂单！
         relaxed_tag = ""
         if not ids and str(entry.get("rarity") or "rare").lower() == "rare":
-            relaxed = _relax_rare_payload_once(payload)
-            if relaxed is not None:
+            cur_payload = payload
+            for _round in range(2):
+                relaxed = _relax_rare_payload_once(cur_payload)
+                if relaxed is None:
+                    break
                 time.sleep(1.1)
                 sdata2 = _trade2_http_json(op, search_url, headers, body=relaxed, max_retries=2)
+                cur_payload = relaxed
                 if isinstance(sdata2, dict) and (sdata2.get("result") or []):
                     sdata = sdata2
                     qid = str(sdata.get("id") or "")
                     total = int(sdata.get("total") or 0)
                     ids = list(sdata.get("result") or [])[:10]
-                    relaxed_tag = "·放宽"
+                    relaxed_tag = "·放宽" if _round == 0 else "·二次放宽"
+                    break
 
         if not qid:
             return {"url": direct_url, "total": total, "listings": [], "pareto": [], "price_source": "P2V预估"}
@@ -1622,6 +1627,66 @@ def _solve_mckp_dp(
     return chosen_idxs, round(_total_spent(chosen_idxs), 1), round(max(0.0, best_u), 1)
 
 
+def _build_gem_investment_markdown(rem_ex: float, div_rate: float) -> list[str]:
+    """
+    根据导入 PoB 的技能组（辅助数 = 需要的孔数），按国服实盘工匠石/棱镜单价估算「开孔 + 打品质」投入，
+    作为独立模块显示（不占市集请求）。注意：消耗件数为估算假设（每提升一档孔数消耗 1 颗对应档工匠石），以游戏内为准。
+    """
+    xml_p = P2F_ROOT / "last_pob_debug.xml"
+    intel_p = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault\market_intelligence.json")
+    if not xml_p.exists() or not intel_p.exists():
+        return []
+    import p2f_build_importer as _bi
+    b = getattr(_bi, "_LAST_PARSED_BUILD", None)
+    if not isinstance(b, dict):
+        b = _bi._parse_pob_xml(xml_p.read_text(encoding="utf-8", errors="replace"), None)
+    groups = [g for g in (b.get("skill_groups") or []) if isinstance(g, dict)]
+    mats = (json.loads(intel_p.read_text(encoding="utf-8")).get("crafting_materials_ex") or {})
+    p_lesser = float(mats.get("低等工匠石") or 0.0)
+    p_norm = float(mats.get("工匠石") or 0.0)
+    p_greater = float(mats.get("高等工匠石") or 0.0)
+    p_perfect = float(mats.get("完美工匠石") or 0.0)
+    p_prism = float(mats.get("宝石匠的棱镜") or 0.0)
+    if not (p_lesser or p_greater or p_perfect):
+        return []
+
+    rows = []
+    for g in groups:
+        gems = [x for x in (g.get("gems") or []) if isinstance(x, dict) and x.get("enabled", True)]
+        if len(gems) < 3:
+            continue
+        supports = len(gems) - 1
+        rows.append((supports, str(gems[0].get("name") or ""), gems))
+    rows.sort(key=lambda x: -x[0])
+    rows = rows[:3]
+    if not rows:
+        return []
+
+    def _socket_cost(supports: int) -> tuple[float, str]:
+        cost = 0.0
+        steps = []
+        if supports >= 4:
+            cost += p_lesser
+            steps.append(f"低等×1 {p_lesser:g}E")
+        if supports >= 5:
+            cost += p_greater
+            steps.append(f"高等×1 {p_greater:g}E")
+        if supports >= 6:
+            cost += p_perfect
+            steps.append(f"完美×1 {p_perfect:g}E")
+        return cost, " + ".join(steps) or "无需额外开孔"
+
+    lines = ["### 💎 技能宝石开孔 / 品质投入估算（国服实盘工匠石盘口价，估算值）"]
+    lines.append(f"- 盘口：`低等工匠石 {p_lesser:g}E` / `高等工匠石 {p_greater:g}E` / `完美工匠石 {p_perfect:g}E` / `宝石匠的棱镜 {p_prism:g}E`（1 颗，打品质所需件数以游戏内为准）")
+    total = 0.0
+    for sup, main, gems in rows:
+        c, detail = _socket_cost(sup)
+        total += c
+        lines.append(f"- **{main}** 组（{sup} 个辅助）：开孔约 `{sl._fmt_price(c, div_rate)}`（{detail}）")
+    lines.append(f"- **三组合计约** `{sl._fmt_price(total, div_rate)}`；当前预算结余 `{sl._fmt_price(rem_ex, div_rate)}` → " + ("结余足够覆盖，建议预留" if rem_ex >= total else "**结余不足**，建议优先给主输出组开孔，其余后补"))
+    return lines
+
+
 def run_optimize_budget_purchase(
     db: Any,
     budget: str = "300E",
@@ -1686,10 +1751,11 @@ def run_optimize_budget_purchase(
     else:
         target_chaos = float(hf.get("target_chaos_res") or {"starter": 15.0, "mid": 35.0, "endgame": 60.0}.get(budget_tier, 35.0))
 
-    # 优先保证 10 个核心穿戴部位（武器/防具/首饰）全部入选，避免珠宝挤掉头盔/胸甲等必换防具！
+    # 优先保证 10 个核心穿戴部位（武器/防具/首饰）全部入选，珠宝槽最多放开 5 个（部分流派如多珠宝/天赋孔流需要），总计最多 15 格
     core_gear = [x for x in target_items if "珠宝" not in str(x.get("slot") or "") and "jewel" not in str(x.get("slot") or "").lower()]
     jewel_gear = [x for x in target_items if x not in core_gear]
-    work_items = (core_gear + jewel_gear)[:10]
+    MAX_JEWEL_SLOTS = 5
+    work_items = core_gear[:10] + jewel_gear[:MAX_JEWEL_SLOTS]
     res_gaps_now = {
         "fire": max(0.0, 75.0 - cur_res["fire"]),
         "cold": max(0.0, 75.0 - cur_res["cold"]),
@@ -1708,9 +1774,13 @@ def run_optimize_budget_purchase(
     for entry in work_items:
         slot = str(entry.get("slot") or "")
         _, _, wg_slot = sl._resolve_slot_info(slot)
-        # 区分左戒/右戒，但合并同部位重复条目（防止 MCKP 同时买两条腰带！）
-        slot_key = "左戒" if "左" in slot and "戒" in slot else ("右戒" if "右" in slot and "戒" in slot else (wg_slot or slot))
-        worn = my_slots.get(wg_slot)
+        is_jewel_entry = ("珠宝" in slot) or ("jewel" in slot.lower())
+        # 区分左戒/右戒；每颗珠宝各占独立槽位（不互斥合并）；其余同部位重复条目合并（防止 MCKP 同时买两条腰带！）
+        if is_jewel_entry:
+            slot_key = f"珠宝::{slot}::{entry.get('name')}"
+        else:
+            slot_key = "左戒" if "左" in slot and "戒" in slot else ("右戒" if "右" in slot and "戒" in slot else (wg_slot or slot))
+        worn = None if is_jewel_entry else my_slots.get(wg_slot)
         keep_opt = _score_worn_item(worn, slot, offense_profile=offense_profile)
 
         payload, resolved_name, matched_labels = sl._build_trade2_query(
@@ -1996,6 +2066,15 @@ def run_optimize_budget_purchase(
         if ch_eval["recommendations"]:
             ch_parts.append("建议：" + "；".join(ch_eval["recommendations"][:2]))
         md_lines.append("- **🧿 护符/咒符生存端评估**：" + " ｜ ".join(ch_parts))
+
+    # 💎 技能宝石开孔/打品质投入估算（价格取自国服 poecurrency.top 实盘缓存，0 市集请求）
+    try:
+        gem_md = _build_gem_investment_markdown(rem_ex, div_rate)
+        if gem_md:
+            md_lines.append("")
+            md_lines.extend(gem_md)
+    except Exception:
+        pass
 
     if next_upgrades:
         next_upgrades.sort(key=lambda x: x[0], reverse=True)
