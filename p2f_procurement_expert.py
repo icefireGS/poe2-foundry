@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -1031,6 +1032,63 @@ def _score_live_listing(
     }
 
 
+def _trade2_http_json(
+    op: Any,
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any] | None = None,
+    max_retries: int = 2,
+) -> dict[str, Any] | None:
+    """带自动 HTTP 429 Retry-After 退避重试的国服 Trade2 请求器，防止多部位连查触限速退回预估档。"""
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    method = "POST" if data is not None else "GET"
+    for attempt in range(max_retries + 1):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with op.open(req, timeout=14) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if raw.lstrip().startswith("<"):
+                    return None
+                return json.loads(raw)
+        except urllib.error.HTTPError as he:
+            if he.code == 429 and attempt < max_retries:
+                ra = he.headers.get("Retry-After") if he.headers else None
+                try:
+                    wait_s = min(10.0, max(2.5, float(ra) + 0.5)) if ra else (3.5 * (attempt + 1))
+                except Exception:
+                    wait_s = 3.5 * (attempt + 1)
+                time.sleep(wait_s)
+                continue
+            return None
+        except Exception:
+            if attempt < max_retries:
+                time.sleep(1.2)
+                continue
+            return None
+    return None
+
+
+def _relax_rare_payload_once(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """当稀有装严格多词缀 AND 查询返回 0 条挂单时，自动去掉最后 1 条次要词缀并放宽 20% 门槛重试一次。"""
+    try:
+        p2 = json.loads(json.dumps(payload))
+        stats_arr = ((p2.get("query") or {}).get("stats") or [])
+        if not stats_arr:
+            return None
+        flts = stats_arr[0].get("filters") or []
+        if len(flts) < 2:
+            return None
+        flts = flts[:-1]
+        for f in flts:
+            val = f.get("value")
+            if isinstance(val, dict) and isinstance(val.get("min"), (int, float)) and float(val["min"]) > 2:
+                val["min"] = round(float(val["min"]) * 0.80, 1)
+        stats_arr[0]["filters"] = flts
+        return p2
+    except Exception:
+        return None
+
+
 def _fetch_and_pareto_prune(
     payload: dict[str, Any],
     entry: dict[str, Any],
@@ -1044,7 +1102,7 @@ def _fetch_and_pareto_prune(
     char_lvl: int = 0,
     enforce_wearable_now: bool = True,
 ) -> dict[str, Any]:
-    """拉取国服前 10 条真实挂单，执行防钓鱼过滤 + 等级可穿筛选 + 帕累托前沿剪枝，提炼 地板 / 甜点性价比 / 高Roll 档位。"""
+    """拉取国服前 10 条真实挂单，执行 429 自动退避 + 0挂单自动放宽重试 + 防钓鱼过滤 + 等级可穿筛选 + 帕累托前沿剪枝。"""
     direct_url = sl._make_direct_trade_url(base_url, league, payload)
     if not cookie or "在这里填入" in cookie:
         return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V离线预估"}
@@ -1059,34 +1117,38 @@ def _fetch_and_pareto_prune(
         "Cookie": cookie,
     }
     try:
-        req = urllib.request.Request(
-            f"{base_url}/api/trade2/search/poe2/{league_esc}",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with op.open(req, timeout=14) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            if raw.lstrip().startswith("<"):
-                return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V预估"}
-            sdata = json.loads(raw)
+        search_url = f"{base_url}/api/trade2/search/poe2/{league_esc}"
+        sdata = _trade2_http_json(op, search_url, headers, body=payload, max_retries=2)
+        if not isinstance(sdata, dict):
+            return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V预估"}
         qid = str(sdata.get("id") or "")
         total = int(sdata.get("total") or 0)
         ids = list(sdata.get("result") or [])[:10]
+
+        # 若稀有装因 3~4 条词缀 AND 过严导致 0 挂单，自动放宽次要词缀重试 1 次拿真实在售挂单！
+        relaxed_tag = ""
+        if not ids and str(entry.get("rarity") or "rare").lower() == "rare":
+            relaxed = _relax_rare_payload_once(payload)
+            if relaxed is not None:
+                time.sleep(1.1)
+                sdata2 = _trade2_http_json(op, search_url, headers, body=relaxed, max_retries=2)
+                if isinstance(sdata2, dict) and (sdata2.get("result") or []):
+                    sdata = sdata2
+                    qid = str(sdata.get("id") or "")
+                    total = int(sdata.get("total") or 0)
+                    ids = list(sdata.get("result") or [])[:10]
+                    relaxed_tag = "·放宽"
+
         if not qid:
             return {"url": direct_url, "total": total, "listings": [], "pareto": [], "price_source": "P2V预估"}
         short_url = f"{base_url}/trade2/search/poe2/{league_esc}/{qid}"
         if not ids:
             return {"url": short_url, "total": total, "listings": [], "pareto": [], "price_source": "实时市集(暂无挂单)"}
 
-        time.sleep(0.95)
-        f_req = urllib.request.Request(
-            f"{base_url}/api/trade2/fetch/{','.join(ids)}?query={qid}&realm=poe2",
-            headers=headers,
-            method="GET",
-        )
-        with op.open(f_req, timeout=14) as fr:
-            fdata = json.loads(fr.read().decode("utf-8", errors="replace"))
+        time.sleep(1.05)
+        fdata = _trade2_http_json(op, f"{base_url}/api/trade2/fetch/{','.join(ids)}?query={qid}&realm=poe2", headers, body=None, max_retries=2)
+        if not isinstance(fdata, dict):
+            return {"url": short_url, "total": total, "listings": [], "pareto": [], "price_source": "P2V预估"}
 
         rates = rates or {"exalted": 1.0, "divine": div_rate, "chaos": 2.0, "vaal": 1.5, "annul": 15.0}
         scored: list[dict[str, Any]] = []
@@ -1144,7 +1206,7 @@ def _fetch_and_pareto_prune(
             "listings": valid,
             "pareto": picks,
             "p25_ex": p25_price,
-            "price_source": f"实时市集({total}条)",
+            "price_source": f"实时市集({total}条{relaxed_tag})",
         }
     except Exception:
         return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V预估"}
@@ -1242,6 +1304,10 @@ def _make_transitional_rare_option(
     use_lvl_cap: int,
     div_rate: float,
     offense_profile: dict[str, Any] | None = None,
+    cookie: str = "",
+    rates: dict[str, float] | None = None,
+    req_mods: dict[str, Any] | None = None,
+    char_lvl: int = 0,
 ) -> dict[str, Any] | None:
     """当某件 P0/P1 高价暗金（如 19D 索伏之血）超出预算时，按槽位分工生成高性价比过渡稀有替代件（进攻槽优先带伤害词缀，防御槽优先血抗）！"""
     slot = str(entry.get("slot") or "")
@@ -1295,6 +1361,23 @@ def _make_transitional_rare_option(
     }
     payload, _, labels = sl._build_trade2_query(trans_entry, "starter", db, smap, items_idx, max_req_level=use_lvl_cap)
     url = sl._make_direct_trade_url(base_url, league, payload)
+
+    # 若已登录国服市集，直接对过渡稀有替代件也拉实盘挂单与真实价格（不再写死 25E 预估！）
+    if cookie and "在这里填入" not in cookie:
+        time.sleep(1.1)
+        t_live = _fetch_and_pareto_prune(
+            payload, trans_entry, base_url, league, cookie, div_rate,
+            rates=rates, offense_profile=prof, req_mods=req_mods, char_lvl=char_lvl, enforce_wearable_now=(use_lvl_cap > 0),
+        )
+        if t_live.get("pareto"):
+            best_t = dict(t_live["pareto"][min(1, len(t_live["pareto"]) - 1)])
+            best_t["tier_tag"] = "🔄 实盘过渡替代"
+            best_t["name"] = f"过渡稀有{slot}（替代高价 {entry.get('name')}）"
+            best_t["price_source"] = t_live.get("price_source") or "实时市集"
+            best_t["is_keep"] = False
+            best_t["is_transitional"] = True
+            return best_t
+
     st = sl._parse_mods_res_and_attrs(mods)
     off_s, _ = _parse_offense_mods(mods, prof)
     def_s = round(min(70.0, 20.0 + (st["fire"] + st["cold"] + st["light"]) * 0.35), 1)
@@ -1611,10 +1694,10 @@ def run_optimize_budget_purchase(
                 )
                 trans = _make_transitional_rare_option(
                     entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
-                    offense_profile=offense_profile,
+                    offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl,
                 )
                 if trans:
-                    trans["price_source"] = "过渡替代(原暗金无挂单)"
+                    trans["price_source"] = trans.get("price_source") or "过渡替代(原暗金无挂单)"
                     new_opts.append(trans)
             else:
                 # 离线兜底候选
@@ -1648,10 +1731,10 @@ def run_optimize_budget_purchase(
             if str(entry.get("rarity") or "").lower() == "unique" and min_buy_p > budget_ex * 0.65 and not any(o.get("is_transitional") for o in new_opts):
                 trans = _make_transitional_rare_option(
                     entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
-                    offense_profile=offense_profile,
+                    offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl,
                 )
                 if trans:
-                    trans["price_source"] = "过渡替代"
+                    trans["price_source"] = trans.get("price_source") or "过渡替代"
                     new_opts.append(trans)
                     # 动态扣减已规划的过渡补抗，避免把每件过渡装都塞满同一条抗性
                     for rk in ("fire", "cold", "light", "chaos"):
@@ -1665,7 +1748,7 @@ def run_optimize_budget_purchase(
                 )
 
             if cookie:
-                time.sleep(0.3)
+                time.sleep(1.15)
 
         if slot_key in slot_key_to_bundle:
             # 同一部位合并为同一个互斥槽位组，MCKP 数学保证绝不重复购买同一部位！
