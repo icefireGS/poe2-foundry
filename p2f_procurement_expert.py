@@ -1779,6 +1779,15 @@ def _solve_mckp_dp(
             # 仅保留 PoB2 面板未直接体现的硬约束项（核心机制暗金启动奖励、满抗缺口补齐、移速/咒符位功能、穿戴门槛、腐化缺孔惩罚）
             return round(pob_obj + core_bonus + d_res_score * 0.65 + func_bonus * 0.70 - wear_pen - corr_sk_pen, 3)
 
+        # 常规技能宝石（<20级）默认玩家可自备/掉落，大幅降低购买权重；仅 Lv20+（如 20/21 级）才按正常权重竞标！
+        is_gem_b = (str(bundle.get("rarity") or "").lower() == "gem") or ("技能宝石" in str(bundle.get("slot") or ""))
+        if is_gem_b:
+            _g_blob = f"{bundle.get('resolved_name', '')} {cand.get('name', '')} {bundle.get('entry', {}).get('note', '')}"
+            _m_glv = re.search(r"(?:lv|level|等级)\s*\.?\s*(\d+)|(\d+)\s*级", _g_blob, re.I)
+            _gem_lv = int(_m_glv.group(1) or _m_glv.group(2) or 0) if _m_glv else int((bundle.get("entry") or {}).get("level") or 0)
+            if _gem_lv < 20:
+                return round(max(0.0, 2.0 - wear_pen), 3)
+
         # 未进 PoB2 实算的候选（如随机词缀暗金珠宝泉井之心、或无 PoB XML 兜底）：严格对齐到 PoB2 对数分同等量纲，绝不允许虚高反超实算装备！
         if is_rand_uniq:
             # 随机词缀暗金珠宝（如泉井之心）在未核对具体词条前，仅给保守后期精修分，防止吞掉前期核心装预算
@@ -3123,8 +3132,16 @@ def run_optimize_budget_purchase(
         pk = r["picked"]
         status = "✅ 已拥有" if r["already_owned"] else "🛡️ 暂留现穿(省预算)"
         md_lines.append(
-            f"| 暂缓 | {r['slot']} | {pk['summary']} | 现穿 | {status} | 0 | 0 E | [🛒 查看市集]({r['trade_url']}) |"
+            f"| 保留 | {r['slot']} | {pk['summary']} | 现穿 | {status} | 0 | 0 E | [🛒 查看市集]({r['trade_url']}) |"
         )
+
+    if keep_rows:
+        md_lines.append("")
+        md_lines.append(f"### 🛡️ 本次保留现穿 / 暂缓购买部位（共 {len(keep_rows)} 项，0 E）")
+        for r in keep_rows:
+            pk = r["picked"]
+            why = "已拥有同款暗金，当前预算下暂无更优升级档" if r["already_owned"] else "现穿已够用或留预算给更高 PoB 收益部位"
+            md_lines.append(f"- **{r['slot']}**：{pk['summary']}（{why}）")
 
     if pob_global_eval.get("ok"):
         rune_tag = f" + {pob_global_eval['rune_cnt_total']} 颗符文/灵核重算" if pob_global_eval.get("rune_cnt_total") else ""
@@ -3457,7 +3474,7 @@ def install_into_p2f() -> None:
                 f"{weight_md}\n\n"
                 f"【阶段 1 机制与装备核心事实摘录】\n{mech_brief}\n{gear_brief}\n\n"
                 f"请你立刻调用 `optimize_budget_purchase`（严格遵守用户预算与排除条件，工具会自动加载阶段 2 刚落盘的最新权重蓝图），"
-                f"并原样保留完整市集采购表格与 `[🛒 前往采购]` 链接！"
+                f"并原样保留完整市集采购表格（含**保留现穿 / 暂缓**部位与汇总清单）和全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接！"
             )
             proc_msgs = user_messages[:-1] + [{"role": "user", "content": proc_prompt}]
             proc_res = multi_agent.run_expert(

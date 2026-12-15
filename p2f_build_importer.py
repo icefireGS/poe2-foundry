@@ -2357,8 +2357,25 @@ def run_plan_passive_tree_for_budget(
     add_notables = [nodes[i].get("n") for i in to_add if nodes[i].get("t") in ("核心天赋", "基石天赋")]
     kept_notables = [nodes[i].get("n") for i in kept if nodes[i].get("t") in ("核心天赋", "基石天赋")]
 
-    # 9. 落盘并推送到前端天赋树视图（✨ AI 现阶段方案）
+    # 9. 落盘并推送到前端天赋树视图（✨ AI 现阶段方案）— 同步补齐全部 +5 能力小点的力量/敏捷/智慧分配，杜绝出现「任何能力值」
     all_plan_ids = sorted(planned_main_no_start) + sorted(alloc_asc - ({start_asc} if start_asc else set()))
+    _pob_am: dict[str, str] = {}
+    _dbg_xml_p = base_dir / "last_pob_debug.xml"
+    if _dbg_xml_p.exists():
+        try:
+            _pob_am = _extract_pob_attr_choices_from_xml(_dbg_xml_p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pass
+    _mine_am: dict[str, str] = {}
+    _mc_p = base_dir / "my_cn_character.json"
+    if _mc_p.exists():
+        try:
+            _mc_j = json.loads(_mc_p.read_text(encoding="utf-8"))
+            _mine_am = dict(((_mc_j.get("passive_tree") or {}).get("attr_choices")) or {})
+        except Exception:
+            pass
+    plan_attr_choices = _fill_attr_choices_for_plan(all_plan_ids, nodes, _pob_am, _mine_am)
+
     spent_main_final = len(planned_main_no_start)
     spent_asc_final = _real_asc_cost(alloc_asc)
     label = (plan_title or "").strip() or f"AI现阶段方案 ({chosen_asc or chosen_cls} · {spent_main_final}/{budget_points}点)"
@@ -2368,6 +2385,7 @@ def run_plan_passive_tree_for_budget(
         "ascendancy": chosen_asc,
         "node_ids": all_plan_ids,
         "asc_choices": _extract_asc_choices(all_plan_ids),
+        "attr_choices": plan_attr_choices,
         "budget_points": budget_points,
         "spent_main": spent_main_final,
         "spent_asc": spent_asc_final,
@@ -2410,6 +2428,56 @@ def run_plan_passive_tree_for_budget(
         } if my_main_ids else None,
         "notice": f"已按严格预算 {spent_main_final}/{budget_points} 点生成连通方案（升华 {spent_asc_final}/{asc_budget} 点），并已自动同步绘制到右侧天赋树画布！",
     }
+
+
+def _fill_attr_choices_for_plan(
+    node_ids: list[str],
+    nodes_map: dict[str, Any],
+    pob_attr_map: dict[str, str],
+    mine_attr_map: dict[str, str],
+) -> dict[str, str]:
+    """为天赋方案中所有 +5 任意能力小点补齐具体属性(str/dex/int)：优先继承目标 PoB > 国服角色 > 按目标 BD 比例补齐，确保 0 残留「任何能力值」。"""
+    out: dict[str, str] = {}
+    cnt = {"str": 0, "dex": 0, "int": 0}
+    for v in (pob_attr_map or mine_attr_map or {}).values():
+        if v in cnt:
+            cnt[v] += 1
+    tot = sum(cnt.values())
+    # 目标比例（若无参考则默认 50% str / 35% dex / 15% int）
+    ratios = (
+        {k: cnt[k] / tot for k in cnt}
+        if tot > 0
+        else {"str": 0.50, "dex": 0.35, "int": 0.15}
+    )
+    assigned_cnt = {"str": 0, "dex": 0, "int": 0}
+    unassigned: list[str] = []
+
+    for raw_id in node_ids:
+        nid = str(raw_id)
+        if nid in pob_attr_map:
+            ak = pob_attr_map[nid]
+            out[nid] = ak
+            if ak in assigned_cnt:
+                assigned_cnt[ak] += 1
+            continue
+        if nid in mine_attr_map:
+            ak = mine_attr_map[nid]
+            out[nid] = ak
+            if ak in assigned_cnt:
+                assigned_cnt[ak] += 1
+            continue
+        nd = nodes_map.get(nid) if isinstance(nodes_map, dict) else None
+        if isinstance(nd, dict):
+            s_list = nd.get("s") or nd.get("stats") or []
+            if any("任何能力值" in str(x) or "任意能力" in str(x) or ("any" in str(x).lower() and "attribute" in str(x).lower()) for x in s_list):
+                unassigned.append(nid)
+
+    for nid in unassigned:
+        cur_tot = sum(assigned_cnt.values()) + 1
+        best_ak = max(("str", "dex", "int"), key=lambda k: ratios[k] * cur_tot - assigned_cnt[k])
+        out[nid] = best_ak
+        assigned_cnt[best_ak] += 1
+    return out
 
 
 def _extract_pob_attr_choices_from_xml(xml_text: str) -> dict[str, str]:
@@ -2515,14 +2583,10 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
         target["attr_choices"] = {k: v for k, v in pob_attr_map.items() if k in t_ids}
     if ai_plan is not None and ai_plan.get("node_ids"):
         a_ids = [str(x) for x in (ai_plan.get("node_ids") or [])]
-        merged_a = dict(ai_plan.get("attr_choices") or {})
-        for nid in a_ids:
-            if nid in merged_a:
-                continue
-            if nid in pob_attr_map:
-                merged_a[nid] = pob_attr_map[nid]
-            elif nid in mine_attr_map:
-                merged_a[nid] = mine_attr_map[nid]
+        g_nodes = (_load_local_passive_graph() or {}).get("nodes") or {}
+        filled = _fill_attr_choices_for_plan(a_ids, g_nodes, pob_attr_map, mine_attr_map)
+        merged_a = dict(filled)
+        merged_a.update({k: v for k, v in (ai_plan.get("attr_choices") or {}).items() if v in ("str", "dex", "int")})
         if merged_a:
             ai_plan["attr_choices"] = merged_a
 
