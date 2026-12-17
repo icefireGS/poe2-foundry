@@ -7,8 +7,8 @@ from collections import defaultdict
 from pathlib import Path
 
 import p2f_weapon_sets as ws
+import p2f_swap_roles as roles
 import p2f_purchase_preferences as prefs
-from p2f_purchase_goals import utility
 import p2f_global_needs as needs
 import p2f_weapon_market as weapons
 
@@ -71,6 +71,13 @@ def jewel_slot(slot):
     return "珠宝" in slot or "jewel" in slot.lower()
 
 
+def option_score(s, bundle, option, goal):
+    entry = bundle.get("entry", {})
+    if entry.get("swap_role"):
+        return roles.score(entry["swap_role"], option, s)
+    return weapons.score(option, entry.get("weapon"), goal)
+
+
 def solve(s, rescue=False, allow_shortfall=False):
     """None means proven infeasible. Never treat a timeout as proof of infeasibility."""
     model = lp.LpProblem("purchase", lp.LpMinimize)
@@ -87,6 +94,7 @@ def solve(s, rescue=False, allow_shortfall=False):
     holes, swaps = [], {}
     for i, b in enumerate(s["bundles"]):
         old = b["lock"]
+        role = b.get("entry", {}).get("swap_role")
         available = {}
         for key, o in b["options"].items():
             if b["slot"] == "项链" and "oil_amulets" in s and key not in s["oil_amulets"]:
@@ -106,9 +114,11 @@ def solve(s, rescue=False, allow_shortfall=False):
                 continue
             matched = [j for j, row in enumerate(preferences)
                        if prefs.applies(row, b["slot"]) and prefs.matches(row, o)]
+            if role and key and key != old and not roles.eligible(role, o):
+                continue
             # Spare weapons have no demonstrated contribution to active-set DPS.
             if (b["slot"] in ws.SWAPS and key and key != old and not b["required"]
-                    and not spec and not matched):
+                    and not role and not spec and not matched):
                 continue
             x = lp.LpVariable(f"x{i}_{len(available)}", cat="Binary")
             for j in matched:
@@ -127,9 +137,7 @@ def solve(s, rescue=False, allow_shortfall=False):
                 stats[old_rune["stat"]] -= old_rune["amount"] * y
             for k, amount in o["delta"].items():
                 stats[k] += amount * x
-            score = utility(o, goal)
-            if spec:
-                score = weapons.score(o, spec, goal)
+            score = option_score(s, b, o, goal)
             scores.append(round(score * 10) * x)
             if goal in ("offense", "defense") and key and b["slot"] not in ws.SWAPS:
                 worn = b["options"][""]
@@ -306,7 +314,7 @@ def solve(s, rescue=False, allow_shortfall=False):
     if goal == "value":
         # Fractional optimization over incremental score and new spending (1 E regularizer).
         baseline = sum(
-            round(weapons.score(b["options"][b["lock"] or ""], b.get("entry", {}).get("weapon"), goal) * 10)
+            round(option_score(s, b, b["options"][b["lock"] or ""], goal) * 10)
             for b in s["bundles"]
         )
         baseline += 250 * sum(min(row["count"], row["matched"]) for row in prefs.progress(

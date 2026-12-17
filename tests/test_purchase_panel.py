@@ -431,6 +431,55 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(v["empty"], slots)
         self.assertEqual(v["rows"], [])
 
+    def test_expert_function_search_and_strict_leech(self):
+        slot = "武器组2主手"
+        panel.action({"action": "scope", "slots": [slot]})
+        def sword(key, price, mod, base="珍奇之刃", phys=55, quality=90):
+            return dict(gear(key, price, quality=quality), live_base_type=base, weapon={"pdps": phys}, mods=[mod])
+        life = "物理伤害的 6% 转化为生命偷取"
+        pool = [sword("击回", 1, "每击中一名敌人获得 5 点生命"),
+                sword("吸魔", 1, "物理伤害的 6% 转化为魔力偷取"),
+                sword("错误底材", 1, life, "金色之刃"), sword("无物理", 1, life, phys=0),
+                sword("贵", 25, life), sword("便宜", 2, life, "军用长刀", quality=2)]
+        self.fetch.return_value = {"total": len(pool), "listings": pool, "price_source": "实时市集"}
+        with (
+            patch.object(panel, "ENABLED", True),
+            patch.object(panel.sl, "_load_my_character_full", return_value=self.char),
+            patch.object(panel.sl, "_load_intel_economy", return_value={}),
+            patch.object(panel.pe.wa, "get_or_build_weight_profile", return_value={}),
+            patch.object(panel.pe, "_apply_pob2_batch_eval_to_bundles"),
+        ):
+            result = panel.pe.run_optimize_budget_purchase(
+                None, "30E", items=[dict(slot=slot, name="剑")],
+                swap_roles=[dict(slot=slot, base="Treasured Blade", skill="招架",
+                                 must=["物理生命偷取"], prefer=["攻速"])])
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(self.fetch.call_args_list), 2)
+        for call in self.fetch.call_args_list:
+            q = call.args[0]["query"]
+            self.assertEqual(q["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.onesword")
+            self.assertIn("explicit.stat_55876295", str(q["stats"]))
+        v = panel.view(panel.read())
+        self.assertEqual(v["rows"][0]["name"], "便宜")
+        self.assertIn("物理生命偷取", v["rows"][0]["function"])
+        self.assertEqual(self.do("miss")["rows"], [])
+
+    def test_parry_inference_needs_the_target_skill_source(self):
+        entry = dict(slot="武器组2主手", rarity="rare", base_type="Treasured Blade",
+                     mods=["Grants 5 Life per Enemy Hit", "Leeches 5.39% of Physical Damage as Mana"])
+        xml = """<Build><Items><Item id="1">Rarity: RARE
+Name
+Treasured Blade</Item><Slot name="Weapon 1 Swap" itemId="1"/></Items>
+<Skills><Skill slot="Weapon 1 Swap" source="Default Attack" set2="true">
+<Gem nameSpec="Parry"/></Skill></Skills></Build>"""
+        role = panel.roles.infer(entry, xml)
+        self.assertEqual(role["prefer"], ["击中回血", "物理魔力偷取"])
+        self.assertIsNone(panel.roles.infer(entry, xml.replace("true", "false")))
+        self.assertIsNone(panel.roles.infer(entry, xml.replace("Parry", "Other")))
+        self.assertIsNone(panel.roles.infer(entry, xml.replace("Treasured Blade", "Other")))
+        with self.assertRaises(ValueError):
+            panel.roles.validate([dict(slot=entry["slot"], base="金色之刃", skill="招架")])
+
     def test_locked_local_repair_and_undo(self):
         s = self.start(
             bundle("左戒", gear("a", 15, 20, 70), gear("b", 12)),

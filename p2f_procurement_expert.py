@@ -13,6 +13,7 @@ from __future__ import annotations
 import p2f_weapon_sets as ws
 import p2f_purchase_goals as goals
 import p2f_weapon_market as weapons
+import p2f_swap_roles as roles
 import p2f_global_needs as needs
 
 import concurrent.futures
@@ -82,6 +83,7 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
                 "optimization_goal": goals.GOAL_PARAM,
                 "expert_goal": goals.EXPERT_PARAM,
                 "global_requirements": needs.PARAM,
+                "swap_roles": roles.PARAM,
                 "focus_slots": {"type":"array","items":{"type":"string"},"description":"专家根据技能机制和预算推荐参与比价的部位子集，名称同 buy_slots。其余优先保留或留空，不得扩大用户范围。"},
                 "required_slots": {"type":"array","items":{"type":"string"},"description":"只有用户明确要求必须更换，或现穿无法实现关键机制且必须新买的部位才填。勾选、目标暗金和推荐都不等于必买。"},
                 "buy_slots": {"type":"array","items":{"type":"string"},"description":"仅在用户明确只购买指定部位时填写。可选主手武器、副手、武器组2主手、武器组2副手、武器组3主手、武器组3副手、头盔、胸甲、手套、鞋子、项链、左戒、右戒、腰带、珠宝。"},
@@ -3489,13 +3491,14 @@ def run_optimize_budget_purchase(
     global_requirements=None,
     focus_slots=None,
     required_slots=None,
+    swap_roles=None,
 ) -> dict[str, Any]:
     """执行帕累托实盘比价 + MCKP 多选背包预算优化 + 满抗/升华修正属性联合校验，产出可直接采购清单。"""
     import sys
     panel = sys.modules.get("p2f_purchase_panel")
     interactive = bool(panel and panel.ENABLED)
     floors=needs.validate(global_requirements if global_requirements is not None else {})
-    if not interactive and (floors or optimization_goal in ("cost","value")):
+    if not interactive and (swap_roles or floors or optimization_goal in ("cost","value")):
         return {"ok":False,"error":"整套需求与成本优化请通过 P2F 交互采购面板执行。"}
     if optimization_goal is not None:
         goals.validate_goal(optimization_goal)
@@ -3515,8 +3518,11 @@ def run_optimize_budget_purchase(
         try:
             focus = panel.validate_scope(focus_slots) if focus_slots is not None else None
             required = panel.validate_scope(required_slots or [])
+            functions = roles.validate(swap_roles if swap_roles is not None else [])
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        if selected and any(slot not in selected for slot in functions):
+            return {"ok": False, "error": "功能武器超出用户允许的采购范围。"}
         if selected and any(slot not in selected for slot in required):
             return {"ok": False, "error":"必买部位超出用户允许范围，请重新核对。"}
     vcfg = sl._load_vault_config()
@@ -3541,6 +3547,9 @@ def run_optimize_budget_purchase(
             build_name = auto_name
         target_items = auto_items
 
+    if interactive and not target_items and functions:
+        target_items = [dict(slot=k, name=v["base"], base_type=v["base"], rarity="rare", mods=[])
+                        for k, v in functions.items()]
     if not target_items and interactive and selected and "珠宝" not in selected:
         target_items = [{"slot": k, "name": k} for k in selected]
     if not target_items and not (interactive and "珠宝" in selected):
@@ -3648,7 +3657,14 @@ def run_optimize_budget_purchase(
 
     if interactive:
         original_targets = {panel.slot_of(t) for t in work_items if t.get("name") != panel.slot_of(t)}
+        for slot, role in functions.items():
+            if not any(panel.slot_of(item) == slot for item in work_items):
+                work_items.append(dict(slot=slot, name=role["base"], base_type=role["base"],
+                                       rarity="rare", is_weapon_swap=True, mods=[]))
+        original_targets.update(functions)
         work_items = panel.restrict(work_items, my_char, selected)
+        target_xml = panel.ROOT / "last_pob_debug.xml"
+        xml = target_xml.read_text(encoding="utf8") if target_xml.exists() else ""
         if any(k != "珠宝" and not any(panel.slot_of(t) == k for t in work_items) for k in required):
             return {"ok":False,"error":"必买部位缺少采购目标，请指定目标装备。"}
         has_target_jewels = any(panel.jewel_slot(str(x.get("slot"))) for x in work_items)
@@ -3667,6 +3683,10 @@ def run_optimize_budget_purchase(
 
     for entry in work_items:
         pool = []
+        # Internal role data is derived from a validated expert request or the bound PoB source.
+        if "swap_role" in entry:
+            entry = dict(entry)
+            entry.pop("swap_role")
         slot = str(entry.get("slot") or "")
         _, _, wg_slot = sl._resolve_slot_info(slot)
         is_jewel_entry = ("珠宝" in slot) or ("jewel" in slot.lower())
@@ -3691,6 +3711,19 @@ def run_optimize_budget_purchase(
                                      "fixed":True,"query":rescue_query})
                 continue
 
+        if interactive and part in ws.SWAPS:
+            role = functions.get(part) or roles.infer(entry, xml)
+            if role:
+                if entry.get("weapon") or str(entry.get("rarity", "")).lower() == "unique":
+                    return {"ok": False, "error": "功能位和指定暗金或 DPS 专项筛选不能同时覆盖同一部位。"}
+                if slot_key in slot_key_to_bundle:
+                    return {"ok": False, "error": "同一功能武器部位请只指定一次。"}
+                entry = dict(entry, swap_role=role, rarity="rare", base_type=role["base"])
+                bundle_obj = dict(entry=entry, slot=slot, slot_key=slot_key, options=[keep_opt], pool=[],
+                                  priority="功能位", query=next(roles.queries(role, char_lvl)))
+                slot_bundles.append(bundle_obj)
+                slot_key_to_bundle[slot_key] = bundle_obj
+                continue
         if interactive and entry.get("weapon") is not None:
             if part not in ("主手武器", "武器组2主手", "武器组3主手") or str(entry.get("rarity","rare")).lower()!="rare":
                 return {"ok":False,"error":"武器专项筛选仅用于稀有主手。"}
@@ -4724,7 +4757,7 @@ def install_into_p2f() -> None:
                     "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
                     "3. 根据用户与 BD 已确认的整套最低值传 global_requirements。精魂、生命、总抗填换装后总量，技能填装备加成。相互替代的稀有装备都保留在搜索范围内，交由市集和求解器分配。达标最省用 optimization_goal=cost，性价比用 value。保留核心机制，避免为非暴击流追暴击，为欧罗纯火流追物理点伤或物理偷取。\n"
                     "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
-                    "5. 采购范围只是许可，按机制和预算用 focus_slots 缩小范围，副武器组只需要主手时不要买副手。只有明确必买才传 required_slots。采购清单、价格和链接全部由交互面板展示，只简述策略或工具错误，不列装备。\n"
+                    "5. 采购范围只是许可，按机制和预算用 focus_slots 缩小范围，副套功能位根据目标技能来源用 swap_roles 指定底材、技能与必备和优选效果。区分击中回血、物理生命偷取、物理魔力偷取，不得把偷取计入第一组常驻收益。只有明确必买才传 required_slots。采购清单、价格和链接全部由交互面板展示，只简述策略或工具错误，不列装备。\n"
                     f"{logic_block}"
                 )
             return orig_bep(expert_key, concise=concise, for_multi=for_multi)
@@ -4933,7 +4966,7 @@ def install_into_p2f() -> None:
                 f"{weight_md}\n\n"
                 f"【阶段 1 机制与装备核心事实摘录】\n{mech_brief}\n{gear_brief}\n\n"
                 f"请你立刻调用 `optimize_budget_purchase`（严格遵守用户预算与排除条件，工具会自动加载阶段 2 刚落盘的最新权重蓝图），"
-                "整套精魂、生命、抗性、技能加成等最低总值传 global_requirements。根据明确的技能保留和用户需求设门槛，未知留空。让所有可互补部位进入 focus_slots，避免把精魂等绑死在单件。用户要求达标最省传 cost，性价比传 value。用户明确指定方向才传 optimization_goal，否则根据四位专家结论用 expert_goal 建议方向。用户限定范围用 buy_slots。按机制与预算用 focus_slots 选择值得买的部位，副武器组可只买主手。范围内可保留或留空，只有必须新买才传 required_slots。仅简述策略，不输出购物表格、装备明细或链接。"
+                "整套精魂、生命、抗性、技能加成等最低总值传 global_requirements。根据明确的技能保留和用户需求设门槛，未知留空。让所有可互补部位进入 focus_slots，避免把精魂等绑死在单件。用户要求达标最省传 cost，性价比传 value。用户明确指定方向才传 optimization_goal，否则根据四位专家结论用 expert_goal 建议方向。用户限定范围用 buy_slots。按机制与预算用 focus_slots 选择值得买的部位，副武器组功能位用 swap_roles 传专家核实的底材、自带技能和回复需求，区分击回、物理生命偷取和物理魔力偷取。范围内可保留或留空，只有必须新买才传 required_slots。仅简述策略，不输出购物表格、装备明细或链接。"
             )
             proc_msgs = user_messages[:-1] + [{"role": "user", "content": proc_prompt}]
             token = policy.REPORTS.set({
@@ -5076,7 +5109,7 @@ def install_into_p2f() -> None:
                     budget_mode=str(a.get("budget_mode") or "total"),
                     reset_purchases=bool(a.get("reset_purchases", False)),
                     refresh_mode=str(a.get("refresh_mode") or "full"),
-                    buy_slots=a.get("buy_slots"), focus_slots=a.get("focus_slots"), required_slots=a.get("required_slots"), optimization_goal=a.get("optimization_goal"), expert_goal=a.get("expert_goal"), global_requirements=a.get("global_requirements"),
+                    buy_slots=a.get("buy_slots"), swap_roles=a.get("swap_roles"), focus_slots=a.get("focus_slots"), required_slots=a.get("required_slots"), optimization_goal=a.get("optimization_goal"), expert_goal=a.get("expert_goal"), global_requirements=a.get("global_requirements"),
                 )
                 return json.dumps(res, ensure_ascii=False)
             return orig_dispatch(db, name, args)

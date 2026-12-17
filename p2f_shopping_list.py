@@ -11,6 +11,7 @@ from __future__ import annotations
 import p2f_weapon_sets as ws
 import p2f_purchase_goals as goals
 import p2f_global_needs as needs
+import p2f_swap_roles as roles
 
 import json
 import math
@@ -73,6 +74,7 @@ SHOPPING_TOOL_SCHEMA: dict[str, Any] = {
                 "optimization_goal": goals.GOAL_PARAM,
                 "expert_goal": goals.EXPERT_PARAM,
                 "global_requirements": needs.PARAM,
+                "swap_roles": roles.PARAM,
                 "buy_slots": {"type":"array","items":{"type":"string"},"description":"仅购买部位。可选主手武器、副手、武器组2主手、武器组2副手、武器组3主手、武器组3副手、头盔、胸甲、手套、鞋子、项链、左戒、右戒、腰带、珠宝。"},
                 "build_name": {
                     "type": "string",
@@ -2130,7 +2132,7 @@ def install_into_p2f() -> None:
                     res = panel.pe.run_optimize_budget_purchase(
                         db=db, build_name=str(a.get("build_name") or ""), items=a.get("items"),
                         use_latest_build=a.get("use_latest_build",True), extra_attr_reqs=a.get("extra_attr_reqs"),
-                        buy_slots=a.get("buy_slots"), optimization_goal=a.get("optimization_goal"), expert_goal=a.get("expert_goal"), global_requirements=a.get("global_requirements"), no_cap=True)
+                        buy_slots=a.get("buy_slots"), swap_roles=a.get("swap_roles"), optimization_goal=a.get("optimization_goal"), expert_goal=a.get("expert_goal"), global_requirements=a.get("global_requirements"), no_cap=True)
                     return json.dumps(res,ensure_ascii=False)
                 res = run_generate_build_shopping_list(
                     db=db,
@@ -2161,7 +2163,7 @@ def install_into_p2f() -> None:
                 "\n\n【国服市集购物清单、帕累托比价与预算内多选背包最优求解 (`optimize_budget_purchase` / `generate_build_shopping_list`)】\n"
                 "- 当用户给了明确预算（如「我有 200E / 3D 预算怎么买最划算」「帮我比价/挑性价比最高的装备」）时，**必须调用 `optimize_budget_purchase`**（实盘抓前 10 件挂单做帕累托前沿比价 + 多选背包精确求解 + 买成品 vs 自做对比）。\n"
                 "- 当用户只问全套参考造价与市集采购清单（不限预算）时，调用 `generate_build_shopping_list`。\n"
-                "- 若核心技能宝石有额外三维要求，传 extra_attr_reqs。只买指定部位时传 buy_slots。采购面板单独展示结果，聊天只简述策略或报错，不重复清单或链接。\n"
+                "- 若核心技能宝石有额外三维要求，传 extra_attr_reqs。只买指定部位时传 buy_slots。副套功能位用 swap_roles 传底材、技能和命中回复或偷取条件。采购面板单独展示结果，聊天只简述策略或报错，不重复清单或链接。\n"
             )
             return base + addon
 

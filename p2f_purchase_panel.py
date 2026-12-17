@@ -14,6 +14,7 @@ from pathlib import Path
 import p2f_procurement_expert as pe
 import p2f_purchase_goals as goals
 import p2f_purchase_preferences as prefs
+import p2f_swap_roles as roles
 import p2f_global_needs as needs
 import p2f_weapon_market as weapons
 import p2f_resistance as resistance
@@ -316,6 +317,26 @@ def refill(s, indices, payload=None):
             if s.get("floors") and key in b["options"] and b["slot"] in SLOTS:
                 o = b["options"][key]
                 o["global_stats"] = needs.contributions(translated(o))
+
+
+def prepare_swap_roles(s, retry, failed):
+    for i, b in enumerate(s["bundles"]):
+        if b["slot"] not in ws.SWAPS or b["lock"] is not None:
+            continue
+        entry = b["entry"]
+        role = entry.get("swap_role") or roles.infer(entry, s.get("xml"))
+        if not role:
+            continue
+        entry["swap_role"] = role
+        if b.get("searched_role") == role and not retry and failed != i:
+            continue
+        queries = list(roles.queries(role, s["level"]))
+        b["query"] = queries[0]
+        for query in queries:
+            if refill(s, [i], query) is False:
+                break
+        else:
+            b["searched_role"] = role
 
 
 def expand_preferences(s):
@@ -647,6 +668,7 @@ def replan(s, failed=None, retry=False):
         if reserved > 0:
             s.setdefault("floors", {})
             s["floors"]["spirit"] = max(s["floors"].get("spirit", 0), reserved)
+    prepare_swap_roles(s, retry, failed)
     if s.get("preferences") and (retry or s.get("searched_preferences") != s["preferences"]):
         expand_preferences(s)
         s["searched_preferences"] = s["preferences"]
@@ -754,6 +776,9 @@ def verified_plan(s, p):
         if primary and not batch:
             s["notice"] += "武器尚无可用 PoB 复算，面板 DPS 不代表技能输出。"
         elif batch and s.get("goal") in ("balanced", "offense", "defense"):
+            for v in verified:
+                v["utility_score"] = sum(roles.score(b["entry"]["swap_role"], b["options"][key], s)
+                                         for b, key in zip(s["bundles"], v["ids"]) if b["entry"].get("swap_role"))
             if s.get("preferences"):
                 for v in verified:
                     v["preference_hits"] = sum(min(r["matched"], r["count"]) for r in prefs.progress(s, v))
@@ -777,7 +802,9 @@ def _plan_order(s, failed, retry):
             if not key and s["bundles"][i]["lock"] is None
         )
     p = solve(s)
-    if failed is not None and (not p or p.get("deferred") or not p["ids"][failed]):
+    retried = {i for i in retried if not s["bundles"][i]["entry"].get("swap_role")}
+    if (failed is not None and not s["bundles"][failed]["entry"].get("swap_role")
+            and (not p or p.get("deferred") or not p["ids"][failed])):
         retried.add(failed)
     if retried:
         refill(s, sorted(i for i in retried if s["bundles"][i]["lock"] is None))
@@ -1244,7 +1271,10 @@ def view(s):
         key = p["ids"][i]
         o = b["options"][key]
         result["affixIssues"].extend(dict(issue, slot=b["slot"]) for issue in affixes.audit(o))
+        role = b["entry"].get("swap_role")
         if not key:
+            if role and not roles.eligible(role, o):
+                result["notice"] += f" {b['slot']}未满足功能需求（{role['skill'] or role['base']}），保留原状。"
             if o["name"] != "空位":
                 result["fixed"].append(b["slot"] + " · " + o["name"])
             elif i not in p.get("deferred", []):
@@ -1256,6 +1286,7 @@ def view(s):
                 "slot": b["slot"],
                 "name": o["name"],
                 "mods": o["mods"],
+                "function": roles.label(role, o) if role and roles.eligible(role, o) else "",
                 "contribution": " · ".join(
                     f"{needs.LABELS[a]} {amount:+g}"
                     for a in s.get("floors", {})

@@ -113,7 +113,8 @@ def queries(s):
                    for r in s["preferences"] if applies(r, b["slot"])]
         if not filters:
             continue
-        stats = [{"type": "count", "value": {"min": 1}, "filters": filters}]
+        required = q["query"].get("stats", []) if b["entry"].get("swap_role") else []
+        stats = required + [{"type": "count", "value": {"min": 1}, "filters": filters}]
         payload = dict(q, query=dict(q["query"], stats=stats))
         token = json.dumps(payload, sort_keys=True)
         batches.setdefault(token, ([], payload))[0].append(i)

@@ -174,8 +174,8 @@ def pob_choice(plans, goal):
         value = {"offense": d, "defense": e, "balanced": d * e}[goal]
         # A requested item counts as a small preference, never bypassing the protection checks.
         value *= 1 + 0.02 * p.get("preference_hits", 0)
-        ranked.append((value, -p["total"], p))
-    return max(ranked, key=lambda v: v[:2])[2] if ranked else plans[0]
+        ranked.append((value, p.get("utility_score", 0), -p["total"], p))
+    return max(ranked, key=lambda v: v[:3])[3] if ranked else plans[0]
 
 
 def score(o, spec, goal):
