@@ -100,6 +100,7 @@
      if(s.ownedNote)html+=note(s.ownedNote);
      if(s.fullyPaid&&s.blocked)html+=note('原单已购齐，以下提示仅涉及原单上次重算。');
      if(s.notice)html+=note(s.notice);
+     if(s.relaxed?.length)html+=details('按权重放宽查价 · '+s.relaxed.length,s.relaxed.map(esc).join('<br>'));
      if(s.affixIssues?.length)html+='<details><summary>有 '+s.affixIssues.length+' 条词缀需核对</summary>'+
        s.affixIssues.map(x=>'<div>'+esc(x.slot+' · '+x.text+'（'+x.reason+'）')+'</div>').join('')+'</details>';
      const check=s.panelCheck;

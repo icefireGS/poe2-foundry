@@ -325,6 +325,9 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
                         belt_charm_slots = max(belt_charm_slots, int(mc.group(1)))
             if ("咒符" in nm or "护符" in nm or "charm" in nm.lower()) and "药剂" not in nm:
                 charms.append({"slot": sl, "name": nm, "mods": mods})
+        import p2f_worn_pob
+        located, unknown = p2f_worn_pob.purchase_jewels(raw)
+        slots.update(located)
         return {
             "ok": True,
             "name": str(ov.get("name") or "当前角色"),
@@ -344,7 +347,7 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
                 "int": attr_nums[2] if len(attr_nums) > 2 else 0.0,
             },
             "slots": slots,
-            "jewels": raw.get("jewels") or [],
+            "jewels": unknown,
             "passive_tree": raw.get("passive_tree") or {},
             "charms": charms,
             "belt_charm_slots": belt_charm_slots,
@@ -900,7 +903,9 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                 # 目标武器没有 Bejewelled（无珠宝孔）时，不凭空多出一个珠宝目标。
                 if target_bejewelled_weapon_groups and (not _mw or ("weapon " + _mw.group(1)) not in target_bejewelled_weapon_groups):
                     continue
-                slot_cn = "珠宝(武器宝石孔)"
+                import p2f_worn_pob
+                socket = re.search(r"jewel socket\s*(\d+)", sl_low)
+                slot_cn = p2f_worn_pob.weapon_slot(_mw[1] if _mw else "1", socket[1] if socket else "1")
             elif sl_low.startswith("jewel"):
                 m_jid = re.search(r"(\d+)", slot_raw)
                 if available_jewel_nodes and m_jid and m_jid.group(1) not in available_jewel_nodes:

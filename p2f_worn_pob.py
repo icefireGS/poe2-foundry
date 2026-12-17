@@ -72,7 +72,7 @@ def jewels(data):
     if not result:
         for i, j in enumerate(data.get("jewels") or [], 1):
             if isinstance(j, dict):
-                result.append(dict(j, slot="珠宝 " + str(j.get("node_id", i))))
+                result.append(dict(j, slot="珠宝 " + str(j["node_id"]) if j.get("node_id") else f"珠宝（未定位 {i}）"))
             elif isinstance(j, str):
                 name, _, mods = j.partition("：")
                 result.append(
@@ -90,13 +90,36 @@ def jewels(data):
             if isinstance(j, dict) and j.get("socket") is not None:
                 result.append(
                     dict(
-                        slot=f"Weapon {hand} Jewel Socket {i}",
+                        slot=f"Weapon {hand} Jewel Socket {int(j['socket']) + 1}",
                         name=wg.strip_poe_markup(j.get("baseType") or j.get("name") or "宝石"),
                         mods=wg._extract_mod_list(j.get("implicitMods"))
                         + wg._extract_mod_list(j.get("explicitMods")),
                     )
                 )
     return result
+
+
+def purchase_jewels(data):
+    """Map only identifiable sockets. An unlocated jewel must never fill an arbitrary hole."""
+    found, unknown = {}, []
+    for j in jewels(data):
+        slot = j["slot"]
+        node = re.search(r"(?:天赋孔|孔|珠宝 )(\d+)", slot)
+        weapon = re.fullmatch(r"Weapon ([12]) Jewel Socket (\d+)", slot)
+        if node:
+            name = f"珠宝(孔{node[1]})"
+        elif weapon:
+            name = weapon_slot(weapon[1], weapon[2])
+        else:
+            unknown.append(j["name"] + "：" + " ; ".join(j["mods"]))
+            continue
+        found[name] = dict(j, slot=name, worn_jewel=True)
+    return found, unknown
+
+
+def weapon_slot(hand, index):
+    suffix = "" if str(index) == "1" else str(index)
+    return "珠宝(" + ("副手" if str(hand) == "2" else "") + "武器宝石孔" + suffix + ")"
 
 
 def build(data, preferred=""):

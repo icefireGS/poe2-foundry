@@ -199,6 +199,11 @@ def add_option(s, b, o, idx, keep=False):
         unknown_sockets=unknown,
         quality=float(o.get("quality") or 0),
     )
+    if jewel_slot(slot):
+        option = b["options"][key]
+        option["jewel"] = True
+        if s.get("floors"):
+            option["global_stats"] = needs.contributions(translated(option))
     if spec := b["entry"].get("weapon"):
         option = b["options"][key]
         option["weapon"] = o.get("weapon") or weapons.panel(o.get("props"))
@@ -262,6 +267,7 @@ def refill(s, indices, payload=None):
         s["notice"] = "市集未连接或赛季已变化，仅使用缓存。"
         return False
     idx = sl._load_requirements_index()
+    retry_budget = {"remaining": 4 if payload is None else 0}
     for i in indices:
         b = s["bundles"][i]
         if not b.get("query"):
@@ -293,7 +299,12 @@ def refill(s, indices, payload=None):
             offense_profile=s["profile"],
             req_mods=s["modifiers"],
             char_lvl=s["level"],
+            budget_ex=None if s["budget"] is None else (s["budget"] - spent(s)) / 10,
+            retry_budget=retry_budget,
+            # An infeasible bundle needs new candidates, not a repeat of page one.
+            unavailable=set(s["excluded"]) | set(s["paid"]) | set(b["options"]),
         )
+        b["search_rounds"] = max(b.get("search_rounds", 1), result.get("rounds", 1))
         if result.get("total") is None or "预估" in result.get("price_source", ""):
             s["notice"] = "部分市集查询未成功，仅按已取得的挂单计算。"
             if payload is not None:
@@ -332,6 +343,13 @@ def translated(o):
     records = affixes.records(o["mods"], o.get("mod_ids"))
     lines = [line for r in records for line in r.lines]
     lines.extend(r.item for r in records if r.item)
+    if o.get("jewel"):
+        # Jewel armour is global, unlike local armour on a body item.
+        for mod in o["mods"]:
+            if match := re.fullmatch(r"护甲提高 (\d+)%", mod):
+                line = f"{match[1]}% increased Armour"
+                if line not in lines:
+                    lines.append(line)
     props = o.get("def_props") or {}
     for key, cn, en in (
         ("armour", "护甲", "Armour"),
@@ -387,7 +405,8 @@ def simulate(s, plan, alternatives=()):
                 socket.set("itemId", "0")
         for b, key in zip(s["bundles"], plan["ids"]):
             if jewel_slot(b["slot"]):
-                if key:
+                before.extend(translated(b["options"][""]))
+                if b["options"][key]["name"] != "空位":
                     lines = translated(b["options"][key])
                     if not lines:
                         return {}
@@ -668,8 +687,23 @@ def verified_plan(s, p):
     # Enumerate only a small local shortlist. Never unlock a purchase on a failed PoB check.
     plans = [p]
     seed = (s.get("tree_context") or {}).get("seed")
+    compare_jewels = any(b["options"][""].get("worn_jewel") and b["lock"] is None for b in s["bundles"])
     if seed and s.get("xml") and not (p["changes"] or p["extra"] or p["deferred"]):
-        for _ in range(3):
+        if compare_jewels and s.get("goal") in ("balanced", "offense", "defense"):
+            # Reserve one PoB comparison for keeping existing jewels, with the same other gear.
+            fixed = [dict(b, lock="" if b["options"][""].get("worn_jewel")
+                          and b["lock"] is None and not b["required"] else key)
+                     for b, key in zip(s["bundles"], p["ids"])]
+            if [b["lock"] for b in fixed] != p["ids"]:
+                keep = solve(dict(s, bundles=fixed))
+                if keep:
+                    add_bonus(s, keep)
+                    if p.get("anoint"):
+                        keep["anoint"] = p["anoint"]
+                        keep["total"] += p["anoint"]["cost"]
+                    if s["budget"] is None or keep["total"] <= s["budget"]:
+                        plans.append(keep)
+        for _ in range(4 - len(plans)):
             alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
             if not alt or alt["deferred"]:
                 break
@@ -696,10 +730,10 @@ def verified_plan(s, p):
     if len(verified) < len(plans):
         s["notice"] += f"PoB 已排除 {len(plans) - len(verified)} 套未达标组合。"
     plan = verified[0]
-    if primary:
-        if not batch:
+    if primary or compare_jewels:
+        if primary and not batch:
             s["notice"] += "武器尚无可用 PoB 复算，面板 DPS 不代表技能输出。"
-        elif s.get("goal") in ("balanced", "offense", "defense"):
+        elif batch and s.get("goal") in ("balanced", "offense", "defense"):
             plan = weapons.pob_choice(verified, s["goal"])
     if any(row["source"] == "估算" for row in plan["checks"]):
         s["notice"] += "部分门槛缺少 PoB 核验，仅按装备差值估算，请在购买前确认。"
@@ -769,13 +803,15 @@ def _plan_order(s, failed, retry):
             "已取得的挂单中未找到同时满足穿戴、孔位、三元素抗性和整套需求的组合。已保留全部锁定。" + demands
         )
         return
+    if p.get("deferred") and not any(p["ids"]):
+        s["notice"] += "暂无符合要求的珠宝挂单，保留现穿，空孔待补。"
     add_bonus(s, p)
     try:
         p = oils.compete(s, p, add_bonus)
     except (ValueError, OSError, KeyError, TypeError, RuntimeError, ET.ParseError) as exc:
         print(f"[采购] 涂油比较跳过 {exc}", flush=True)
         p["oil_note"] = "涂油计算未完成，未追加材料费用。"
-    if s.get("floors") or any(b["entry"].get("weapon") for b in s["bundles"]):
+    if s.get("floors") or any(b["entry"].get("weapon") or b["options"][""].get("worn_jewel") for b in s["bundles"]):
         p = verified_plan(s, p)
         if p is None:
             return
@@ -915,6 +951,10 @@ def create(
     set_goal(s, profile.get("goal_request", preference()))
     worn = {ws.canonical(k): v for k, v in char.get("slots", {}).items()}
     known = {slot_of(e): e for e in targets}
+    # Include even occupied sockets outside the search scope in the PoB baseline.
+    for slot, jewel in worn.items():
+        if jewel_slot(slot) and not any(slot_of(b["entry"]) == slot for b in bundles):
+            bundles.append({"entry": target(slot, jewel), "slot_key": slot, "fixed": True, "options": []})
     for slot in [*SLOTS, *ws.SWAPS]:
         if slot in worn and not any(slot_of(b["entry"]) == slot for b in bundles):
             e = known.get(slot) or target(slot, worn[slot])
@@ -938,11 +978,12 @@ def create(
             "key": bundle["slot_key"],
             "entry": e,
             "query": bundle.get("query"),
+            "search_rounds": (bundle.get("live_info") or {}).get("rounds", 1),
             "lock": "" if fixed else None,
             "required": not fixed
             and (
                 slot in required_slots
-                or (jewel_slot(slot) and (jewels_only or "珠宝" in required_slots or slot in selected))
+                or (jewel_slot(slot) and ("珠宝" in required_slots or (slot not in worn and (jewels_only or slot in selected))))
             ),
             "options": {},
             "core": core,
@@ -993,10 +1034,11 @@ def summary(s):
         msg = "采购面板有待确认的调整方案。"
     elif s["blocked"]:
         msg = s["notice"]
+    elif (s.get("current") or {}).get("deferred"):
+        msg = f"采购面板已更新，{len(s['current']['deferred'])} 个珠宝孔待补。"
+        msg += "其余可继续购买。" if any(s["current"]["ids"]) else "保留现穿，无需新购。"
     elif s.get("current") and not any(s["current"]["ids"]):
         msg = "无需购买装备，保留现穿与空位。请核对加工、增幅器和涂油。"
-    elif (s.get("current") or {}).get("deferred"):
-        msg = f"采购面板已更新，{len(s['current']['deferred'])} 个珠宝孔待补，其余可继续购买。"
     return {
         "ok": True,
         "purchase_panel": True,
@@ -1081,7 +1123,11 @@ def view(s):
     result["finalTree"] = s.get("final_tree")
     result["treeStatus"] = JOBS.get(s["rev"], "")
     result["treeError"] = s.get("tree_error", "")
-    result["lockedJewels"] = (s.get("tree_context") or {}).get("jewels", [])
+    result["lockedJewels"] = list((s.get("tree_context") or {}).get("jewels", []))
+    for b in s["bundles"]:
+        keep = b["options"][""]
+        if keep.get("worn_jewel"):
+            result["lockedJewels"].append(f"{b['slot']} · {keep['name']} · " + " / ".join(keep["mods"]))
     p = s.get("proposal") or s.get("current")
     result.update(
         chaos=s["chaos"],
@@ -1102,6 +1148,7 @@ def view(s):
         planScope=s["scope"],
         fullyPaid=fully_paid(s),
         previousArchived=bool(s.get("previous_order")),
+        relaxed=[f"{b['slot']} · {b['search_rounds']} 轮" for b in s["bundles"] if b.get("search_rounds", 1) > 1],
         requiredSlots=s.get("required_slots", []),
         manualRes=s.get("manualRes", {}),
         panelCheck=s.get("panelCheck"),

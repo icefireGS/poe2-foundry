@@ -1420,25 +1420,61 @@ def _trade2_http_json(
     return None
 
 
-def _relax_rare_payload_once(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """当稀有装严格多词缀 AND 查询返回 0 条挂单时，自动去掉最后 1 条次要词缀并放宽 20% 门槛重试一次。"""
-    try:
-        p2 = json.loads(json.dumps(payload))
-        stats_arr = ((p2.get("query") or {}).get("stats") or [])
-        if not stats_arr:
-            return None
-        flts = stats_arr[0].get("filters") or []
-        if len(flts) < 2:
-            return None
-        flts = flts[:-1]
-        for f in flts:
-            val = f.get("value")
-            if isinstance(val, dict) and isinstance(val.get("min"), (int, float)) and float(val["min"]) > 2:
-                val["min"] = round(float(val["min"]) * 0.80, 1)
-        stats_arr[0]["filters"] = flts
-        return p2
-    except Exception:
+# Match local trade templates to the same BD weights used for listing scores.
+_FILTER_STATS = (
+    ("近战.*技能等级", "plus_melee_lv"), ("法术.*技能等级", "plus_spell_lv"),
+    ("投射物.*技能等级", "plus_proj_lv"), ("召唤.*技能等级", "plus_minion_lv"),
+    ("攻击.*元素伤害", "inc_ele_atk"), ("近战伤害", "inc_melee"), ("法术伤害", "inc_spell"),
+    ("附加.*火焰伤害", "flat_fire"), ("附加.*冰霜伤害", "flat_cold"),
+    ("附加.*闪电伤害", "flat_light"), ("附加.*物理伤害", "flat_phys"),
+    ("火焰伤害", "inc_fire"), ("冰霜伤害", "inc_cold"), ("闪电伤害", "inc_light"),
+    ("物理伤害", "inc_phys"), ("攻击速度", "attack_speed"), ("施法速度", "cast_speed"),
+    ("暴击伤害", "crit_multi"), ("暴击", "crit_chance"), ("点燃|易燃", "ignite_mag"),
+    ("混沌抗性", "chaos_res"), ("抗性", "resists"), ("生命上限", "life"),
+    ("护甲.*元素", "armour_to_ele"), ("护甲", "armour"), ("格挡", "block"),
+    ("精魂", "spirit"), ("能量护盾", "es"), ("移动速度", "boots_ms"),
+    ("命中", "accuracy"), ("力量", "str_stack"), ("敏捷", "dex_stack"), ("智慧", "int_stack"),
+)
+
+
+def _relax_rare_payload_once(payload, profile=None, *, step=1, templates=None):
+    """Only loosen positive numeric preferences, preserving named items and hard filters."""
+    copy = json.loads(json.dumps(payload))
+    groups = copy.get("query", {}).get("stats") or []
+    if not groups or groups[0].get("type", "and") != "and":
         return None
+    filters = groups[0].get("filters") or []
+    if not filters:
+        return None
+    if templates is None:
+        templates = {v: k for k, v in sl._load_cn_stats_map().items()}
+    weights = (profile or {}).get("stat_weights") or {}
+    ranked = []
+    for i, f in enumerate(filters):
+        value = f.get("value") or {}
+        minimum = value.get("min")
+        if f.get("disabled") or set(value) != {"min"} or type(minimum) not in (int, float) or minimum <= 0:
+            continue
+        text = templates.get(f.get("id"), "")
+        if "技能等级" in text:
+            continue
+        key = next((k for pattern, k in _FILTER_STATS if re.search(pattern, text)), "")
+        ranked.append((float(weights.get(key, 1.0)), -i, value))
+    if not ranked:
+        return None
+    ranked.sort()
+    # Drop the least important preference, never the last positive stat.
+    changed = len(ranked) > 1
+    if changed:
+        filters.pop(-ranked[0][1])
+        ranked.pop(0)
+        if step == 1:
+            return copy
+    for _, _, value in ranked:
+        if value["min"] > 1:
+            value["min"] = max(1, round(value["min"] * 0.8, 1))
+            changed = True
+    return copy if changed else None
 
 
 def _fetch_and_pareto_prune(
@@ -1454,8 +1490,60 @@ def _fetch_and_pareto_prune(
     char_lvl: int = 0,
     enforce_wearable_now: bool = True,
     weapon_scan: bool = False,
+    budget_ex=None,
+    retry_budget=None,
+    unavailable=(),
+    worn_score=None,
 ) -> dict[str, Any]:
-    """拉取国服前 10 条真实挂单，执行 429 自动退避 + 0挂单自动放宽重试 + 防钓鱼过滤 + 等级可穿筛选 + 帕累托前沿剪枝。"""
+    """One exact query and up to two bounded retries, retaining every valid market candidate."""
+    current = payload
+    pooled = {}
+    for step in range(3):
+        result = _fetch_market_page(current, entry, base_url, league, cookie, div_rate, rates,
+                                    offense_profile, req_mods, char_lvl, enforce_wearable_now, weapon_scan)
+        for row in result["listings"]:
+            if row.get("listing_id"):
+                pooled[row["listing_id"]] = row
+        result["rounds"] = step + 1
+        if step:
+            result["price_source"] += f"·按权重放宽{step}次"
+        if (step == 2 or weapon_scan or str(entry.get("rarity") or "rare").lower() != "rare"
+                or result.get("total") is None or "预估" in result["price_source"]):
+            break
+        if any(o.get("listing_id") not in unavailable and (not enforce_wearable_now or o.get("wearable_lvl_ok", True))
+               and (budget_ex is None or o["price_ex"] <= budget_ex)
+               and (worn_score is None or goals.utility(o, (offense_profile or {}).get("goal")) > worn_score)
+               for o in result["listings"]):
+            break
+        if retry_budget is not None and retry_budget["remaining"] <= 0:
+            break
+        relaxed = _relax_rare_payload_once(current, offense_profile, step=step + 1)
+        if not relaxed or relaxed == current:
+            break
+        if retry_budget is not None:
+            retry_budget["remaining"] -= 1
+        current = relaxed
+        time.sleep(1.1)
+    if step and pooled:
+        result["listings"] = list(pooled.values())
+    return result
+
+
+def _fetch_market_page(
+    payload: dict[str, Any],
+    entry: dict[str, Any],
+    base_url: str,
+    league: str,
+    cookie: str,
+    div_rate: float,
+    rates: dict[str, float] | None = None,
+    offense_profile: dict[str, Any] | None = None,
+    req_mods: dict[str, Any] | None = None,
+    char_lvl: int = 0,
+    enforce_wearable_now: bool = True,
+    weapon_scan: bool = False,
+) -> dict[str, Any]:
+    """拉取国服前 10 条真实挂单，执行 429 自动退避 + 防钓鱼过滤 + 等级可穿筛选 + 帕累托前沿剪枝。"""
     direct_url = sl._make_direct_trade_url(base_url, league, payload)
     if not cookie or "在这里填入" in cookie:
         return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V离线预估"}
@@ -1479,25 +1567,6 @@ def _fetch_and_pareto_prune(
         total = int(sdata.get("total") or 0)
         ids = list(sdata.get("result") or [])[:10]
 
-        # 若稀有装因 3~4 条词缀 AND 过严导致 0 挂单，自动放宽次要词缀重试 1 次拿真实在售挂单！
-        relaxed_tag = ""
-        if not weapon_scan and not ids and str(entry.get("rarity") or "rare").lower() == "rare":
-            cur_payload = payload
-            for _round in range(2):
-                relaxed = _relax_rare_payload_once(cur_payload)
-                if relaxed is None:
-                    break
-                time.sleep(1.1)
-                sdata2 = _trade2_http_json(op, search_url, headers, body=relaxed, max_retries=3)
-                cur_payload = relaxed
-                if isinstance(sdata2, dict) and (sdata2.get("result") or []):
-                    sdata = sdata2
-                    qid = str(sdata.get("id") or "")
-                    total = int(sdata.get("total") or 0)
-                    ids = list(sdata.get("result") or [])[:10]
-                    relaxed_tag = "·放宽" if _round == 0 else "·二次放宽"
-                    break
-
         if not qid:
             return {"url": direct_url, "total": total, "listings": [], "pareto": [], "price_source": "P2V预估"}
         short_url = f"{base_url}/trade2/search/poe2/{league_esc}/{qid}"
@@ -1518,7 +1587,7 @@ def _fetch_and_pareto_prune(
             )
             if one:
                 scored.append(one)
-        if weapon_scan and not fdata.get("result"):
+        if not fdata.get("result"):
             return {"url": short_url,"total":None,"listings":[],"pareto":[],"price_source":"取回挂单失败"}
         if not scored:
             return {"url": short_url, "total": total, "listings": [], "pareto": [], "price_source": f"实时市集({total}条)"}
@@ -1589,7 +1658,7 @@ def _fetch_and_pareto_prune(
             "listings": valid,
             "pareto": picks,
             "p25_ex": p25_price,
-            "price_source": f"实时市集({total}条{relaxed_tag})",
+            "price_source": f"实时市集({total}条)",
         }
     except Exception:
         return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V预估"}
@@ -3474,7 +3543,7 @@ def run_optimize_budget_purchase(
 
     if not target_items and interactive and selected and "珠宝" not in selected:
         target_items = [{"slot": k, "name": k} for k in selected]
-    if not target_items:
+    if not target_items and not (interactive and "珠宝" in selected):
         return {"ok": False, "error": "未找到目标装备清单，请传入 items 列表或先通过扩展导入一套构筑。"}
 
     smap = sl._load_cn_stats_map()
@@ -3582,10 +3651,16 @@ def run_optimize_budget_purchase(
         work_items = panel.restrict(work_items, my_char, selected)
         if any(k != "珠宝" and not any(panel.slot_of(t) == k for t in work_items) for k in required):
             return {"ok":False,"error":"必买部位缺少采购目标，请指定目标装备。"}
-        if ("珠宝" in required or selected == ["珠宝"]) and not any(panel.jewel_slot(str(x.get("slot"))) for x in work_items):
+        has_target_jewels = any(panel.jewel_slot(str(x.get("slot"))) for x in work_items)
+        if not has_target_jewels and ("珠宝" in required or
+                (selected == ["珠宝"] and not any(panel.jewel_slot(k) for k in my_slots))):
             return {"ok": False, "error": "构筑中未找到可购买的珠宝孔，请检查目标 PoB 和当前天赋方案。"}
+    retry_budget = {"remaining": 6}
+
     def collect_market(*args, **kwargs):
-        result = _fetch_and_pareto_prune(*args, **kwargs)
+        result = _fetch_and_pareto_prune(*args, **kwargs, budget_ex=None if no_cap else budget_ex,
+                                         retry_budget=retry_budget,
+                                         worn_score=goals.utility(keep_opt, direction) if worn and is_jewel_entry else None)
         if interactive:
             pool.extend(result.get("listings") or [])
         return result
@@ -3602,7 +3677,7 @@ def run_optimize_budget_purchase(
             slot_key = f"副套::{slot}"
         else:
             slot_key = "左戒" if "左" in slot and "戒" in slot else ("右戒" if "右" in slot and "戒" in slot else (wg_slot or slot))
-        worn = None if is_jewel_entry else my_slots.get(slot if entry.get("is_weapon_swap") else wg_slot)
+        worn = my_slots.get(slot if is_jewel_entry or entry.get("is_weapon_swap") else wg_slot)
         keep_opt = _score_worn_item(worn, slot, offense_profile=offense_profile)
         if interactive:
             part = "珠宝" if is_jewel_entry else panel.slot_of(entry)

@@ -87,6 +87,15 @@ class WornTests(unittest.TestCase):
         self.assertEqual(rows[0]["mods"], ["护甲提高 13%"])
         self.assertEqual(rows[1]["mods"], ["生命"])
 
+    def test_purchase_mapping_uses_node_ids_and_real_weapon_socket(self):
+        data = dict(jewels=[dict(node_id=2491, name="原珠宝", mods=[]), "未定位：词缀"],
+                    raw={"equipment": [dict(inventoryId="Weapon", name="欧罗的贡品",
+                          socketedItems=[dict(baseType="蓝玉", socket=0)])]})
+        found, unknown = worn.purchase_jewels(data)
+        self.assertEqual(found["珠宝(孔2491)"]["name"], "原珠宝")
+        self.assertEqual(found["珠宝(武器宝石孔)"]["name"], "蓝玉")
+        self.assertEqual(unknown, ["未定位：词缀"])
+
     def test_punch_fallback_not_displayed(self):
         sheet = dict(notes=[], stats={})
         with (

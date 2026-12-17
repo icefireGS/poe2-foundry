@@ -34,7 +34,7 @@ def socket_ids(s):
     return {
         m[1]
         for slot, o in selected_gear(s)
-        if o["name"] != "空位" and (m := re.search(r"(?:孔|Socket\s*)(\d+)", slot, re.IGNORECASE))
+        if o["name"] != "空位" and "武器宝石孔" not in slot and (m := re.search(r"(?:孔|Socket\s*)(\d+)", slot, re.IGNORECASE))
     }
 
 
@@ -56,7 +56,7 @@ def snapshot(s, char):
     wanted = [str(i) for i in saved.get("node_ids", []) if str(i) in nodes]
     jewels = [i for i in sorted(main) if nodes[i].get("is_jewel_socket")]
     existing = list(char.get("jewels", []))
-    bought = sorted({m[1] for b in s["bundles"] if (m := re.search(r"孔(\d+)", b["slot"]))})
+    bought = sorted({m[1] for b in s["bundles"] if "武器宝石孔" not in b["slot"] and (m := re.search(r"孔(\d+)", b["slot"]))})
     reviews = policy.current(s["xml"])
     target_ids = set(spec_of(ET.fromstring(s["xml"])).get("nodes", "").split(","))
     eligible = {
@@ -430,7 +430,7 @@ def locked_xml(s):
             next_id += 1
             continue
         if "武器宝石孔" in slot:
-            weapon_mods[1].extend(lines)
+            weapon_mods[2 if "副手" in slot else 1].extend(lines)
         else:
             mods.extend(lines)
         if "珠宝" in slot and not lines:

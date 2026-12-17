@@ -886,10 +886,69 @@ class PanelTests(unittest.TestCase):
             ]
         )
 
+    def test_worn_jewel_competes_for_free_and_other_socket_stays_locked(self):
+        self.char["slots"] = {
+            "珠宝(孔2491)": dict(name="种裔光泽", mods=["点燃强度提高 10%"], worn_jewel=True),
+            "珠宝(武器宝石孔)": dict(name="蓝玉", mods=["护甲提高 13%"], worn_jewel=True),
+        }
+        s = self.start(bundle("珠宝(孔2491)", gear("弱", 5, quality=0)))
+        self.assertFalse(s["blocked"])
+        self.assertEqual(s["current"]["ids"], ["", ""])
+        self.assertEqual(s["current"]["total"], 0)
+        self.assertEqual(s["current"]["deferred"], [])
+        self.assertEqual(s["bundles"][1]["lock"], "")
+        self.assertEqual(len(panel.view(s)["lockedJewels"]), 2)
+        self.assertIn("13% increased Armour", panel.translated(s["bundles"][1]["options"][""]))
+
+    def test_jewel_miss_falls_back_to_original_at_same_socket(self):
+        self.char["slots"]["珠宝(孔19598)"] = dict(name="原珠宝", mods=[], worn_jewel=True)
+        s = self.start(bundle("珠宝(孔19598)", gear("升", 5, quality=95)))
+        self.assertEqual(s["current"]["ids"], ["升"])
+        v = self.do("miss")
+        self.assertFalse(v["blocked"])
+        self.assertEqual(v["fixed"], ["珠宝(孔19598) · 原珠宝"])
+        self.assertEqual(v["deferred"], [])
+        self.assertFalse(v["rows"])
+
+    def test_weighted_market_retries_preserve_hard_filters(self):
+        self.search.stop()
+        pe = panel.pe
+        template = {"暴击率提高 #%": "crit", "火焰伤害提高 #%": "fire", "近战技能等级": "skill"}
+        q = {"query": {"filters": {"level": 70}, "stats": [{"type": "and", "filters": [
+            {"id": k, "value": {"min": v}} for k, v in (("crit", 15), ("fire", 20), ("skill", 2))
+        ]}]}}
+        profile = {"stat_weights": {"crit_chance": 0, "inc_fire": 1.4}}
+        def page(rows):
+            return dict(price_source="实时市集", total=len(rows), listings=rows)
+        with patch.object(panel.sl, "_load_cn_stats_map", return_value=template), patch.object(pe.time, "sleep"), \
+                patch.object(pe, "_fetch_market_page", side_effect=[
+                    page([]), page([gear("expensive", 90)]), page([gear("affordable", 10)])
+                ]) as fetch:
+            result = pe._fetch_and_pareto_prune(q, {}, "", "", "", 100, offense_profile=profile, budget_ex=50)
+        self.assertEqual(result["rounds"], 3)
+        self.assertEqual(len(q["query"]["stats"][0]["filters"]), 3)
+        second = fetch.call_args_list[1].args[0]["query"]
+        self.assertEqual([x["id"] for x in second["stats"][0]["filters"]], ["fire", "skill"])
+        third = fetch.call_args_list[2].args[0]["query"]
+        self.assertEqual(third["filters"], {"level": 70})
+        self.assertEqual(third["stats"][0]["filters"][-1], {"id": "skill", "value": {"min": 2}})
+        self.assertEqual(result["listings"][-1]["listing_id"], "affordable")
+
+    def test_no_relaxation_on_failed_query_or_unique(self):
+        self.search.stop()
+        pe = panel.pe
+        q = {"query": {"stats": [{"filters": [{"id": "x", "value": {"min": 10}}]}]}}
+        for rarity, total in (("unique", 0), ("rare", None)):
+            with patch.object(pe, "_fetch_market_page", return_value={
+                "price_source": "市集", "total": total, "listings": []}) as fetch:
+                pe._fetch_and_pareto_prune(q, {"rarity": rarity}, "", "", "", 100)
+                fetch.assert_called_once()
+
     def test_all_jewels_missing(self):
         s = self.start(bundle("珠宝1"), bundle("珠宝2"))
-        self.assertTrue(s["blocked"])
-        self.assertIsNone(s["current"])
+        self.assertFalse(s["blocked"])
+        self.assertEqual(s["current"]["ids"], ["", ""])
+        self.assertEqual(s["current"]["deferred"], [0, 1])
         self.assertIn("珠宝挂单", s["notice"])
 
     def test_jewel_scope_end_to_end_with_one_empty_market(self):

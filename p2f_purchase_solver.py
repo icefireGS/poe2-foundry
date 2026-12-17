@@ -73,7 +73,7 @@ def jewel_slot(slot):
 def solve(s, rescue=False, allow_shortfall=False):
     """None means proven infeasible. Never treat a timeout as proof of infeasibility."""
     model = lp.LpProblem("purchase", lp.LpMinimize)
-    rows, choices, locks, prices, free, losses, scores = [], {}, {}, [], [], [], []
+    choices, locks, prices, free, losses, scores = {}, {}, [], [], [], []
     goal = s.get("goal", "balanced")
     protected = "defense_score" if goal == "offense" else "offense_score"
     protection = []
@@ -107,7 +107,6 @@ def solve(s, rescue=False, allow_shortfall=False):
                 same_id[key].append(x)
                 if key not in s["paid"]:
                     prices.append(units(o["price_ex"]) * x)
-                rows.append(x)
             holes.append(o["holes"] * x)
             free.append(o.get("free", o["holes"]) * x)
             if not enhanced and (old_rune := o.get("replaceable")):
@@ -138,14 +137,9 @@ def solve(s, rescue=False, allow_shortfall=False):
             changed = 1 - available.get(old, 0)
             losses.append(loss * changed)
             locks[i] = (changed, resale, loss)
-    # A wardrobe upgrade can legitimately cost zero. A dedicated jewel search
-    # still needs at least one result, otherwise keep its retry workflow.
+    # Free keeps and unfilled sockets are valid even when the market has no listings.
     if not choices:
         return None
-    if s.get("jewels_only"):
-        if not rows:
-            return None
-        model += lp.lpSum(rows) >= 1
     for ids in s.get("_rejected", []):
         model += lp.lpSum(choices[i].get(k, 0) for i, k in enumerate(ids)) <= len(ids) - 1
     for group in same_id.values():
