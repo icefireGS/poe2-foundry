@@ -1,4 +1,20 @@
-# P2F 插件版启动指南
+# P2F 插件版部署与使用指南
+
+适用于 [icefireGS/poe2-foundry 的 custom 分支](https://github.com/icefireGS/poe2-foundry/tree/custom)。仓库默认分支是 `main`。需要交互采购、武器比价、BD 方案或专家扩展时，请下载 `custom` 并用 `start_full.bat` 启动。
+
+## 下载与准备
+
+准备 Windows x64 和 64 位 Python 3.12，安装时启用 pip 并将 Python 加入 PATH。在 PowerShell 中执行 `python --version` 和 `python -m pip --version` 检查安装。首次安装采购依赖需要联网。
+
+- **直接下载**　获取 [custom 分支 ZIP](https://github.com/icefireGS/poe2-foundry/archive/refs/heads/custom.zip)，完整解压到可写目录，打开包含 `p2f_start.py` 的文件夹。
+- **长期使用**　安装 Git 后，在准备存放项目的目录打开 PowerShell，执行以下命令，方便以后更新。
+
+```powershell
+git clone --branch custom --single-branch https://github.com/icefireGS/poe2-foundry.git
+cd poe2-foundry
+```
+
+已有仓库可用 `git remote get-url origin` 和 `git status -sb` 核对来源与分支。若来源不同或有未保存的改动，建议另选空目录克隆，保留原目录。
 
 ## 首次启动
 
@@ -15,10 +31,31 @@ python p2f_start.py
 
 自检会启动临时本地服务并访问首页、BD 静态文件和采购接口，运行一次 CBC 求解，随后退出。自检不验证市集登录、模型调用或真实 PoB 计算。其他平台可以尝试相同 Python 入口，当前 PoB 桥接使用 Windows x64 DLL。
 
+看到“通过 · Web、BD 静态资源、采购接口、CBC”即表示基础部署成功。新环境可能同时显示 PoB2 缺失、P2V 未接入和市集未配置。按下表选择要启用的功能。
+
+启动后访问 [本机页面](http://127.0.0.1:8765)。端口被占用时以终端打印的地址为准。浏览器扩展固定连接 P2F 的 8765 端口，使用扩展时应先关闭占用该端口的旧实例。关闭网页后服务仍会运行，在启动窗口按 Ctrl+C 才会停止。
+
+如果希望使用虚拟环境，在项目根目录改用以下命令。以后启动只需最后一行。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe p2f_start.py --install --check
+.\.venv\Scripts\python.exe p2f_start.py
+```
+
 ## 按需接入
 
+| 想使用的功能 | 还要准备什么 | 如何验证 |
+| --- | --- | --- |
+| 离线图鉴、本地采购求解 | 无 | 运行自检 |
+| 独立武器比价 | 国服市集配置 | 查询一种武器，检查挂单或接口提示 |
+| AI 专家 | 模型服务和密钥 | 在聊天页发送一条测试问题 |
+| 角色 DPS、EHP 实算 | PoB2 和可解析的角色资料 | 导入后检查主技能、武器组及实算状态 |
+| 自用库存、流派画像等联动 | P2V 和相应数据 | 自检确认接入，再核对实际库存或画像 |
+
+
 - AI 在网页设置中心选择模型和服务商，填写自己的 API Key。
-- PoB 实算需要解压好的 PoB2 Windows x64 运行目录，包含 `lua51.dll`、`HeadlessWrapper.lua`、`Data`。默认寻找项目同级的 `pob2`。
+- PoB 实算需要解压好的 [PoB2 Windows x64](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/releases) 运行目录，包含 `lua51.dll`、`HeadlessWrapper.lua`、`Data/Gems.lua`。默认寻找项目同级的 `pob2`。
 - P2V 默认寻找同级的 `poe2-vault`。自用库存、国际服流派画像、市场材料行情和部分评分依赖它的代码或本地数据。没有 P2V 时可使用独立的采购求解器。缺少市场数据时汇率可能使用默认估计，按实时价格采购前应核对汇率。
 - 旧鉴宝工具默认寻找同级的 `poe2-cn-appraiser`。它只作为部分配置和数据的备选来源。
 - 浏览器扩展在扩展管理中选择加载已解压的 `p2f-browser-ext` 目录。
@@ -28,6 +65,7 @@ python p2f_start.py
 ```powershell
 $env:POB2_DIR = "D:\Games\PoB2"
 $env:P2V_ROOT = "D:\Tools\poe2-vault"
+$env:APPRAISER_ROOT = "D:\Tools\poe2-cn-appraiser"
 python p2f_start.py --check
 python p2f_start.py
 ```
@@ -41,6 +79,20 @@ python p2f_start.py
 ```
 
 请勿分享 `.purchase_data`、`.env`、角色快照、日志或浏览器登录凭据。若仅需离线浏览，可不配置市集。
+
+### 浏览器扩展
+
+在 Chrome 打开 `chrome://extensions`，或在 Edge 打开 `edge://extensions`。启用开发者模式，点击「加载已解压的扩展程序」，选择项目里的 `p2f-browser-ext` 文件夹。确认 P2F 在 8765 端口运行，再打开扩展设置采购范围。
+
+扩展同步市集 Cookie 需要本机 P2V 服务运行在 8766 端口。若已配置独立的 `.purchase_data/trade.json`，P2F 会优先读取它。同步后仍提示登录失效时，先核对该文件中的赛季与登录信息。只使用 P2F 时可直接维护这个文件。
+
+## 从角色导入到采购完成
+
+1. **区分自己和目标角色**　在聊天中明确说明“这是我自己的国服角色”，附上自己的 WeGame 分享链接。其他人的链接放入右侧「BD 方案」的「对比报告」，选择国服分享或忍者网目标进行比较。先核对等级、主技能和武器组，缺少实算结果时请检查 PoB2 和导入内容。
+2. **设置采购范围**　勾选允许更换的部位和武器组。勾选后仍可保留原装或留空。未选部位按现有装备参与计算。填写总预算、整套最低需求和优化方向。
+3. **提交采购需求**　例如“预算 8D，只考虑项链和胸甲，满足已填的精魂、抗性、生命和技能等级要求，优先最低成本”。在采购卡片核对方案、符文和价格，打开挂单后在游戏内交易。
+4. **逐件确认**　交易后手动标记已购买。挂单失效则点「没买到」重新计算。系统无法自动识别游戏内成交。若保留已购或原装后无解，先核对建议更换的物品与损失，再决定是否接受。
+5. **完成构筑**　购齐后确认装备与珠宝，使用 PoB 优化天赋，在「BD 方案」核对最终方案与目标差异。比较 DPS 前确认双方技能和计算条件一致。
 
 ## 跨部位比价
 
@@ -57,3 +109,24 @@ python p2f_start.py
 ```json
 {"category":"匕首","metric":"pdps","minimum":280.89,"level":50,"budget_d":8}
 ```
+
+## 更新与排错
+
+停止服务，先备份本地配置与角色数据。按实际存在的文件保留 `.purchase_data/`、`.env`、`my_cn_character.json`、角色快照和 `output/runtime_settings.json` 等私有数据。备份请放在仓库外。
+
+Git 安装时先执行 `git status -sb`，确认位于 `custom` 且没有待处理的本地修改，再执行以下命令。使用虚拟环境时将 `python` 换成该环境的解释器。
+
+```powershell
+git pull --ff-only origin custom
+python p2f_start.py --install --check
+python p2f_start.py
+```
+
+ZIP 安装时将新版解压到新目录，迁移个人配置与数据，重新执行首次启动步骤。更新后强制刷新网页，并在扩展管理页重新加载扩展。更换目录后需从新路径加载扩展。
+
+| 现象 | 排查步骤 |
+| --- | --- |
+| 没有采购或 BD 方案入口 | 核对 custom 分支、启动脚本、终端显示的网址，关闭旧实例后重新启动 |
+| 依赖安装失败 | 用同一个 Python 检查 pip、网络和项目目录写权限，重试 `--install --check` |
+| PoB2 无法实算 | 检查 Python 与 PoB2 均为 64 位，确认运行文件直接位于指定目录，在设置环境变量的窗口启动 |
+| 查不到挂单 | 先检查登录、赛季、限速和接口错误，再放宽筛选条件。请求失败时无法判断市场有无货源 |

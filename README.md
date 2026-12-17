@@ -1,4 +1,4 @@
-> **插件版** 请先阅读 [独立安装和自检指南](PORTABLE.md)。Windows 使用 `start_full.bat` 加载交互采购、BD 和专家扩展。基础版启动方式见下文。
+> **插件版** 请先阅读 [P2F 部署与使用指南](PORTABLE.md)，下载本仓库的 `custom` 分支。Windows 使用 `start_full.bat` 加载交互采购、BD 和专家扩展。基础版启动方式见下文。
 
 <p align="center">
   <img src="assets/poe2-foundry-readme-banner.jpg" alt="PoE2 Foundry (P2F) Banner" width="100%" />
@@ -131,6 +131,19 @@ flowchart LR
 ---
 
 ## 快速启动
+
+### Windows 插件版
+
+```powershell
+git clone --branch custom --single-branch https://github.com/icefireGS/poe2-foundry.git
+cd poe2-foundry
+python p2f_start.py --install --check
+python p2f_start.py
+```
+
+推荐 Python 3.12 x64。市集登录、PoB2、P2V、浏览器扩展和更新步骤见[部署与使用指南](PORTABLE.md)。
+
+### 上游基础版
 
 > 📖 第一次使用？先看 **[图文教程 TUTORIAL.md](TUTORIAL.md)**（也可直接打开自包含网页版 `TUTORIAL.html`）：安装、接入模型、九大图鉴、天赋算点全流程，均配界面截图。
 
