@@ -12,6 +12,7 @@ import p2f_anoint as oils
 PROMPT = """
 仅在用户要求设计或重构完整 BD 方案时，将方案放进一个 ```p2f-bd 代码块，内容是严格 JSON：
 {"title":"构筑名","summary":"运转机制和关键门槛","skills":[{"main":"主技能","supports":["辅助"],"weapon_sets":[1]}],"gear":[{"slot":"部位","name":"装备或底材","mods":["核心词缀"],"runes":["符文"],"anoint":"仅项链填写已核实的涂油天赋名"}],"passives":["核心天赋"],"notes":["注意事项"]}
+项链新增涂油必须排除目标天赋树计划分配的所有节点，包括后续升级和武器组专属节点。
 镶嵌宝石（Bejewelled）武器只允许宝石孔，runes 留空。加工仅采纳求解器已验证的确定性方案，随机工艺不得参与预算或补足属性。
 填全有依据的技能组、装备、珠宝、升华和天赋。缺失写在 notes。不要输出虚构数据、报价或购物清单。聊天正文只写关键取舍和风险。
 已有导入档案和采购方案自动展示在右侧 BD 方案页，单纯导入、分析和采购不生成代码块，也不要口述整套清单。
@@ -159,7 +160,7 @@ def purchase(db, s):
 
     p = s.get("current")
     from p2f_augments import invalid_placements
-    if not p or s.get("blocked") or s.get("proposal") or invalid_placements(s, p):
+    if not p or s.get("blocked") or s.get("proposal") or invalid_placements(s, p) or oils.conflicts(s, p):
         return None
     final = s.get("final_tree") or {}
     out = sheet(
@@ -314,6 +315,11 @@ def view(db, body):
         extract(check)
         if "bd_plan" in check:
             out = sheet({"skill_groups": [], "equipped_items": []}, "专家建议 · 未实算")
+            planned = {name.strip().casefold() for name in lines(d.get("passives"))}
+            excluded = set()
+            if body.get("marker") and any(x.get("anoint") for x in d["gear"]):
+                xml = ep.snapshot([{"role": "user", "content": body["marker"]}])
+                excluded = oils.target_nodes(xml)
             out.update(
                 title=d["title"],
                 summary=str(d.get("summary", "")),
@@ -331,7 +337,9 @@ def view(db, body):
                             (
                                 dict(r, suggested=True)
                                 for r in oils.catalogue()
-                                if r["name"] == x.get("anoint") or r["english_name"] == x.get("anoint")
+                                if x.get("anoint") in (r["name"], r["english_name"])
+                                and r["node_id"] not in excluded
+                                and not planned.intersection((r["name"].casefold(), r["english_name"].casefold()))
                             ),
                             None,
                         )

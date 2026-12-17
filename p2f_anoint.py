@@ -3,6 +3,7 @@
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from functools import lru_cache
 from pathlib import Path
 
@@ -99,14 +100,48 @@ def quote(row, market):
     return dict(row, prices=costs, cost=math.ceil(sum(costs) * 10 - 1e-8), board=market.get("time", ""))
 
 
+def target_nodes(xml):
+    """Only the active target spec, including allocations for every weapon set."""
+    import p2f_weapon_sets as ws
+
+    if not xml:
+        return set()
+    spec = ws.spec(ET.fromstring(xml))
+    if spec is None:
+        return set()
+    ids = {v.strip() for v in spec.get("nodes", "").split(",") if v.strip()}
+    for child in spec.iter():
+        if child.tag.lower() in ("node", "passive"):
+            node = child.get("nodeId") or child.get("id", "")
+            if node.isdigit():
+                ids.add(node)
+    for group in ws.nodes(spec).values():
+        ids.update(group)
+    return ids
+
+
+def conflicts(s, plan):
+    oil = (plan or {}).get("anoint")
+    if not oil or oil.get("existing"):
+        return False
+    try:
+        return str(oil.get("node_id")) in target_nodes(s.get("xml"))
+    except (ET.ParseError, ValueError):
+        return False
+
+
 def shortlist(s, seed, cash):
     from p2f_procurement_expert import _parse_offense_mods
 
     profile = s["profile"]
     used = set(map(str, seed["node_ids"])) | set(map(str, s["tree_context"].get("current", [])))
+    used.update(target_nodes(s.get("xml")))
+    for group in s["tree_context"].get("weapon_sets", {}).values():
+        used.update(map(str, group))
+    used.update(map(str, ((s.get("final_tree") or {}).get("plan") or {}).get("node_ids", [])))
     rows = []
     for r in catalogue():
-        if r["node_id"] in used:
+        if str(r["node_id"]) in used:
             continue
         q = quote(r, s["oil_market"])
         if not q or q["cost"] > cash:

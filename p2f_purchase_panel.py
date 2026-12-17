@@ -1176,6 +1176,10 @@ def view(s):
             notice="旧方案把武器宝石孔当作增幅器孔，请重算剩余装备。",
         )
         return result
+    if oils.conflicts(s, p):
+        result.update(blocked=True, pending=False, finalTree=None,
+                      notice=f"旧方案涂油「{p['anoint']['name']}」与目标天赋树重复，请重算剩余装备。已购记录保留。")
+        return result
     result["checks"] = p.get("checks", [])
     result["augmentInfo"] = s.get("augment_info")
     result["finishes"] = p.get("finishes", [])
@@ -1328,6 +1332,8 @@ def action(body):
             raise ValueError("暂无采购计划。")
         if s["rev"] in JOBS:
             raise ValueError("PoB 正在计算，请等待本轮完成。")
+        if cmd in ("finish", "accept", "buy") and oils.conflicts(s, s.get("proposal") or s.get("current")):
+            raise ValueError("旧方案涂油与目标天赋树重复，请先重算剩余装备。")
         if cmd in ("finish", "accept", "buy") and augments.invalid_placements(
             s, s.get("proposal") or s.get("current")
         ):
@@ -1343,7 +1349,7 @@ def action(body):
             s.pop("tree_error", None)
             save(s)
             return view(s)
-        if cmd == "replan" and augments.invalid_placements(s, s.get("current")):
+        if cmd == "replan" and (augments.invalid_placements(s, s.get("current")) or oils.conflicts(s, s.get("current"))):
             s.pop("final_tree", None)
         if s.get("final_tree") and cmd != "archive":
             raise ValueError("已锁定最终方案。需要修改时请先返回采购。")

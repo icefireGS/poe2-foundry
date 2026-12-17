@@ -15,7 +15,7 @@ class AnointTests(unittest.TestCase):
         self.state = {
             "bundles": [{"slot": "项链", "options": {"": self.amulet}, "lock": ""}],
             "tree_context": {"seed": {"node_ids": ["1"]}},
-            "xml": "x",
+            "xml": "<PathOfBuilding2/>",
             "budget": 200,
             "paid": {},
             "retired": [],
@@ -39,6 +39,31 @@ class AnointTests(unittest.TestCase):
         with patch.object(oils, "catalogue", return_value=[self.row]):
             self.assertEqual(oils.shortlist(self.state, {"node_ids": [self.row["node_id"]]}, 200), [])
         self.assertFalse(oils.eligible({"name": "项链", "mods": ["Allocates Flamekeeper"]}))
+
+    def test_target_allocations_excluded_before_quote(self):
+        node = self.row["node_id"]
+        for allocation in (f'<Spec nodes="2, {node}"/>', f'<Spec><Passive nodeId="{node}"/></Spec>',
+                           *(f'<Spec><WeaponSet{i} nodes="{node}"/></Spec>' for i in range(1, 4))):
+            self.state["xml"] = f'<Build><Tree activeSpec="2"><Spec nodes="1"/>{allocation}</Tree></Build>'
+            with patch.object(oils, "catalogue", return_value=[self.row]), patch.object(oils, "quote") as quote:
+                self.assertEqual(oils.shortlist(self.state, {"node_ids": ["1"]}, 200), [])
+                quote.assert_not_called()
+            self.assertTrue(oils.conflicts(self.state, {"anoint": self.row}))
+            self.assertFalse(oils.conflicts(self.state, {"anoint": dict(self.row, existing=True)}))
+        self.state["xml"] = f'<Build><Tree activeSpec="2"><Spec nodes="{node}"/><Spec nodes="1"/></Tree></Build>'
+        self.assertFalse(oils.conflicts(self.state, {"anoint": self.row}))
+
+    def test_expert_draft_excludes_planned_anoint(self):
+        draft = dict(title="test", skills=[{"main": "attack"}], gear=[
+            {"slot": "项链", "name": "项链", "anoint": self.row["name"]}
+        ], passives=[self.row["english_name"]])
+        body = dict(kind="expert", draft=draft)
+        self.assertIsNone(bd.view(None, body)["gear"][0]["anoint"])
+        draft["passives"] = []
+        self.assertTrue(bd.view(None, body)["gear"][0]["anoint"]["suggested"])
+        xml = '<Build><Tree><Spec nodes="' + self.row["node_id"] + '"/></Tree></Build>'
+        with patch("p2f_expert_pob.snapshot", return_value=xml):
+            self.assertIsNone(bd.view(None, dict(body, marker="target"))["gear"][0]["anoint"])
 
     def run_compare(self, boosted, cost=120):
         chosen = dict(self.plan, total=cost, removed_rune_lines=[], res_gaps={}, deferred=[])
