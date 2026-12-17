@@ -112,7 +112,15 @@ python p2f_start.py
 
 ## 更新与排错
 
-**插件版请通过 Fork 的 `custom` 分支更新。** 「设置中心 → 数据与上游版本」仅查询上游发布说明。内置安装已禁用，维护者评估后才会将选定改动合入 Fork。请使用下方 Git 或 ZIP 方式。
+**定制版只从 [icefireGS/poe2-foundry 的 custom 分支](https://github.com/icefireGS/poe2-foundry/tree/custom) 自动更新。** 已安装旧版的用户需先按下方手动步骤更新一次，之后按安装方式处理。
+
+- **Git 安装**　使用 `start_full.bat`、`python p2f_start.py` 或 `p2f_win_launcher.py` 启动新服务时，启动器先检查并尝试快进到远端 custom。更新成功后自动重新加载启动器。自检 `--check` 跳过更新。运行中的网页不会安装或重启服务。
+- **保护本地修改**　若分支或仓库不匹配、有已跟踪文件改动、历史分叉或文件冲突，启动器跳过更新。网络不可用时可继续使用本地版本。不会自动暂存或强制重置本地修改。
+- **关闭自动更新**　在 PowerShell 执行 `$env:P2F_AUTO_UPDATE = "0"` 后从同一窗口启动。执行 `Remove-Item Env:P2F_AUTO_UPDATE` 可恢复默认行为。
+- **ZIP 安装**　缺少 Git 历史，请使用设置页的「下载定制版 ZIP」按下方步骤更新。
+- **上游监控**　打开页面或在「设置中心 → 数据与版本更新」点击「检查版本」，可查看定制版提交、上游 main 提交和最新 Release。上游变更由维护者评估后合入，网页不接受安装请求。
+
+### 手动更新
 
 停止服务，先备份本地配置与角色数据。按实际存在的文件保留 `.purchase_data/`、`.env`、`my_cn_character.json`、角色快照和 `output/runtime_settings.json` 等私有数据。备份请放在仓库外。
 

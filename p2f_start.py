@@ -1,5 +1,6 @@
 """Install the single procurement dependency locally, then run the plugin entry point."""
 import argparse
+import os
 import importlib.metadata
 import json
 import importlib
@@ -63,6 +64,14 @@ def main():
     args = parser.parse_args()
     if sys.version_info < (3, 10):
         parser.error("插件版需要 Python 3.10 或更高版本")
+    if not args.check and not os.environ.pop("P2F_UPDATED_ONCE", ""):
+        from updater import update_on_start
+        changed, message = update_on_start()
+        print("[P2F]", message, flush=True)
+        if changed:
+            # Reload the updated launcher and its requirements without a second fetch.
+            return subprocess.call([sys.executable, str(ROOT / "p2f_start.py"), *sys.argv[1:]],
+                                   cwd=ROOT, env={**os.environ, "P2F_UPDATED_ONCE": "1"})
     sys.path.insert(0, str(LIB))
     if not ready() and args.install:
         subprocess.run([sys.executable, "-m", "pip", "install", "--only-binary=:all:", "--upgrade",

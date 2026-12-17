@@ -660,7 +660,7 @@
     <div class="conv-list" id="conv-list"></div>
     <div class="conv-footer">
       <button class="btn btn-gold-outline" id="update-pill-btn" style="display:none;width:100%;font-size:12px" onclick="openSettings(true);switchSettingsPane('stats')">
-        查看上游版本说明
+        查看版本变化
       </button>
       <button class="btn" style="width:100%" onclick="openSettings(true)">
         <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -1139,7 +1139,7 @@
       <nav class="settings-nav">
         <button class="settings-nav-btn active" id="snav-api" onclick="switchSettingsPane('api')">模型与 API</button>
         <button class="settings-nav-btn" id="snav-limits" onclick="switchSettingsPane('limits')">检索与返回上限</button>
-        <button class="settings-nav-btn" id="snav-stats" onclick="switchSettingsPane('stats')">数据与上游版本</button>
+        <button class="settings-nav-btn" id="snav-stats" onclick="switchSettingsPane('stats')">数据与版本更新</button>
       </nav>
 
       <!-- Pane 1: 模型与 API -->
@@ -1309,9 +1309,9 @@
         </div>
       </div>
 
-      <!-- Pane 3: 本地数据与上游版本 -->
+      <!-- Pane 3: 本地数据与版本更新 -->
       <div class="settings-pane" id="spane-stats">
-        <div class="set-group-title">上游版本（只读）</div>
+        <div class="set-group-title">定制版更新与上游监控</div>
         <div style="padding:12px 14px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;gap:10px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
             <div style="font-size:13px">
@@ -1319,10 +1319,12 @@
               <span id="upd-latest-badge" style="margin-left:8px;font-size:12px;color:var(--muted)">尚未检查</span>
             </div>
             <div style="display:flex;gap:6px">
-              <button class="btn" id="upd-check-btn" onclick="checkAppUpdate(false)">检查上游版本</button>
+              <button class="btn" id="upd-check-btn" onclick="checkAppUpdate(false)">检查版本</button>
             </div>
           </div>
-          <div style="font-size:12px;color:var(--muted)">上游改动由维护者评估后合入 custom 分支，此处仅展示发布说明。</div>
+          <div style="font-size:12px;color:var(--muted)"><div id="fork-state">定制版 · custom</div>
+            <div id="source-state">上游 · main（仅监控，由维护者评估后合入）</div>
+            <a href="https://github.com/icefireGS/poe2-foundry/archive/refs/heads/custom.zip" target="_blank" rel="noopener">下载定制版 ZIP</a></div>
           <div id="upd-status" style="font-size:12px;color:var(--muted);line-height:1.55"></div>
           <div id="upd-notes" style="display:none;max-height:110px;overflow-y:auto;padding:8px 10px;background:var(--panel);border:1px solid var(--border-subtle);border-radius:6px;font-size:11.5px;color:var(--muted);white-space:pre-wrap;line-height:1.5"></div>
         </div>
@@ -2126,17 +2128,26 @@ async function checkAppUpdate(silent = false) {
   const notes = document.getElementById("upd-notes");
   const pill = document.getElementById("update-pill-btn");
   btn.disabled = true;
-  if (!silent) st.textContent = "正在检查上游版本…";
+  if (!silent) st.textContent = "正在检查版本…";
   try {
     const info = await fetch("/api/update_check").then(r => r.json());
-    if (!info.ok) throw new Error(info.error || "检查失败");
+    const fork = info.custom || {}, upstream = info.upstream || {};
+    const local = info.local_sha;
+    const differs = local && fork.sha && local !== fork.sha;
     document.getElementById("upd-cur-ver").textContent = "v" + info.current_version;
-    badge.textContent = "上游发布版本 v" + info.latest_version;
-    st.textContent = info.release_name || "";
-    notes.textContent = info.release_notes || "";
-    notes.style.display = notes.textContent ? "block" : "none";
-    pill.textContent = "上游 v" + info.latest_version + " · 查看说明";
-    pill.style.display = info.has_update ? "block" : "none";
+    badge.textContent = local ? "本地提交 · " + local.slice(0, 8) : "";
+    const forkLabel = fork.sha ? fork.sha.slice(0, 8) + " · " + fork.title : fork.error;
+    document.getElementById("fork-state").textContent = "定制版 custom · " + forkLabel;
+    const sourceLabel = upstream.sha ? upstream.sha.slice(0, 8) + " · " + upstream.title : upstream.error;
+    const status = upstream.included === true ? "本地已包含" : "仅监控，由维护者评估后合入";
+    document.getElementById("source-state").textContent = "上游 main · " + sourceLabel + "（" + status + "）";
+    st.textContent = info.skipped || (differs ? "定制版提交不同，重新启动 start_full.bat 时尝试快进更新。"
+      : fork.sha ? "定制版与远端一致。" : "无法确认定制版状态。");
+    notes.textContent = info.ok ? "上游发布 v" + info.latest_version + "\n" + info.release_notes : info.error;
+    notes.style.display = "block";
+    const review = upstream.included === false || info.has_update;
+    pill.textContent = differs ? "定制版有差异 · 查看" : "上游版本 · 查看";
+    pill.style.display = differs || review ? "block" : "none";
   } catch (e) {
     if (!silent) st.textContent = "检查失败：" + e.message;
   } finally {

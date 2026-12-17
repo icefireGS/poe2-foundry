@@ -21,7 +21,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parent
-WEB_UI = ROOT / "p2f_run_with_plugins.py"
+WEB_UI = ROOT / "p2f_start.py"
 LOG_FILE = ROOT / "p2f_server.log"
 
 
@@ -56,7 +56,7 @@ def main() -> int:
 
     log_f = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
     subprocess.Popen(
-        [str(py_exe), "-u", str(WEB_UI)],
+        [str(py_exe), "-u", str(WEB_UI), "--install"],
         cwd=str(ROOT),
         env=env,
         stdin=subprocess.DEVNULL,

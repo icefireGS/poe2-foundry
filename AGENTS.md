@@ -6,4 +6,4 @@
 
 保留上游署名和许可。同步上游时先检查差异，保留 Fork 的定制功能，合并后运行测试。日常提交不改动 `main`，不向上游推送或自动创建 PR。
 
-内置更新器仅查询上游发布信息。同步上游时保留直接安装禁用逻辑，运行 `python -m unittest tests.test_updater` 验证。上游改动经维护者评估后再合入 `custom`。
+定制版启动时仅允许从 icefireGS/poe2-foundry 的 custom 分支快进更新。网页只读监控定制版和上游，禁止通过接口指定安装地址。同步上游时保留这两项限制，运行 `python -m unittest tests.test_updater` 验证。上游改动经维护者评估后再合入 `custom`。
