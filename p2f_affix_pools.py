@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 
 import p2f_stat_priorities as priorities
+import p2f_unique_pools as unique
+import p2f_affix_rules as rules
 
 ROOT = Path(__file__).resolve().parent / "output"
 ALIASES = {"左戒": "戒指", "右戒": "戒指", "胸甲": "护甲", "翠绿": "翡翠"}
@@ -135,8 +137,9 @@ def heart_targets(entry, rows):
 
 
 def category(entry):
-    if is_heart(entry):
-        return HEART
+    special = unique.special(entry.get("live_item_name"), entry.get("name"))
+    if special:
+        return special
     base = str(entry.get("base_type") or "").strip()
     slot = str(entry.get("slot") or "")
     return bases().get(base.lower(), ALIASES.get(base, base)) or ALIASES.get(slot, slot)
@@ -171,8 +174,11 @@ def collect(entries, db=None):
         for entry in entries:
             slot = str(entry.get("slot") or "")
             cat = category(entry)
-            if cat == HEART:
-                slots[slot] = [HEART]
+            if cat in unique.NAMES:
+                slots[slot] = [cat]
+                continue
+            if str(entry.get("rarity", "")).lower() in ("unique", "暗金"):
+                # A named unique without an independent pool cannot roll arbitrary rare mods.
                 continue
             if cat not in known:
                 fallback = "珠宝" if "珠宝" in slot else ALIASES.get(slot, slot)
@@ -191,7 +197,10 @@ def collect(entries, db=None):
             continue
         text = m["text"]
         norm = priorities.normalize(text)
-        family = (norm, m.get("source"), m.get("affix_type"))
+        families = m.get("mod_family") or []
+        if isinstance(families, str):
+            families = [families]
+        family = (norm, m.get("source"), m.get("affix_type"), tuple(families))
         nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", text)]
         roll = sum(nums) / len(nums) if nums else 0
         prev = groups[cat].get(family)
@@ -201,15 +210,21 @@ def collect(entries, db=None):
         local = m.get("category_group") in ("手套", "鞋子", "胸甲", "头盔", "副手", "单手武器", "双手武器")
         sid = ids.get(norm + "(区域)") if local else None
         groups[cat][family] = dict(text=text, key=key, id=sid or ids.get(norm, ""),
-                                   roll=roll, source=m.get("source"), side=m.get("affix_type"))
+                                   roll=roll, source=m.get("source"), side=m.get("affix_type"), families=families)
     pools = {cat: list(rows.values()) for cat, rows in groups.items()}
     targets = {}
-    if HEART in selected:
-        pools[HEART] = heart_rows()
-        targets = {e["slot"]: heart_targets(e, pools[HEART]) for e in entries if is_heart(e) and e.get("slot")}
+    for cat in sorted(selected.intersection(unique.NAMES)):
+        try:
+            pools[cat] = heart_rows() if cat == HEART else unique.variants(cat)
+        except (OSError, ValueError, KeyError):
+            pools[cat] = []
+        for e in entries:
+            if e.get("slot") and category(e) == cat:
+                match = heart_targets if cat == HEART else unique.targets
+                targets[e["slot"]] = match(e, pools[cat])
     if not pools:
         return {}
-    digest = hashlib.sha256(json.dumps([slots, pools, targets], sort_keys=True).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(json.dumps([2, slots, pools, targets], sort_keys=True).encode()).hexdigest()[:16]
     return dict(slots=slots, pools=pools, targets=targets, digest=digest)
 
 
@@ -227,7 +242,7 @@ def latest(db=None):
 def prompt(data):
     targets = {sid for group in data.get("targets", {}).values() for sid in group}
     return {cat: [f"{i} {r['source']} {r['side']} {r['text']}"
-                  + ("（目标已有）" if cat == HEART and r["id"] in targets else "")
+                  + ("（目标已有）" if cat in unique.NAMES and r["id"] in targets else "")
                   for i, r in enumerate(rows)]
             for cat, rows in data["pools"].items()}
 
@@ -240,12 +255,24 @@ def assign(profile, data, overrides=None):
     result = {}
     for cat, rows in data["pools"].items():
         chosen = overrides.get(cat) if isinstance(overrides, dict) and not custom else None
+        # Indexes are unique within a class. Keep the database side even if the model
+        # put a numbered stat under the wrong label (e.g. an affinity under "前缀").
+        by_index = defaultdict(list)
+        if isinstance(chosen, dict):
+            for table in chosen.values():
+                if isinstance(table, dict):
+                    for k, value in table.items():
+                        by_index[k].append(value)
         weighted = {}
         variants = []
+        origins = defaultdict(list)
         for i, row in enumerate(rows):
             key = row["key"]
             w = base.get(key, 0)
-            explicit = chosen.get(str(i)) if isinstance(chosen, dict) else None
+            side_weights = chosen.get(row["side"], chosen) if isinstance(chosen, dict) else {}
+            explicit = side_weights.get(str(i)) if isinstance(side_weights, dict) else None
+            if explicit is None and len(by_index[str(i)]) == 1:
+                explicit = by_index[str(i)][0]
             if type(explicit) in (float, int) and math.isfinite(explicit) and (not key or w > 0):
                 w = min(2.5, max(0, explicit))
             elif not custom and w and key in priorities.PROBES:
@@ -253,37 +280,48 @@ def assign(profile, data, overrides=None):
                 sample = re.search(r"\d+", priorities.PROBES[key])
                 if sample and row["roll"] and ("%" in row["text"]) == ("%" in priorities.PROBES[key]):
                     w = min(2.5, w * max(0.65, min(1.4, math.sqrt(row["roll"]/float(sample[0])))))
-            if not row["id"] or row["source"] == "被腐化":
+            if not row["id"] or (cat not in unique.NAMES and row["side"] not in ("前缀", "后缀")):
                 continue
             sid = row["id"]
-            if cat == HEART:
-                variants.append(dict(row, weight=round(w, 2)))
+            origins[sid].append(dict(side=row["side"], families=row.get("families", []), category=cat,
+                                     weight=round(w, 2), roll=row["roll"]))
+            variants.append(dict(row, weight=round(w, 2)))
             if sid not in weighted or weighted[sid]["weight"] < w:
                 weighted[sid] = dict(row, weight=round(w, 2))
-        result[cat] = dict(count=len(rows), stats=weighted)
-        if cat == HEART:
-            result[cat].update(variants=variants, missing=not variants, expert=bool(chosen))
-    profile["affix_pools"] = dict(slots=data["slots"], digest=data["digest"], categories=result, targets=data.get("targets", {}),
+        for sid, row in weighted.items():
+            row["origins"] = origins[sid]
+        result[cat] = dict(count=len(rows), stats=weighted, variants=variants,
+                           missing=not variants, expert=bool(chosen), special=cat in unique.NAMES)
+    profile["affix_pools"] = dict(version=2, slots=data["slots"], digest=data["digest"], categories=result, targets=data.get("targets", {}),
                                   source="手动权重" if custom else "专家与规则" if overrides else "按类别规则计算")
 
 
-def heart_priority(profile, entry):
+def unique_priority(profile, entry):
     """Select one legal search anchor. Full rolls are still compared in PoB."""
-    if not is_heart(entry):
+    cat = unique.special(entry.get("name"))
+    if not cat:
         return None
     data = profile.get("affix_pools") or {}
-    pool = data.get("categories", {}).get(HEART, {})
+    pool = data.get("categories", {}).get(cat, {})
     stats = pool.get("stats", {})
     if not stats:
         return None
-    targets = heart_targets(entry, pool["variants"])
+    targets = (heart_targets if cat == HEART else unique.targets)(entry, pool.get("variants", []))
+    if not pool.get("expert") and cat != HEART:
+        return targets[0] if targets else None
     if not pool.get("expert"):
         # Rule-only orders lack per-ID weights for extra damage. Keep that target as a search lead.
         extra = next((sid for sid in targets if "of Damage as Extra" in stats[sid]["english"]), None)
         if extra:
             return extra
     positive = [sid for sid, row in stats.items() if row["weight"] > 0]
+    if not positive and not pool.get("expert"):
+        return targets[0] if targets else None
     return max(positive, key=lambda sid: (stats[sid]["weight"], sid in targets), default=None)
+
+
+def heart_priority(profile, entry):
+    return unique_priority(profile, entry) if is_heart(entry) else None
 
 
 def for_item(profile, entry, slot=None, mods=None, ids=None):
@@ -292,15 +330,21 @@ def for_item(profile, entry, slot=None, mods=None, ids=None):
         return profile
     categories = pools["categories"]
     cat = category(entry)
-    matches = [cat] if cat in categories or cat == HEART else pools["slots"].get(slot or entry.get("slot"), [])
+    if str(entry.get("rarity", "")).lower() in ("unique", "暗金") and cat not in unique.NAMES:
+        return profile
+    matches = [cat] if cat in categories or cat in unique.NAMES else pools["slots"].get(slot or entry.get("slot"), [])
     stats = {}
     for c in matches:
         for sid, r in categories.get(c, {}).get("stats", {}).items():
-            if sid not in stats or r["weight"] > stats[sid]["weight"]:
+            if sid not in stats:
                 stats[sid] = r
+            else:
+                existing = stats[sid]
+                stats[sid] = dict(max((existing, r), key=lambda x: x["weight"]),
+                                  origins=existing.get("origins", []) + r.get("origins", []))
     if not stats:
-        if cat == HEART and profile.get("item_stats"):
-            return dict(profile, item_stats={}, item_category=HEART, pool_jewel_type=None)
+        if cat in unique.NAMES and profile.get("item_stats"):
+            return dict(profile, item_stats={}, item_category=cat, pool_jewel_type=None)
         return profile
     # Keep intrinsic item mechanics (e.g. shield armour converted to damage) outside trade filters.
     weights = dict(profile.get("stat_weights", {}))
@@ -320,7 +364,8 @@ def for_item(profile, entry, slot=None, mods=None, ids=None):
                 totals[row["key"]].append(row["weight"])
         weights.update({key: sum(ws)/len(ws) for key, ws in totals.items()})
     item_type = matches[0] if len(matches) == 1 and re.fullmatch(r"(失落的)?(红玉|蓝玉|翡翠|宝钻)", matches[0]) else None
-    return dict(profile, stat_weights=weights, item_stats=stats, pool_jewel_type=item_type, item_category=cat)
+    return dict(profile, stat_weights=weights, item_stats=stats, pool_jewel_type=item_type, item_category=cat,
+                affix_limits=rules.limits(entry))
 
 
 def matching_ids(stats, mods, ids):

@@ -1518,7 +1518,7 @@ def _fetch_and_pareto_prune(
     """One exact query and up to two bounded retries, retaining every valid market candidate."""
     offense_profile = affix_pools.for_item(offense_profile or {}, entry)
     current = payload
-    anchor = affix_pools.heart_priority(offense_profile, entry)
+    anchor = affix_pools.unique_priority(offense_profile, entry)
     if anchor:
         q = payload["query"]
         original = evidence.target_stats(entry, sl._load_cn_stats_map(), sl._norm_stat)
@@ -1527,6 +1527,8 @@ def _fetch_and_pareto_prune(
             current = dict(payload, query=dict(q, stats=[{"type": "and", "filters": [{"id": anchor}]}]))
         else:
             anchor = None
+    from p2f_affix_rules import legal
+    current = legal(current, entry, offense_profile)
     pooled = {}
     for step in range(3):
         result = _fetch_market_page(current, entry, base_url, league, cookie, div_rate, rates,
@@ -1974,7 +1976,7 @@ def _solve_mckp_dp(
         pw = 2.1 if "P0" in prio_s else (1.35 if "P1" in prio_s else 0.90)
         is_uniq = (str(bundle.get("rarity") or "").lower() == "unique") and not cand.get("is_transitional")
         is_jewel_b = ("珠宝" in str(bundle.get("slot") or "")) or ("jewel" in str(bundle.get("slot") or "").lower())
-        is_rand_uniq = any(k in f"{bundle.get('resolved_name', '')} {cand.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权"))
+        is_rand_uniq = evidence.random_unique(bundle.get("resolved_name"), cand.get("name"))
         is_off = _is_offense_slot(str(bundle.get("slot") or ""))
         # 只有真正绑定构筑机制、且身上尚未拥有的非珠宝 P0 核心暗金（如欧罗/索伏）才给启动加分；已拥有同款暗金升级只看真实 PoB 净提升！
         core_bonus = (18.0 if "P0" in prio_s else 6.0) if (is_uniq and not is_jewel_b and not is_rand_uniq and not bundle.get("already_owned")) else 0.0

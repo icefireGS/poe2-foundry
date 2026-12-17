@@ -706,17 +706,33 @@ def refresh_pool_queries(s):
     previous = profile.get("affix_pools")
     if not previous:
         pools.assign(profile, pools.collect(entries, db))
-    elif any(pools.is_heart(e) for e in entries) and not previous["categories"].get(pools.HEART, {}).get("variants"):
-        # Migrate pre-fix orders without losing expert weights for unrelated categories.
-        rows = pools.collect(entries, db)
-        if rows:
-            pools.assign(profile, rows)
+    elif previous.get("version") != 2 or any(
+            pools.category(e) in pools.unique.NAMES
+            and previous["slots"].get(e["slot"]) != [pools.category(e)] for e in entries):
+        data = pools.collect(entries, db)
+        if data:
+            pools.assign(profile, data)
             fresh = profile["affix_pools"]
-            for cat in fresh["categories"]:
-                if cat != pools.HEART and cat in previous["categories"]:
-                    fresh["categories"][cat] = previous["categories"][cat]
+            for cat, group in fresh["categories"].items():
+                old = previous["categories"].get(cat) or {}
+                if previous.get("version") == 2 and old.get("variants"):
+                    fresh["categories"][cat] = old
+                elif old.get("expert"):
+                    # Carry over only the same class, side and verified trade ID.
+                    for row in group["variants"]:
+                        prior = old.get("stats", {}).get(row["id"], {})
+                        if prior.get("side") == row["side"]:
+                            row["weight"] = prior["weight"]
+                            group["stats"][row["id"]]["weight"] = prior["weight"]
     for b in s["bundles"]:
         entry = b["entry"]
+        if b["lock"] is None and b.get("query") and pools.unique.special(entry.get("name")):
+            raw = b["query"]["query"]
+            if raw.get("term"):
+                _, cn, exact = sl._resolve_unique_cn(entry["name"], db, sl._load_cn_items_index())
+                if exact:
+                    raw.pop("term", None)
+                    raw["name"] = cn
         if (b["lock"] is not None or not b.get("query") or b["slot"] in ws.SWAPS
                 or entry.get("weapon") or str(entry.get("rarity", "")).lower() != "rare"):
             continue
@@ -757,8 +773,11 @@ def rate_random_uniques(s):
         actual = {evidence.identity(line) for line in translated(o) + list(o.get("mods") or [])}
         return -len(desired & actual), o["price_ex"]
 
-    candidates.sort(key=priority)
-    candidates = candidates[:12]
+    # Round-robin by slot so the first cheap unique cannot crowd out every other class.
+    per_slot = {}
+    for row in sorted(candidates, key=priority):
+        per_slot.setdefault(row[3], []).append(row)
+    candidates = [rows[i] for i in range(12) for rows in per_slot.values() if i < len(rows)][:12]
     control = dict(candidates[0][2], ids=[b["lock"] or "" for b in s["bundles"]])
     rows = simulate(s, control, [v for _, _, v, _ in candidates])
     ref = rows.get("after", {})

@@ -606,6 +606,8 @@ def _resolve_unique_cn(name: str, db: Any, items_idx: dict[str, dict[str, Any]])
         if cn_from_db:
             break
 
+    import p2f_unique_pools as uniques
+    cn_from_db = cn_from_db or uniques.special(raw)
     check_order = [cn_from_db] + parts if cn_from_db else parts
     for cand in check_order:
         if not cand:
@@ -696,9 +698,6 @@ def _build_trade2_query(
                 sf["value"] = {"min": val}
             stat_filters.append(sf)
             matched_labels.append(f"{m} (≥{val:g})" if val else m)
-        if len(stat_filters) >= max_filters:
-            break
-
     if stat_filters:
         query["stats"] = [{"type": "and", "filters": stat_filters}]
     elif base_type:
@@ -708,7 +707,15 @@ def _build_trade2_query(
         query["filters"]["req_filters"] = {"disabled": False, "filters": {"lvl": {"max": int(max_req_level)}}}
         matched_labels.append(f"需求等级 ≤{int(max_req_level)}")
 
-    return {"query": query, "sort": {"price": "asc"}}, (name or base_type or slot), matched_labels
+    import p2f_affix_rules as rules
+    payload = rules.legal({"query": query, "sort": {"price": "asc"}}, entry)
+    if stat_filters:
+        for group in payload["query"]["stats"]:
+            group["filters"] = group["filters"][:max_filters]
+        kept = {f["id"] for g in payload["query"]["stats"] for f in g["filters"]}
+        matched_labels = [label for i, label in enumerate(matched_labels)
+                          if i >= len(stat_filters) or stat_filters[i]["id"] in kept]
+    return payload, (name or base_type or slot), matched_labels
 
 
 def _make_direct_trade_url(base_url: str, league: str, payload: dict[str, Any]) -> str:
@@ -977,7 +984,7 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                     tag_s = f"（{'/'.join(tags[:2])}）" if tags else ""
                     nm = f"稀有{slot_cn}{tag_s}"
             is_jewel_slot = sl_low.startswith("jewel") or is_wpn_jewel
-            is_rand_uniq = any(k in nm.lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权"))
+            is_rand_uniq = evidence.random_unique(nm)
             if is_swap_slot:
                 prio_lbl = "P2副武器组"
             elif is_jewel_slot and (rar == "unique" or is_rand_uniq or is_wpn_jewel):

@@ -193,7 +193,8 @@ def direct(payload, slot, profile, pool, patterns, templates):
             if key and row["roll"] >= 1:
                 f["value"] = {"min": max(1, int(row["roll"] * 0.45))}
             ranked[sid] = (weight, f)
-        filters = [f for _, f in sorted(ranked.values(), key=lambda pair: -pair[0])[:5]]
+        import p2f_affix_rules as rules
+        filters = rules.shortlist(ranked.values(), stats, profile.get("affix_limits") or rules.limits({"slot": slot}))
         groups = [dict(type="count", value={"min": 2 if len(filters) >= 4 else 1}, filters=filters)]
         query = dict(q, stats=groups if filters else [])
         if profile.get("pool_jewel_type") and not query.get("type"):

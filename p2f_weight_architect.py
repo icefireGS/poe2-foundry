@@ -731,8 +731,12 @@ def _synthesize_via_llm(
         sys_prompt += (
             "\n先逐类阅读下列完整物品词缀池，再分配权重。相同名称在不同装备上可有不同价值，"
             "考虑前后缀竞争、可达数值、实际技能和替代部位。未出现在目标装备上的有效词条也要考虑。"
-            "额外输出 pool_weights，格式为 {物品类别:{本类别词条编号:0到2.5的权重}}。"
-            "每类仅输出最多 12 个关键编号，未调整的条目省略，不要复述词条。不要将条件收益按满覆盖计算。"
+            "额外输出 pool_weights，格式为 {物品类别:{前缀:{编号:权重},后缀:{编号:权重}}}，"
+            "独立评估前缀与后缀，分别比较同一侧可取代的词条。权重范围 0 到 2.5。"
+            "稀有珠宝最多两个前缀和两个后缀，常规稀有装备各三个。专属变体按标注的类别分组。"
+            "苍白王谕使用低阶亲和、中阶亲和、高阶亲和三个分组，各至多一条，不得套用普通宝钻词条。"
+            "每个类别按输入中实际存在的侧别分组，优先从各组分别给出有价值的编号。"
+            "每类最多输出 12 个关键编号，未调整的条目省略，不要复述词条。不要将条件收益按满覆盖计算。"
             "泉井之心只能使用自身渎灵池，两个前缀和两个后缀。必须给标注目标已有的编号打分，"
             "额外火焰伤害与火焰伤害提高分开评估。")
         user_prompt_parts.append("\n### 查价部位和基底分类\n" + json.dumps(pool_data["slots"], ensure_ascii=False))
@@ -933,7 +937,7 @@ def update_weight_profile(
     cur["hard_floors"] = hf
     cur["user_customized"] = True
     for pool in (cur.get("affix_pools") or {}).get("categories", {}).values():
-        for row in pool["stats"].values():
+        for row in [*pool["stats"].values(), *pool.get("variants", [])]:
             if row["key"] in (stat_overrides or {}) and row["key"] in sw:
                 row["weight"] = sw[row["key"]]
     cur["source"] = f"{cur.get('source', 'rule_engine')} + 用户微调"
@@ -987,9 +991,15 @@ def format_weight_profile_markdown(prof: dict[str, Any]) -> str:
         for key, row in rows[:8]:
             lines.append(f"  - {_STAT_CN.get(key,key)} · {row['sample']} · DPS {row['dps']:+g}% / EHP {row['ehp']:+g}%")
     for cat, pool in (prof.get("affix_pools") or {}).get("categories", {}).items():
-        active = sorted((r for r in pool["stats"].values() if r["weight"]), key=lambda r: -r["weight"])
-        lines.append(f"- **{cat}**（读取 {pool['count']} 类） " + "、".join(
-            f"{r['text']} {r['weight']}×" for r in active[:5]))
+        rows = pool.get("variants") or pool["stats"].values()
+        lines.append(f"- **{cat}**（读取 {pool['count']} 类）")
+        by_side = {}
+        for row in sorted(rows, key=lambda r: -r["weight"]):
+            if row["weight"] > 0:
+                by_side.setdefault(row.get("side") or "其他", {}).setdefault(row["text"], row["weight"])
+        for side, weights in by_side.items():
+            lines.append(f"  - {side} " + "、".join(
+                f"{text} {weight}×" for text, weight in list(weights.items())[:3]))
     if zero_stats:
         lines.append(f"- **已屏蔽/置零词缀（0× 防花冤枉钱）**：" + "、".join(f"`{x}`" for x in zero_stats[:10]))
     if prof.get("anti_mods"):

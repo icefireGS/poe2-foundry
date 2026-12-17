@@ -384,6 +384,8 @@ def parse(raw, stat_id=""):
         return Parsed("mapped", sid, (f"{m[2]}% increased {EN[ATTR[m[1]]]}",))
     if item := item_effect(text):
         return Parsed("item", sid, item=item)
+    if canonical and re.fullmatch(r"Damage Penetrates \d+(?:\.\d+)?% (?:Fire|Cold|Lightning|Elemental|Chaos) Resistance", canonical):
+        return Parsed("item", sid, item=canonical)
     if canonical and re.search(r" to all Maximum Elemental Resistances$", canonical):
         return Parsed("item", sid, item=canonical)
     if (

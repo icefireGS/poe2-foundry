@@ -146,11 +146,16 @@
          const labels=Object.keys(slots).filter(slot=>slots[slot].includes(cat));
          const rows=(pool.variants?.slice()||Object.values(pool.stats)).sort((a,b)=>b.weight-a.weight);
          const targets=new Set(labels.flatMap(slot=>s.weightPools.targets?.[slot]||[]));
-         const note=pool.missing?'未读取到专属词缀数据，已跳过通用宝钻权重。':
-           '已匹配市集 '+Object.keys(pool.stats).length+' 个词条 ID'+(pool.variants?' · 专属渎灵池 · 两前缀两后缀':' · 显示各词条最高档');
+         const note=pool.missing?'缺少可匹配的专属词条，已跳过自动筛选。':
+           '已匹配市集 '+Object.keys(pool.stats).length+' 个词条 ID'+(pool.special?' · 专属词缀池':'');
+         const groups=[...new Set(rows.map(r=>r.side))].sort((a,b)=>a==='前缀'?-1:b==='前缀'?1:0);
+         const limit=cat==='泉井之心'||/^(失落的)?(红玉|翡翠|蓝玉|宝钻)$/.test(cat)?2:3;
          return details(labels.join(' / ')+' · '+cat+' · '+pool.count+' 条',
-           '<small>'+note+'</small>'+
-           rows.map(r=>'<div class="pr"><span>'+esc(r.text)+'</span><small>'+(targets.has(r.id)?'目标 · ':'')+esc(r.source)+' '+esc(r.side)+'</small><b>'+esc(r.weight)+'×</b></div>').join(''));
+           '<small>'+note+'</small>'+groups.map(side=>{
+             const cap=['前缀','后缀'].includes(side)?limit:cat==='苍白王谕'?1:null;
+             return details(side+(cap?' · 最多 '+cap+' 条':''),rows.filter(r=>r.side===side).map(r=>
+               '<div class="pr"><span>'+esc(r.text)+'</span><small>'+(targets.has(r.id)?'目标 · ':'')+esc(r.source)+'</small><b>'+esc(r.weight)+'×</b></div>').join(''));
+           }).join(''));
        }).join(''));
      }else if(s.weights?.length)html+=details('全局参考权重 · 暂无分类数据', (s.weightSkill?'<small>目标 PoB · '+esc(s.weightSkill)+' · 每次只增加一条样例词缀，实际换装收益以整套复算为准</small>':'')+
        s.weights.map(r=>'<div class="pr"><span>'+esc(r.name)+'</span><b>'+esc(r.weight)+'×</b>'+

@@ -4,8 +4,8 @@ import xml.etree.ElementTree as ET
 
 
 def random_unique(*names):
-    text = " ".join(str(n or "") for n in names).lower()
-    return any(k in text for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权"))
+    from p2f_unique_pools import special
+    return bool(special(*names)) or any("帝王的霸权" in str(n) for n in names)
 
 
 def identity(line):
