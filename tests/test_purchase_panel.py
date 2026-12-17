@@ -274,13 +274,42 @@ class PanelTests(unittest.TestCase):
         s = self.start(
             bundle("武器组2主手", gear("剑", 10)), bundle("武器组2副手", gear("盾", 20)), budget=10
         )
-        self.assertEqual(s["current"]["ids"], ["剑", ""])
-        self.assertEqual(panel.view(s)["empty"], ["武器组2副手"])
-        v = self.do("miss")
+        self.assertEqual(s["current"]["ids"], ["", ""])
+        self.assertEqual(panel.view(s)["empty"], ["武器组2主手", "武器组2副手"])
+        self.assertEqual(s["current"]["total"], 0)
+
+    def test_preferences_cap_and_replan(self):
+        stat = panel.prefs.search("近战 技能等级")[0]
+        row = dict(id=stat["id"], slot="珠宝", min=3, count=1)
+        panel.action(dict(action="scope", slots=["珠宝"], preferences=[row]))
+        def jewel(slot):
+            return bundle(slot, gear(slot+"a", 1, quality=60),
+                          dict(gear(slot+"b", 2), mods=["所有近战技能等级 +3"], mod_ids=[row["id"]]),
+                          dict(gear(slot+"c", 1, quality=55), mods=["所有近战技能等级 +2"]))
+        s = self.start(jewel("珠宝1"), jewel("珠宝2"))
+        self.assertEqual(panel.view(s)["preferences"][0]["matched"], 1)
+        self.assertEqual(panel.view(s)["nextPreferences"], [])
+        self.assertEqual(self.fetch.call_args.args[0]["query"]["stats"][0]["filters"],
+                         [{"id": stat["id"], "value": {"min": 3}}])
+        v = panel.action(dict(action="goal", goal="balanced", rev=s["rev"], preferences=[dict(row,count=4)]))
+        self.assertEqual(v["preferences"][0]["matched"], 2)
         self.assertFalse(v["blocked"])
-        self.assertFalse(v["pending"])
-        self.assertEqual(v["rows"], [])
-        self.assertEqual(v["total"], 0)
+        self.assertEqual(panel.read()["current"]["total"], 40)
+        with self.assertRaises(ValueError):
+            panel.action(dict(action="goal", goal="auto", rev=v["rev"], preferences=[dict(row,count=0)]))
+
+    def test_swap_only_when_specifically_requested_and_preserve_paid(self):
+        row = dict(id=panel.prefs.search("力量")[0]["id"], min=10, count=1)
+        panel.action(dict(action="scope", slots=[], preferences=[row]))
+        s = self.start(bundle("武器组2主手", gear("剑", 20, strength=20, quality=95)),
+                       bundle("武器组2副手", gear("副剑", 1, strength=15)))
+        self.assertEqual(s["current"]["ids"], ["", ""])
+        v = panel.action(dict(action="goal", goal="balanced", rev=s["rev"],
+                              preferences=[dict(row, slot="武器组2副手")]))
+        self.assertEqual(v["preferences"][0]["matched"], 1)
+        self.do("buy", 1, 1)
+        panel.action(dict(action="goal", goal="balanced", rev=panel.read()["rev"], preferences=[]))
+        self.assertEqual(panel.read()["current"]["ids"], ["", "副剑"])
 
     def test_no_listing_required_at_all(self):
         s = self.start(bundle("武器组2副手"), bundle("武器组3副手"))
@@ -290,10 +319,11 @@ class PanelTests(unittest.TestCase):
         self.fetch.assert_not_called()
 
     def test_paid_item_survives_optional_miss(self):
-        self.start(bundle("武器组2主手", gear("剑", 10)), bundle("武器组2副手", gear("盾", 12)))
+        self.start(bundle("武器组2主手", gear("剑", 10)), bundle("左戒", gear("戒指", 12)),
+                   required=["武器组2主手"])
         self.do("buy", 0, 10)
         v = self.do("miss", 1)
-        self.assertEqual(v["empty"], ["武器组2副手"])
+        self.assertEqual(v["empty"], ["左戒"])
         self.assertEqual(panel.read()["current"]["ids"], ["剑", ""])
         self.assertEqual(panel.read()["bundles"][0]["lock"], "剑")
         self.assertFalse(v["pending"])
@@ -397,8 +427,9 @@ class PanelTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual({call.args[1]["slot"] for call in self.fetch.call_args_list}, {slots[0]})
         v = panel.view(panel.read())
-        self.assertEqual(v["empty"], slots[1:])
-        self.assertEqual([row["slot"] for row in v["rows"]], slots[:1])
+        # Searching a focused slot is not a mandate to buy an unverified swap.
+        self.assertEqual(v["empty"], slots)
+        self.assertEqual(v["rows"], [])
 
     def test_locked_local_repair_and_undo(self):
         s = self.start(
@@ -595,6 +626,7 @@ class PanelTests(unittest.TestCase):
         s = self.start(
             bundle(selected[0], gear("shield", 5, 10)),
             bundle(selected[1], gear("ok", 10, 20, 50, 30), gear("bad", 10, 20, 90, 40)),
+            required=selected,
         )
         self.assertEqual(s["current"]["ids"][:2], ["shield", "ok"])
         self.assertEqual(s["current"]["stats"]["str"], 50)

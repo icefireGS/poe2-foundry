@@ -13,6 +13,7 @@ from pathlib import Path
 
 import p2f_procurement_expert as pe
 import p2f_purchase_goals as goals
+import p2f_purchase_preferences as prefs
 import p2f_global_needs as needs
 import p2f_weapon_market as weapons
 import p2f_resistance as resistance
@@ -315,6 +316,22 @@ def refill(s, indices, payload=None):
             if s.get("floors") and key in b["options"] and b["slot"] in SLOTS:
                 o = b["options"][key]
                 o["global_stats"] = needs.contributions(translated(o))
+
+
+def expand_preferences(s):
+    deadline = time.monotonic() + 18
+    for indices, query in prefs.queries(s):
+        if time.monotonic() >= deadline:
+            s["notice"] += "词条补查达到时间上限，已保留现有候选。"
+            break
+        i = indices[0]
+        original = set(s["bundles"][i]["options"])
+        if refill(s, [i], query) is False:
+            break
+        options = s["bundles"][i]["options"]
+        for dest in indices[1:]:
+            for key in options.keys() - original:
+                add_option(s, s["bundles"][dest], options[key], sl._load_requirements_index())
 
 
 def expand_market(s):
@@ -630,6 +647,9 @@ def replan(s, failed=None, retry=False):
         if reserved > 0:
             s.setdefault("floors", {})
             s["floors"]["spirit"] = max(s["floors"].get("spirit", 0), reserved)
+    if s.get("preferences") and (retry or s.get("searched_preferences") != s["preferences"]):
+        expand_preferences(s)
+        s["searched_preferences"] = s["preferences"]
     if s.get("floors"):
         if "matrix" not in s:
             s["matrix"] = needs.matrix(getattr(sys.modules.get("web_ui"), "DB", None))
@@ -734,6 +754,9 @@ def verified_plan(s, p):
         if primary and not batch:
             s["notice"] += "武器尚无可用 PoB 复算，面板 DPS 不代表技能输出。"
         elif batch and s.get("goal") in ("balanced", "offense", "defense"):
+            if s.get("preferences"):
+                for v in verified:
+                    v["preference_hits"] = sum(min(r["matched"], r["count"]) for r in prefs.progress(s, v))
             plan = weapons.pob_choice(verified, s["goal"])
     if any(row["source"] == "估算" for row in plan["checks"]):
         s["notice"] += "部分门槛缺少 PoB 核验，仅按装备差值估算，请在购买前确认。"
@@ -915,6 +938,7 @@ def create(
     s = {
         "bundles": [],
         "floors": needs.validate(floors if floors is not None else read("scope").get("floors", {})),
+        "preferences": read("scope").get("preferences", []),
         "matrix": needs.matrix(db),
         "observedStats": char.get("panelStats") or {},
         "tier": tier,
@@ -1017,6 +1041,9 @@ def create(
     with LOCK:
         publish_order(s, start_rev)
         settings = read("scope")
+        if s["preferences"] and settings.get("preferences") == s["preferences"]:
+            settings.pop("preferences")
+            save(settings, "scope")
         if settings.get("floors") and all(
             s["floors"].get(k, 0) >= v for k, v in settings["floors"].items()
         ):
@@ -1046,6 +1073,7 @@ def summary(s):
         "budget_e": s["budget"] / 10 if s["budget"] is not None else None,
         "blocked": s["blocked"],
         "status": msg,
+        "preferences": prefs.progress(s, s.get("proposal") or s.get("current")),
         "optimization_goal": goals.GOALS[s.get("goal", "balanced")],
         "goal_source": s.get("goal_source", "默认"),
         "goal_notice": (s.get("proposal") or s.get("current") or {}).get("goal_notice", ""),
@@ -1110,6 +1138,8 @@ def view(s):
         "goals": goals.GOALS,
         "weaponTypes": list(weapons.CATEGORIES),
         "floorLabels": needs.LABELS,
+        "nextPreferences": read("scope").get("preferences", []),
+        "preferences": prefs.progress(s, s.get("proposal") or s.get("current")),
         "nextFloors": read("scope").get("floors", {}),
         "floors": s.get("floors", {}),
         "preference": preference(),
@@ -1312,6 +1342,7 @@ def action(body):
             save(
                 {
                     "slots": validate_scope(body["slots"]),
+                    "preferences": prefs.validate(body.get("preferences", read("scope").get("preferences", [])), SCOPE_SLOTS),
                     "allow_owned": body.get("allowOwned", read("scope").get("allow_owned", True)) is True,
                     "allow_finishing": body.get(
                         "allowFinishing", read("scope").get("allow_finishing", True)
@@ -1385,6 +1416,8 @@ def action(body):
             s["notice"] = "已保留原锁定。失效挂单仍排除，请调整预算或重算。"
         elif cmd == "goal":
             set_goal(s, body["goal"])
+            if "preferences" in body:
+                s["preferences"] = prefs.validate(body["preferences"], SCOPE_SLOTS)
             if "floors" in body:
                 s["floors"] = needs.validate(body["floors"])
             replan(s)
@@ -1499,6 +1532,8 @@ def install():
             return h._send_json({"error": "请从采购面板操作。"}, 403)
         try:
             body = h._read_json()
+            if body.get("action") == "stats":
+                return h._send_json({"rows": prefs.search(body.get("query"))})
             out = weapons.compare(body.get("spec")) if body.get("action") == "weapon" else action(body)
         except (ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
             return h._send_json({"error": str(exc)}, 409)

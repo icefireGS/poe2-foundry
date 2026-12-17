@@ -7,6 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import p2f_weapon_sets as ws
+import p2f_purchase_preferences as prefs
 from p2f_purchase_goals import utility
 import p2f_global_needs as needs
 import p2f_weapon_market as weapons
@@ -74,6 +75,8 @@ def solve(s, rescue=False, allow_shortfall=False):
     """None means proven infeasible. Never treat a timeout as proof of infeasibility."""
     model = lp.LpProblem("purchase", lp.LpMinimize)
     choices, locks, prices, free, losses, scores = {}, {}, [], [], [], []
+    preferences = s.get("preferences", [])
+    hits = [[] for _ in preferences]
     goal = s.get("goal", "balanced")
     protected = "defense_score" if goal == "offense" else "offense_score"
     protection = []
@@ -101,7 +104,15 @@ def solve(s, rescue=False, allow_shortfall=False):
                 continue
             if key and s["level"] and o["req"].get("req_level", 0) > s["level"]:
                 continue
+            matched = [j for j, row in enumerate(preferences)
+                       if prefs.applies(row, b["slot"]) and prefs.matches(row, o)]
+            # Spare weapons have no demonstrated contribution to active-set DPS.
+            if (b["slot"] in ws.SWAPS and key and key != old and not b["required"]
+                    and not spec and not matched):
+                continue
             x = lp.LpVariable(f"x{i}_{len(available)}", cat="Binary")
+            for j in matched:
+                hits[j].append(x)
             available[key] = x
             if key:
                 same_id[key].append(x)
@@ -286,6 +297,11 @@ def solve(s, rescue=False, allow_shortfall=False):
         model += loss >= -lp.lpSum(protection)
         if not minimize(loss):
             return None
+    for j, row in enumerate(preferences):
+        if hits[j]:
+            fulfilled = lp.LpVariable(f"pref{j}", lowBound=0, upBound=row["count"])
+            model += fulfilled <= lp.lpSum(hits[j])
+            scores.append(250 * fulfilled)  # 25 quality points per matching item, capped at requested count.
     score = lp.lpSum(scores) - 0.01 * lp.lpSum(points.values())
     if goal == "value":
         # Fractional optimization over incremental score and new spending (1 E regularizer).
@@ -293,6 +309,8 @@ def solve(s, rescue=False, allow_shortfall=False):
             round(weapons.score(b["options"][b["lock"] or ""], b.get("entry", {}).get("weapon"), goal) * 10)
             for b in s["bundles"]
         )
+        baseline += 250 * sum(min(row["count"], row["matched"]) for row in prefs.progress(
+            s, {"ids": [b["lock"] or "" for b in s["bundles"]]}))
         gain = score - baseline + max(0, s["chaos"] - s["base"]["chaos"]) - chaos_gap
         ratio = 0
         for _ in range(8):

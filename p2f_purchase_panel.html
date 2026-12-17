@@ -19,6 +19,11 @@
 #purchase select {background:#1b1e23;color:inherit;border:1px solid #705d42;border-radius:5px;padding:5px 8px;font:inherit}
 #purchase .scopegrid {display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:12px;padding:12px 0}
 #purchase input {accent-color:var(--gold)}
+#purchase .pref-results {max-height:155px;overflow:auto;display:grid;gap:3px}
+#purchase .pref-results button {text-align:left;white-space:normal}
+#purchase .pref-row {padding:6px 0;border-bottom:1px solid var(--gold-border)}
+#purchase .pref-row input {width:68px}
+#purchase [data-stat-search] {width:100%;box-sizing:border-box;margin:6px 0}
 #purchase .money {font-variant-numeric:tabular-nums;white-space:nowrap}
 </style>
 <script>
@@ -34,6 +39,43 @@
  const button=(cmd,text,i='',cls='')=>'<button type="button" data-op="'+cmd+'" data-i="'+i+'" class="'+cls+'" '+(busy?'disabled':'')+'>'+esc(text)+'</button>';
  const details=(title,content)=>'<details><summary>'+esc(title)+'</summary>'+content+'</details>';
  const note=t=>'<div class="note">'+esc(t)+'</div>';
+ let searchTimer,searchSeq=0;
+ const prefRow=r=>'<div class="pa pref-row" data-stat="'+esc(r.id)+'"><span>'+esc(r.source+' · '+r.text)+'</span>'+
+   '<select aria-label="词条部位" data-slot><option value="">常驻装备及珠宝</option>'+s.slots.map(k=>'<option '+(k===r.slot?'selected':'')+'>'+esc(k)+'</option>').join('')+'</select>'+
+   (r.text.includes('#')?'<label>最低值 <input type="number" step="any" data-min placeholder="不限" value="'+esc(r.min)+'"></label>':'')+
+   '<label>期望 <input type="number" required min="1" max="20" data-count value="'+esc(r.count)+'"> 件</label>'+
+   (r.matched!=null?'<small>本单命中 '+esc(r.matched)+' 件</small>':'')+button('removePref','删除')+'</div>';
+ const prefEditor=rows=>'<details><summary>词条偏好 · '+(rows?.length?rows.length+' 条':'选填')+'</summary>'+
+   '<small>每件只计一次，含保留装备。按期望件数加分，未满足也可出方案。备用武器需单独指定部位。</small>'+
+   '<div data-pref-list>'+(rows||[]).map(prefRow).join('')+'</div><input data-stat-search type="search" autocomplete="off" maxlength="80" placeholder="搜索市集词条，如 生命偷取、近战 技能等级">'+
+   '<div class="pref-results" role="status"></div></details>';
+ root.addEventListener('input',e=>{
+   const input=e.target;
+   if(!input.matches('[data-stat-search]'))return;
+   const query=input.value.trim(),box=input.nextElementSibling,seq=++searchSeq;
+   clearTimeout(searchTimer);box.textContent='';
+   if(!query)return;
+   searchTimer=setTimeout(async()=>{
+     try{
+       const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},
+         body:JSON.stringify({action:'stats',query})});
+       const data=await res.json();
+       if(!res.ok)throw Error(data.error||'词条搜索失败');
+       if(seq!==searchSeq||!input.isConnected)return;
+       if(!data.rows.length)box.textContent='未匹配到词条，试试缩短关键词';
+       for(const row of data.rows){
+         const choice=document.createElement('button');choice.type='button';choice.textContent=row.source+' · '+row.text;
+         choice.onclick=()=>{
+           const list=root.querySelector('[data-pref-list]');
+           if(list.children.length>=12){box.textContent='最多添加 12 条偏好';return}
+           list.insertAdjacentHTML('beforeend',prefRow({...row,count:1}));
+           input.value='';box.textContent='';input.focus();
+         };
+         box.append(choice);
+       }
+     }catch(err){if(seq===searchSeq)box.textContent=err.message}
+   },180);
+ });
  function draw(){
    if(!s.slots){root.textContent=error;return}
    const goalSelect=(id,value)=>'<select aria-label="采购优化方向" id="'+id+'">'+Object.entries(s.goals||{}).map(([key,label])=>'<option value="'+esc(key)+'" '+(key===value?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select>';
@@ -80,7 +122,7 @@
      }
      html+='</div>';
    }else if(edit){
-     html+='<div class="pc"><b>下一份清单</b>　优化方向　'+goalSelect('next-goal',s.preference)+floorEditor(s.nextFloors)+'<br><b>允许采购哪些部位？</b><br><small>勾选后按机制和预算择优购买，可保留现穿或空位。不勾选表示全部。主手武器和副手属于第 1 组。</small><div class="scopegrid">'+
+     html+='<div class="pc"><b>下一份清单</b>　优化方向　'+goalSelect('next-goal',s.preference)+prefEditor(s.nextPreferences)+floorEditor(s.nextFloors)+'<br><b>允许采购哪些部位？</b><br><small>勾选后按机制和预算择优购买，可保留现穿或空位。备用武器默认保留，明确必买、指定武器条件或对应部位词条时才参与采购。不勾选表示全部。主手武器和副手属于第 1 组。</small><div class="scopegrid">'+
        s.slots.map((k,i)=>'<label><input type="checkbox" value="'+i+'" '+(s.scope.includes(k)?'checked':'')+'>'+esc(k)+'</label>').join('')+
        '</div><label><input id="allow-owned" type="checkbox" '+(s.allowOwned?'checked':'')+'> 纳入 P2V 自用页装备（零购入价）</label><label><input id="allow-finish" type="checkbox" '+(s.allowFinishing?'checked':'')+'> 自用做装 · 确定性加工参与总预算</label><label><input id="allow-anoint" type="checkbox" '+(s.allowAnoint?'checked':'')+'> 项链涂油参与总预算（含保留的项链）</label><details><summary>现穿未封顶总抗（选填，仅下一单）</summary><small>填游戏角色面板总值，含生效部分，不填溢出值。按现穿差额校准本单 PoB，假设差额固定。留空按 WeGame 生效值保守估算。</small><div class="pa">'+
        Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(s.uncapped?.[k])+'">%</label>').join('')+
@@ -93,7 +135,7 @@
        '<progress value="'+done+'" max="'+(s.rows.length+deferred.length||1)+'"></progress>';
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
        (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('goal','重算剩余')+'</div>':'')+'</div>';
-     if(!s.finalTree&&!s.treeStatus)html+=floorEditor(s.floors);
+     if(!s.finalTree&&!s.treeStatus)html+=prefEditor(s.preferences)+floorEditor(s.floors);
      if(s.goal==='cost'||s.goal==='value')html+='<small>'+(s.goal==='cost'?'优先降低达标总价，允许保留现穿':'按新增评分与新增花费（加 1 E）之比优化')+' · 仅比较已取得候选，不追加可选涂油和额外镶嵌</small>';
      if(s.checks?.length&&(!s.blocked||s.pending))html+='<div class="pa">'+s.checks.map(c=>'<small>'+esc(c.label)+' '+esc(c.value)+' / '+esc(c.target)+' · '+esc(c.source)+'</small>').join('')+'</div>';
      if(s.goal==='offense'||s.goal==='defense')html+='<small>'+ (s.goal==='offense'?'优先提高输出，保护现穿 EHP':'优先提高生存，保护现穿 DPS')+' · 按第一武器组估算</small>';
@@ -231,6 +273,7 @@
    const b=e.target.closest('button[data-op]');if(!b||busy)return;
    error='';
    const action=b.dataset.op,i=Number(b.dataset.i);
+   if(action==='removePref'){b.closest('[data-stat]').remove();return}
    if(action==='showTree'){
      if(!await window.p2fShowPurchaseTree?.(s.finalTree.plan)){error='天赋画布暂时无法加载，请稍后重试。';draw()}
      return;
@@ -261,6 +304,13 @@
    if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);return}
    const req={action,i,rev:s.rev};
    if(action==='finish'&&s.deferred?.length)req.allow_partial=true;
+   if(action==='goal'||action==='scope'){
+     if(![...root.querySelectorAll('[data-stat] input')].every(x=>x.reportValidity()))return;
+     req.preferences=[...root.querySelectorAll('[data-stat]')].map(row=>{
+       const min=row.querySelector('[data-min]')?.value;
+       return {id:row.dataset.stat,slot:row.querySelector('[data-slot]').value,count:Number(row.querySelector('[data-count]').value),min:min?Number(min):null};
+     });
+   }
    if(action==='goal'||action==='scope')req.floors=Object.fromEntries(Array.from(root.querySelectorAll('[data-floor]')).filter(x=>x.value!=='').map(x=>[x.dataset.floor,Number(x.value)]));
    if(action==='goal')req.goal=root.querySelector('#active-goal').value;
    if(action==='scope')req.goal=root.querySelector('#next-goal').value;
