@@ -3434,15 +3434,10 @@ def run_optimize_budget_purchase(
         goals.validate_goal(expert_goal)
     if interactive:
         active = panel.read()
-        if floors and (active.get("paid") or active.get("retired")):
-            panel.action({"action":"goal","goal":optimization_goal or active.get("profile",{}).get("goal_request","auto"),"floors":{**active.get("floors",{}),**floors},"rev":active["rev"]})
-            return panel.summary(panel.read())
-        floors.update(panel.read("scope").get("floors",{}))
-        if active.get("paid") or active.get("retired"):
-            if optimization_goal is not None:
-                panel.action({"action":"goal","goal":optimization_goal,"rev":active["rev"]})
-                return panel.summary(panel.read())
-            return dict(panel.summary(active), status="已有已购记录。在面板重算剩余装备，或先归档再新建。")
+        if error := panel.new_order_error(active):
+            return {"ok": False, "purchase_panel": False, "error": error,
+                    "instruction": "说明原单尚未结束，不能声称本次已比价、无解或预算不足。"}
+        floors.update(panel.read("scope").get("floors", {}))
         start_rev = active.get("rev")
         selected = panel.scope() or buy_slots or []
         if not isinstance(selected, list) or any(not isinstance(x,str) or x not in panel.SCOPE_SLOTS for x in selected):

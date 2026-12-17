@@ -323,6 +323,54 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(panel.view(s)["fixed"], ["头盔 · 原头盔"])
         self.assertEqual(s["current"]["total"], 0)
 
+    def test_new_budget_after_paid_order_replaces_only_after_market_solve(self):
+        old = self.start(bundle("头盔", gear("paid", 10)), budget=2500)
+        self.do("buy", 0, 10)
+        old = panel.read()
+        old.update(blocked=True, floors={"life": 1589}, notice="原单重算失败")
+        panel.save(old)
+        slots = ["珠宝", "武器组2主手", "武器组2副手"]
+        panel.action(dict(action="scope", rev=old["rev"], slots=slots))
+        self.assertTrue(panel.view(panel.read())["fullyPaid"])
+        self.char["panelStats"] = {"生命": "1589", "精魂": "100"}
+        item = gear("剑", 10, price_display="10E", summary="实盘")
+        self.fetch.return_value = dict(total=1, listings=[item], pareto=[item], price_source="实时市集")
+        with (
+            patch.object(panel, "ENABLED", True),
+            patch.object(panel.sl, "_load_my_character_full", return_value=self.char),
+            patch.object(panel.sl, "_load_intel_economy", return_value={"divine_to_exalted": 100}),
+            patch.object(panel.pe.wa, "get_or_build_weight_profile", return_value={}),
+            patch.object(panel.pe, "_apply_pob2_batch_eval_to_bundles"),
+        ):
+            args = dict(budget="5D", items=[{"slot": slots[1], "name": "剑"}],
+                        global_requirements={"spirit": 100}, focus_slots=slots, expert_goal="defense")
+            with patch.object(panel, "replan", side_effect=ValueError("market error")):
+                with self.assertRaisesRegex(ValueError, "market error"):
+                    panel.pe.run_optimize_budget_purchase(None, **args)
+            self.assertEqual(panel.read(), old)
+            self.assertFalse(list(panel.DATA.glob("history-*.json")))
+            result = panel.pe.run_optimize_budget_purchase(None, **args)
+        self.assertTrue(result["ok"])
+        self.assertTrue(self.fetch.called)
+        self.assertEqual(result["budget_e"], 500)
+        new = panel.read()
+        self.assertEqual(new["scope"], slots)
+        self.assertEqual(new["floors"], {"spirit": 100})
+        self.assertEqual(new["global_base"]["spirit"], 100)
+        self.assertEqual(new["paid"], {})
+        self.assertEqual(panel.read(new["previous_order"])["paid"], old["paid"])
+
+    def test_incomplete_order_never_replans_with_new_budget_or_goals(self):
+        self.start(bundle("头盔", gear("paid", 10)), bundle("鞋子", gear("other", 10)))
+        self.do("buy", 0, 10)
+        before = panel.read()
+        with patch.object(panel, "ENABLED", True):
+            for args in ({"global_requirements": {"life": 1589}}, {"optimization_goal": "cost"}, {}):
+                result = panel.pe.run_optimize_budget_purchase(None, budget="5D", **args)
+                self.assertFalse(result["ok"])
+                self.assertIn("未执行", result["error"])
+                self.assertEqual(panel.read(), before)
+
     def test_expert_focus_narrows_scope(self):
         slots = ["武器组2主手", "武器组2副手", "武器组3主手", "武器组3副手"]
         panel.action({"action": "scope", "slots": slots})

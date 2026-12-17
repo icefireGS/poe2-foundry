@@ -807,6 +807,43 @@ def _plan_order(s, failed, retry):
         accept_plan(s, p)
 
 
+def fully_paid(s):
+    """Use actual locks, including legacy orders blocked by a later failed replan."""
+    plan = s.get("current") or {}
+    ids = plan.get("ids") or []
+    bundles = s.get("bundles") or []
+    paid = s.get("paid") or {}
+    return bool(
+        paid and not s.get("proposal") and not plan.get("deferred")
+        and len(ids) == len(bundles) and set(filter(None, ids)) == set(paid)
+        and all(not key or (b.get("lock") == key and key not in s.get("excluded", []))
+                for b, key in zip(bundles, ids))
+    )
+
+
+def new_order_error(s):
+    if s.get("rev") in JOBS:
+        return "当前订单正在优化天赋，本次采购未执行。请等待计算完成。"
+    if (s.get("paid") or s.get("retired")) and not fully_paid(s):
+        return "当前订单仍有已购记录和未完成事项，本次采购未执行。请在面板继续原单，或先归档再发起新采购。"
+    return ""
+
+
+def publish_order(s, start_rev):
+    """Never replace the previous order until the new solve is ready and still current."""
+    with LOCK:
+        previous = read()
+        if previous.get("rev") != start_rev:
+            raise ValueError("采购进度已变化，保留最新操作。")
+        if error := new_order_error(previous):
+            raise ValueError(error)
+        if fully_paid(previous):
+            archive = "history-" + previous["rev"]
+            save(previous, archive)
+            s["previous_order"] = archive
+        save(s)
+
+
 def create(
     bundles,
     char,
@@ -937,9 +974,7 @@ def create(
             pass  # The panel explicitly reports the missing calibration.
     replan(s)
     with LOCK:
-        if read().get("rev") != start_rev:
-            raise ValueError("采购进度已变化，保留最新操作。")
-        save(s)
+        publish_order(s, start_rev)
         settings = read("scope")
         if settings.get("floors") and all(
             s["floors"].get(k, 0) >= v for k, v in settings["floors"].items()
@@ -965,6 +1000,9 @@ def summary(s):
     return {
         "ok": True,
         "purchase_panel": True,
+        "scope": s["scope"],
+        "budget_e": s["budget"] / 10 if s["budget"] is not None else None,
+        "blocked": s["blocked"],
         "status": msg,
         "optimization_goal": goals.GOALS[s.get("goal", "balanced")],
         "goal_source": s.get("goal_source", "默认"),
@@ -1062,6 +1100,8 @@ def view(s):
         retired=s["retired"],
         changes=[],
         planScope=s["scope"],
+        fullyPaid=fully_paid(s),
+        previousArchived=bool(s.get("previous_order")),
         requiredSlots=s.get("required_slots", []),
         manualRes=s.get("manualRes", {}),
         panelCheck=s.get("panelCheck"),
@@ -1371,6 +1411,10 @@ def install():
             result = fn(*args, **kwargs)
             if isinstance(result, dict) and not result.get("cancelled"):
                 trace = result.get("tool_trace") or []
+                order = next((t["summary"] for t in reversed(trace) if isinstance(t, dict)
+                              and isinstance(t.get("summary"), dict) and "purchase_panel" in t["summary"]), {})
+                if order.get("purchase_panel") is False and order.get("error"):
+                    return dict(result, reply=clean_reply(result.get("reply")) + "\n\n**采购状态** " + order["error"])
                 if any(
                     any(
                         name in str(t.get("name", ""))

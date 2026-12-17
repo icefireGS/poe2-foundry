@@ -205,6 +205,9 @@ def _summarize_tool(fn_name: str, result_obj: dict) -> dict:
             "total_points": result_obj.get("total_points_required"),
             "targets": result_obj.get("targets"),
         }
+    if "purchase_panel" in result_obj:
+        return {k: result_obj[k] for k in ("ok", "purchase_panel", "scope", "budget_e", "blocked", "status", "error")
+                if k in result_obj}
     return {"matched_count": result_obj.get("matched_count", 0)}
 
 

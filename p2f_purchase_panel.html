@@ -40,12 +40,16 @@
    const elements={fire:'火',cold:'冰',light:'电',chaos:'混'};
    const resistanceRow=group=>Object.keys(elements).map((k,i)=>elements[k]+' '+(group.res?.[i]??'—')+' / '+(group.resTotal?.[i]??'—')).join('　');
    const deferred=s.deferred||[];
+   const nextScope=s.rev&&[...s.scope].sort().join()!==[...s.planScope].sort().join();
    const done=(s.rows||[]).filter(x=>x.paid).length;
+   const budgetLabel=s.div>0&&s.budget>=10*s.div
+     ? (s.budget/(10*s.div)).toLocaleString('zh-CN',{maximumFractionDigits:2})+' D · '+money(s.budget)
+     : money(s.budget);
    const floorEditor=values=>'<details><summary>整套最低需求 · 选填</summary><small>填写第一武器组换装后的总值。技能填装备加成，通用等级也计入对应类别。三元素抗性默认至少 75%。设置门槛或选择最低成本、性价比时，已校准的目标技能精魂保留量自动计入。</small><div class="pa">'+Object.entries(s.floorLabels||{}).map(([k,label])=>'<label>'+esc(label)+' <input type="number" min="0" max="100000" step="1" style="width:75px" data-floor="'+k+'" value="'+esc(values?.[k])+'"></label>').join('')+'</div></details>';
-   let html='<div class="ph"><div class="pa">'+button('scopeEdit',edit?'关闭选择':'采购范围 · '+(s.scope.join(' / ')||'全部'))+
+   let html='<div class="ph"><div class="pa">'+button('scopeEdit',edit?'关闭选择':(nextScope?'下次采购范围 · ':'采购范围 · ')+(s.scope.join(' / ')||'全部'))+
        button('weaponToggle','武器比价')+
        (!s.rev?'<small>'+esc(s.goals?.[s.preference]||'专家建议')+'</small>':'')+
-       (s.rev?button('toggle',(!s.blocked&&!s.pending&&!s.rows.length?'保留方案':(s.pending?'补救方案':'采购进度')+' '+done+'/'+(s.rows.length+deferred.length))+(open?' ▾':' ▴'),'','primary'):'')+
+       (s.rev?button('toggle',(s.fullyPaid?'已购齐 '+done+'/'+done:s.blocked&&!s.pending?'暂无可行方案':!s.blocked&&!s.pending&&!s.rows.length?'保留方案':(s.pending?'补救方案':'采购进度')+' '+done+'/'+(s.rows.length+deferred.length))+(open?' ▾':' ▴'),'','primary'):'')+
        '</div><small role="status">'+esc(busy || (s.rev?s.character:''))+'</small></div>';
    if(error)html+=note(error);
    if(weaponOpen){
@@ -82,8 +86,10 @@
        Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(s.uncapped?.[k])+'">%</label>').join('')+
        '</div></details><div class="pa">'+button('scope','保存设置' ,'','primary')+button('all','清空选择')+'</div></div>';
    }else if(open&&s.rev){
+     if(nextScope)html+=note(s.fullyPaid?'下方是已购齐的原单。新采购生成后自动归档，预算独立。':'下方仍是原单，修改采购范围只对新订单生效。');
+     if(s.previousArchived)html+='<small>上一单已购齐并归档，已付款不计入本单预算。</small>';
      html+='<div class="pc"><div class="ph"><b>'+esc(s.build||'装备采购')+'</b><small>'+esc(s.planScope.join(' / ')||'按构筑')+' · 1 D ≈ '+esc(s.div)+' E</small></div>'+
-       '<div class="ph money"><span>预算 '+money(s.budget)+'</span><span>已付 '+money(s.spent)+'</span><b class="gold">余额 '+money(s.budget==null?null:s.budget-s.spent)+'</b></div>'+
+       '<div class="ph money"><span>预算 '+budgetLabel+'</span><span>已付 '+money(s.spent)+'</span><b class="gold">余额 '+money(s.budget==null?null:s.budget-s.spent)+'</b></div>'+
        '<progress value="'+done+'" max="'+(s.rows.length+deferred.length||1)+'"></progress>';
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
        (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('goal','重算剩余')+'</div>':'')+'</div>';
@@ -92,6 +98,7 @@
      if(s.checks?.length&&(!s.blocked||s.pending))html+='<div class="pa">'+s.checks.map(c=>'<small>'+esc(c.label)+' '+esc(c.value)+' / '+esc(c.target)+' · '+esc(c.source)+'</small>').join('')+'</div>';
      if(s.goal==='offense'||s.goal==='defense')html+='<small>'+ (s.goal==='offense'?'优先提高输出，保护现穿 EHP':'优先提高生存，保护现穿 DPS')+' · 按第一武器组估算</small>';
      if(s.ownedNote)html+=note(s.ownedNote);
+     if(s.fullyPaid&&s.blocked)html+=note('原单已购齐，以下提示仅涉及原单上次重算。');
      if(s.notice)html+=note(s.notice);
      if(s.affixIssues?.length)html+='<details><summary>有 '+s.affixIssues.length+' 条词缀需核对</summary>'+
        s.affixIssues.map(x=>'<div>'+esc(x.slot+' · '+x.text+'（'+x.reason+'）')+'</div>').join('')+'</details>';
