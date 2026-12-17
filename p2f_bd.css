@@ -64,3 +64,10 @@
 #bd-report .bd-gems>*{max-width:100%}
 #bd-report .bd-nav{flex-wrap:wrap}
 @container(max-width:460px){#bd-report .bd-icon{display:none}#bd-report .cmp-pair{gap:6px}#bd-report summary{padding:3px}}
+
+#view-bd .bd-bar{flex-wrap:wrap}
+#bd-sources{flex:1 1 auto}
+#bd-wegame:not([hidden]){display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:12px 14px;border-bottom:1px solid var(--border)}
+#bd-wegame input[type=text]{flex:1 1 120px;min-width:0}
+#bd-wegame input[name=url],#bd-wegame small{flex-basis:100%}
+#bd-wegame small{color:var(--muted)}

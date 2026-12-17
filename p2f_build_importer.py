@@ -952,6 +952,10 @@ def preprocess_user_messages(
             continue
 
         content = m["content"]
+        if "<!--P2F-WeGame:" in content:
+            # This request already contains a pinned reference, never auto-bind links within it.
+            out_msgs.append(m)
+            continue
         new_content = content
 
         # 情况 A: 用户消息包含原始 PoB 分享码（严格连续 Base64，不吞空白）
@@ -1416,6 +1420,52 @@ def _match_unique_by_hints(db: Any, payload: dict[str, Any]) -> list[dict[str, A
     return found
 
 
+TARGET_TREE_FILE = Path(__file__).resolve().parent / "last_tree_sync.json"
+
+
+def wegame_target(db, payload):
+    """Import a reference build without changing the user's bound character."""
+    import p2f_wegame_importer as wg
+
+    link = str(payload.get("url") or "").strip()
+    if len(link) > 2048 or not wg.extract_wegame_share_code(link)[0]:
+        raise ValueError("请填写有效的 WeGame 国服分享链接或分享码。")
+    data = wg.fetch_and_parse_wegame_character(link, db=db, save_as_mine=False)
+    ov = data["overview"]
+    key = character_data.save(data, data["raw"])
+    label = f"国服目标 {ov.get('name','?')} Lv.{ov.get('level','?')}"
+    question = str(payload.get("question") or "").strip()
+    budget = str(payload.get("budget") or "").strip()
+    if budget and "【" + budget + "】" not in question:
+        question += f" 按总预算【{budget}】执行权重拆解和国服比价，仅在交互面板展示采购结果。"
+    prompt = (
+        "请多专家分析这套 WeGame 目标 BD 的核心机制、装备、技能连线与天赋，"
+        "给出可执行的完整 BD 方案、成型顺序和替代选择，在 BD 方案页展示。"
+        "这是参考角色，不能将目标装备当作我的现穿。PoB 重建结果需标注缺失和推断。"
+        + ("\n" + question if question else "")
+        + f"\n<!--P2F-WeGame:{key}-->\n" + wg.format_wegame_character_markdown(data, target=True)
+    )
+    if payload.get("compare_my_char"):
+        mine = wg.load_saved_my_character(db=db, refresh=False)
+        if not mine.get("ok"):
+            raise ValueError("未绑定我的角色，请先同步自己的角色或取消对比。")
+        prompt += "\n请对比以下我的角色，按当前等级给出转型和换装方案。\n" + wg.format_wegame_character_markdown(mine)
+    ids = (data.get("passive_tree") or {}).get("node_ids") or []
+    tree = {"kind": "target", "node_ids": ids, "label": label, "wegame_target": key,
+            **{k: data["passive_tree"].get(k) for k in ("attr_choices", "asc_choices", "weapon_set_nodes")},
+            "class_name": ov.get("class", ""), "ascendancy": ov.get("class", "")} if ids else None
+    if tree:
+        TARGET_TREE_FILE.write_text(
+            json.dumps(tree, ensure_ascii=False), encoding="utf-8")
+    return {
+        "prompt": prompt, "summary": label, "wegame_target": key, "has_pob": False,
+        "matched_uniques": sum(str(it.get("rarity", "")).lower() == "unique" for it in data.get("equipped_items") or []),
+        "matched_skills": len(data.get("skill_groups") or []), "tree_sync": tree,
+        "auto_send": bool(payload.get("auto_send", True)), "new_chat": bool(payload.get("new_chat", True)),
+        "purchase_pending": bool(budget),
+    }
+
+
 def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """将浏览器扩展传来的前端页面数据与 PoB 码深度融合为一份无重复、高密度的中文构筑档案。"""
     global _LAST_PARSED_BUILD
@@ -1429,45 +1479,45 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
     )
     compare_my_char = bool(payload.get("compare_my_char", False))
 
-    # 0. 若扩展当前打开的是 WeGame 国服角色分享页，直接调用官方公开只读接口获取 100% 完整装备/技能/天赋并保存为「我的国服角色」！
-    try:
-        import p2f_wegame_importer as _wgi
-        wg_code, wg_url = _wgi.extract_wegame_share_code(url)
-        if wg_code and wg_url:
-            wg_res = _wgi.fetch_and_parse_wegame_character(wg_url, db=db, save_as_mine=True)
-            wg_md = wg_res.get("markdown") or _wgi.format_wegame_character_markdown(wg_res)
-            q_wg = str(payload.get("question") or "").strip() or (
-                "这是我当前的国服角色（已同步为最新状态），请帮我全面体检当前抗性、生存、技能连线、装备与天赋短板，并按性价比给出下一步优化与提升建议。"
-            )
-            final_wg_prompt = f"{q_wg}\n\n{wg_md}"
-            ov = wg_res.get("overview") or {}
-            try:
-                _dbg_dir = Path(__file__).resolve().parent
-                (_dbg_dir / "last_ext_profile.md").write_text(final_wg_prompt, encoding="utf-8")
-            except Exception:
-                pass
-            wg_tree_sync = {
-                "kind": "mine",
-                "class_name": str(ov.get("class") or ""),
-                "ascendancy": str(ov.get("class") or ""),
-                "node_ids": list((wg_res.get("passive_tree") or {}).get("node_ids") or []),
-                "label": f"我的国服角色 {ov.get('name','?')} Lv.{ov.get('level','?')}",
-            }
-            return {
-                "prompt": final_wg_prompt,
-                "summary": f"国服角色 {ov.get('name','?')} Lv.{ov.get('level','?')}（已绑定）",
-                "has_pob": False,
-                "matched_uniques": sum(1 for it in (wg_res.get("equipped_items") or []) if str(it.get("rarity","")).lower() == "unique"),
-                "matched_skills": len(wg_res.get("skill_groups") or []),
-                "auto_send": bool(payload.get("auto_send", True)),
-                "new_chat": bool(payload.get("new_chat", True)),
-                "tree_sync": wg_tree_sync if wg_tree_sync["node_ids"] else None,
-            }
-    except Exception as e:
+    # Only explicit binding may replace the saved character.
+    import p2f_wegame_importer as _wgi
+    wg_code, wg_url = _wgi.extract_wegame_share_code(url)
+    if payload.get("wegame_mode") == "target" or (
+        (wg_code or "wegame.com.cn/helper/poe2/" in url.lower()) and payload.get("wegame_mode") != "mine"
+    ):
+        return wegame_target(db, payload)
+    if wg_code and wg_url:
+        wg_res = _wgi.fetch_and_parse_wegame_character(wg_url, db=db, save_as_mine=True)
+        wg_md = wg_res.get("markdown") or _wgi.format_wegame_character_markdown(wg_res)
+        q_wg = str(payload.get("question") or "").strip() or (
+            "这是我当前的国服角色（已同步为最新状态），请帮我全面体检当前抗性、生存、技能连线、装备与天赋短板，并按性价比给出下一步优化与提升建议。"
+        )
+        final_wg_prompt = f"{q_wg}\n\n{wg_md}"
+        ov = wg_res.get("overview") or {}
         try:
-            print(f"[扩展导入] WeGame 链接直连解析回退前端文本: {e}", flush=True)
+            _dbg_dir = Path(__file__).resolve().parent
+            (_dbg_dir / "last_ext_profile.md").write_text(final_wg_prompt, encoding="utf-8")
         except Exception:
             pass
+        wg_tree_sync = {
+            "kind": "mine",
+            "class_name": str(ov.get("class") or ""),
+            "ascendancy": str(ov.get("class") or ""),
+            "node_ids": list((wg_res.get("passive_tree") or {}).get("node_ids") or []),
+            "label": f"我的国服角色 {ov.get('name','?')} Lv.{ov.get('level','?')}",
+        }
+        return {
+            "prompt": final_wg_prompt,
+            "summary": f"国服角色 {ov.get('name','?')} Lv.{ov.get('level','?')}（已绑定）",
+            "has_pob": False,
+            "matched_uniques": sum(1 for it in (wg_res.get("equipped_items") or []) if str(it.get("rarity","")).lower() == "unique"),
+            "matched_skills": len(wg_res.get("skill_groups") or []),
+            "auto_send": bool(payload.get("auto_send", True)),
+            "new_chat": bool(payload.get("new_chat", True)),
+            "tree_sync": wg_tree_sync if wg_tree_sync["node_ids"] else None,
+        }
+    if payload.get("wegame_mode") == "mine":
+        raise ValueError("未识别到我的 WeGame 分享链接。")
 
     # 1. 解析前端完整技能组（无重复、含全部 1.0 新技能与辅助宝石）
     fe_skill_groups = _parse_poeninja_skills_text(skills_text, page_text, db)
@@ -2378,7 +2428,11 @@ def run_plan_passive_tree_for_budget(
     target_asc_hint = ""
     target_has_avatar_gear = False
     dbg_xml = base_dir / "last_pob_debug.xml"
-    if dbg_xml.exists():
+    share = character_data.WG_TARGET.get()
+    if share is not None:
+        target_pob_ids = {str(x) for x in (share.get("passive_tree") or {}).get("node_ids", []) if str(x) in nodes}
+        target_asc_hint = (share.get("overview") or {}).get("class", "")
+    elif dbg_xml.exists():
         try:
             raw_x = dbg_xml.read_text(encoding="utf-8")
             target_has_avatar_gear = ("avatar of fire" in raw_x.lower() or "xoph's blood" in raw_x.lower())
@@ -2737,7 +2791,9 @@ def run_plan_passive_tree_for_budget(
     all_plan_ids = sorted(planned_main_no_start) + sorted(alloc_asc - ({start_asc} if start_asc else set()))
     _pob_am: dict[str, str] = {}
     _dbg_xml_p = base_dir / "last_pob_debug.xml"
-    if _dbg_xml_p.exists():
+    if share is not None:
+        _pob_am = (share.get("passive_tree") or {}).get("attr_choices") or {}
+    elif _dbg_xml_p.exists():
         try:
             _pob_am = _extract_pob_attr_choices_from_xml(_dbg_xml_p.read_text(encoding="utf-8", errors="replace"))
         except Exception:
@@ -2944,7 +3000,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
         except Exception:
             pass
 
-    if target is not None and not target.get("asc_choices") and target.get("node_ids"):
+    if target is not None and not target.get("wegame_target") and not target.get("asc_choices") and target.get("node_ids"):
         target["asc_choices"] = _extract_asc_choices(target["node_ids"])
     if ai_plan is not None and not ai_plan.get("asc_choices") and ai_plan.get("node_ids"):
         ai_plan["asc_choices"] = _extract_asc_choices(ai_plan["node_ids"])
@@ -2961,7 +3017,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
     g_nodes = (_load_local_passive_graph() or {}).get("nodes") or {}
     if target is not None and target.get("node_ids"):
         t_ids = [str(x) for x in (target.get("node_ids") or [])]
-        t_filled = _fill_attr_choices_for_plan(t_ids, g_nodes, pob_attr_map, mine_attr_map)
+        t_filled = {} if target.get("wegame_target") else _fill_attr_choices_for_plan(t_ids, g_nodes, pob_attr_map, mine_attr_map)
         t_filled.update({k: v for k, v in (target.get("attr_choices") or {}).items() if v in ("str", "dex", "int")})
         if t_filled:
             target["attr_choices"] = t_filled
@@ -3434,7 +3490,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       }
     } catch (e) {}
     inp.value = item.prompt || "";
-    if (item.has_pob || item.tree_sync) window.bdPanel?.imported(inp.value);
+    if (item.wegame_target || item.has_pob || item.tree_sync) window.bdPanel?.imported(inp.value);
     inp.dispatchEvent(new Event("input", { bubbles: true }));
     inp.focus();
     const extra = (item.has_pob ? "（前端数据+PoB天赋已融合）" : "（前端实时数据）");
@@ -3451,6 +3507,8 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       }, 300);
     }
   }
+
+  window.p2fApplyWeGameTarget = applyExtItem;
 
   async function pollInbox() {
     try {
@@ -3592,7 +3650,11 @@ def run_calc_pob_dps(
     xml_text = ""
     patch_notes: list[str] = []
     try:
-        if src.lower() in ("latest", ""):
+        if src.lower() in ("latest", "") and character_data.WG_TARGET.get() is not None:
+            xml_text = character_data.TARGET.get()
+            if not xml_text:
+                return {"ok": False, "error": "当前 WeGame 目标无法重建 PoB，不能套用上次导入。"}
+        elif src.lower() in ("latest", ""):
             dbg_dir = Path(__file__).resolve().parent
             dbg_xml = dbg_dir / "last_pob_debug.xml"
             if not dbg_xml.exists():
@@ -3660,6 +3722,8 @@ def run_get_my_cn_character(db: Any, share_url: str = "", refresh: bool = True, 
         pinned = character_data.ACTIVE.get()
         if pinned is not None and not su:
             res = pinned
+        elif su and character_data.WG_TARGET.get() is not None:
+            return {"ok": False, "error": "分析目标 BD 时不能重新绑定我的角色。"}
         elif su:
             res = _wgi.fetch_and_parse_wegame_character(su, db=db, save_as_mine=True)
         else:
@@ -3996,9 +4060,18 @@ def install_into_p2f() -> None:
         def wrapped_do_post(handler_self: Any) -> None:
             global _EXT_LATEST, _EXT_SEQ
             path_only = handler_self.path.split("?", 1)[0]
-            if path_only == "/api/ext_import":
+            if path_only == "/api/wegame_target" and handler_self.headers.get("X-P2F-Panel") == "1":
+                try:
+                    item = wegame_target(web_ui.DB, handler_self._read_json())
+                    handler_self._send_json({"ok": True, "item": item})
+                except Exception as exc:
+                    handler_self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+            if path_only in ("/api/ext_import", "/api/ext_wegame_target"):
                 try:
                     payload = handler_self._read_json()
+                    if path_only == "/api/ext_wegame_target":
+                        payload["wegame_mode"] = "target"
                     slots = payload.get("buy_slots") if payload.get("budget") else None
                     goal = payload.get("optimization_goal") if payload.get("budget") else None
                     if slots is not None or goal is not None:

@@ -16,6 +16,7 @@ class SnapshotTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for obj, key, val in (
+            (bi, "TARGET_TREE_FILE", Path(tmp.name) / "tree.json"),
             (cs, "STORE", Path(tmp.name) / "data"),
             (wg, "MY_CHAR_FILE", Path(tmp.name) / "mine.json"),
             (wg, "MY_CHAR_MD_FILE", Path(tmp.name) / "mine.md"),
@@ -47,6 +48,73 @@ class SnapshotTests(unittest.TestCase):
         }
         with patch.object(wg, "_post_wegame", side_effect=lambda endpoint, q: data[endpoint]):
             return wg.fetch_and_parse_wegame_character("x" * 30)
+
+    def import_target(self, **options):
+        data = {
+            "GetRoleInfo": {"role": {"name": "Target", "role_id": "private", "level": 90}},
+            "GetRoleKeyData": {"data": {}},
+            "GetSkills": {"skills": [{"baseType": "目标技能", "gemSockets": ["W"] * 3}]},
+            "GetEquipments": {"equipments": []},
+            "GetTalentTree": {"talent_tree": {"hashes": [123]}},
+            "GetJewels": {},
+        }
+        link = "https://www.wegame.com.cn/helper/poe2/#/share/" + "y" * 30
+        with patch.object(wg, "_post_wegame", side_effect=lambda endpoint, q: data[endpoint]):
+            return bi.build_prompt_from_ext_payload(None, dict(url=link, **options))
+
+    def test_target_does_not_rebind_or_require_my_character(self):
+        import p2f_bd as bd
+        import p2f_expert_pob as ep
+        item = self.import_target(budget="3D")
+        self.assertFalse(wg.MY_CHAR_FILE.exists())
+        self.assertTrue(item["purchase_pending"])
+        self.assertEqual(item["tree_sync"]["kind"], "target")
+        self.assertIn("【3D】", item["prompt"])
+        self.assertNotIn("我的国服当前角色档案", item["prompt"])
+        self.assertNotIn("y" * 30, item["prompt"])
+        msgs = [{"role": "user", "content": item["prompt"]}]
+        self.assertIsNone(cs.pin(None, msgs))
+        frame = cs.wegame_reference(msgs)
+        self.assertEqual(frame["raw"]["skills"][0]["baseType"], "目标技能")
+        marker = bd.attach_import({}, msgs)["bd_refs"]
+        with patch("p2f_worn_pob.enrich"):
+            self.assertEqual(bd.view(None, dict(kind="target", marker=marker))["title"], "Target")
+        with patch("p2f_worn_pob.build", return_value=("<PathOfBuilding/>", [], 1, [])):
+            self.assertEqual(ep.snapshot(msgs), "<PathOfBuilding/>")
+        (cs.STORE / (item["wegame_target"] + ".json")).unlink()
+        with patch.object(ep, "latest", return_value="old xml"):
+            self.assertIsNone(ep.snapshot(msgs))
+            self.assertIsNone(bd.view(None, dict(kind="target", marker=marker)))
+
+    def test_compare_target_and_mine_are_separate(self):
+        self.make()
+        old = wg.MY_CHAR_FILE.read_bytes()
+        item = self.import_target(wegame_mode="target", compare_my_char=True, auto_send=False)
+        self.assertFalse(item["auto_send"])
+        msgs = [{"role": "user", "content": item["prompt"]}]
+        self.assertEqual(cs.pin(None, msgs)["overview"]["name"], "A")
+        self.assertEqual(cs.wegame_reference(msgs)["overview"]["name"], "Target")
+        self.assertEqual(bi.preprocess_user_messages(None, msgs), msgs)
+
+        @cs.bind
+        def check(db, role, messages):
+            self.assertEqual(cs.target_section("target_skills", 1)["data"]["socket_count"], 3)
+            self.assertEqual(cs.ACTIVE.get()["skill_groups"][0]["socket_count"], 4)
+            self.assertFalse(bi.run_calc_pob_dps()["ok"])
+
+        check(None, "skill", msgs)
+        self.assertIsNone(cs.WG_TARGET.get())
+        self.assertEqual(wg.MY_CHAR_FILE.read_bytes(), old)
+
+    def test_binding_requires_explicit_mode_and_errors_never_fall_back(self):
+        with self.assertRaises(ValueError):
+            bi.build_prompt_from_ext_payload(None, dict(url="invalid", wegame_mode="target"))
+        with self.assertRaises(ValueError):
+            self.import_target(compare_my_char=True)
+        self.assertFalse(wg.MY_CHAR_FILE.exists())
+        item = self.import_target(wegame_mode="mine")
+        self.assertIn("已绑定", item["summary"])
+        self.assertTrue(wg.MY_CHAR_FILE.exists())
 
     def test_sparse_socket_positions_and_raw(self):
         parsed = self.make()

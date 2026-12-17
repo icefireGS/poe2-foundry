@@ -11,6 +11,7 @@ from functools import wraps
 from pathlib import Path
 
 ACTIVE = contextvars.ContextVar("p2f_character", default=None)
+WG_TARGET = contextvars.ContextVar("p2f_wegame_target", default=None)
 TARGET = contextvars.ContextVar("p2f_target_xml", default=None)
 STORE = Path(__file__).resolve().parent / ".purchase_data" / "characters"
 SECTIONS = (
@@ -29,6 +30,7 @@ SECTIONS = (
     "target_equipment",
     "target_passives",
 )
+WEGAME = re.compile(r"<!--P2F-WeGame:([a-f0-9]{24})-->")
 TAG = re.compile(r"<!--P2F-Character:([a-f0-9]{24})-->")
 PRIVATE = {
     "share_url",
@@ -183,6 +185,8 @@ def pin(db, messages):
     if tags:
         data = read(next(iter(tags))) if len(tags) == 1 else None
         return data or {"ok": False, "error": "角色快照缺失或冲突，不能套用其他角色。"}
+    if WEGAME.search(latest):
+        return None
     if "wegame.com.cn/helper/poe2/" in latest or "我的国服当前角色档案" in latest:
         return {"ok": False, "error": "未取得本次分享对应的结构化快照，不能套用旧角色。"}
     history = next(
@@ -219,7 +223,26 @@ def pin(db, messages):
     return frame
 
 
+def wegame_reference(messages):
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        content = str(msg.get("content", ""))
+        if "<!--P2F-WeGame:" in content:
+            keys = set(WEGAME.findall(content))
+            frame = read(next(iter(keys))) if len(keys) == 1 else None
+            return frame or {"ok": False, "error": "目标分享快照缺失或冲突，请重新导入。"}
+        if re.search(r"<!--P2F-(?:PoB|Ninja):|PoB2 角色构筑档案", content):
+            break
+
+
 def target_section(key, index):
+    target = WG_TARGET.get()
+    if target is not None and key in ("target_skills", "target_equipment", "target_passives"):
+        result = section(target, key.removeprefix("target_"), index)
+        result["section"] = key
+        return result
+
     if key in ninja.SECTIONS:
         return ninja.section(key, index)
 
@@ -336,6 +359,7 @@ def bind(fn):
         from p2f_expert_pob import snapshot
 
         target_token = TARGET.set(snapshot(task_messages))
+        share_token = WG_TARGET.set(wegame_reference(task_messages))
         ninja_token = ninja.ACTIVE.set(ninja.bound(task_messages))
         token = ACTIVE.set(frame)
         try:
@@ -343,6 +367,7 @@ def bind(fn):
         finally:
             ACTIVE.reset(token)
             ninja.ACTIVE.reset(ninja_token)
+            WG_TARGET.reset(share_token)
             TARGET.reset(target_token)
 
     return wrapper

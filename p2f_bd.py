@@ -221,7 +221,7 @@ def attach_import(result, processed):
         last = processed[-1]
         if last.get("role") == "user":
             refs = re.findall(
-                r"<!--P2F-(?:PoB|Character|Ninja):[0-9a-f]{20,24}-->", last.get("content", "")
+                r"<!--P2F-(?:PoB|Character|Ninja|WeGame):[0-9a-f]{20,24}-->", last.get("content", "")
             )
             if refs:
                 result["bd_refs"] = "".join(refs)
@@ -314,6 +314,10 @@ def view(db, body):
             out = character_sheet(data, "国服快照", body.get("preferred",""))
     elif kind == "target":
         marker = body.get("marker")
+        if marker and "<!--P2F-WeGame:" in marker:
+            keys = set(characters.WEGAME.findall(marker))
+            frame = characters.read(next(iter(keys))) if len(keys) == 1 else None
+            return decorate(db, character_sheet(frame, "目标 · WeGame 国服分享")) if frame else None
         xml = ep.snapshot([{"role": "user", "content": marker}]) if marker else ep.latest()
         if xml:
             data = _parse_pob_xml(xml, db)

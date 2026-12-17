@@ -587,15 +587,15 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         },
     }
 
+    raw = {
+        "skills": [sk for sk in skills_raw if isinstance(sk, dict) and strip_poe_markup(sk.get("baseType") or sk.get("typeLine") or "")],
+        "equipment": equip_sorted, "passives": talent_raw, "jewels": jewels_raw, "stats": key_data,
+    }
     if save_as_mine:
         snapshots.carry_confirmations(old_saved, parsed)
-        parsed["character_snapshot"] = snapshots.save(parsed, {
-            "skills": [sk for sk in skills_raw if isinstance(sk, dict) and strip_poe_markup(sk.get("baseType") or sk.get("typeLine") or "")],
-            "equipment": equip_sorted, "passives": talent_raw, "jewels": jewels_raw, "stats": key_data,
-        })
-    if not save_as_mine:
-        # Keep original nested jewel rolls available to the read-only PoB reconstruction.
-        parsed["raw"] = {"equipment": equip_sorted, "jewels": jewels_raw, "passives": talent_raw}
+        parsed["character_snapshot"] = snapshots.save(parsed, raw)
+    else:
+        parsed["raw"] = raw
     md = format_wegame_character_markdown(parsed)
     parsed["markdown"] = md
 
@@ -609,14 +609,17 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
     return parsed
 
 
-def format_wegame_character_markdown(parsed: dict[str, Any]) -> str:
+def format_wegame_character_markdown(parsed: dict[str, Any], *, target=False) -> str:
     ov = parsed.get("overview") or {}
     st = parsed.get("stats") or {}
     dps_list = parsed.get("ingame_dps") or []
     lines: list[str] = []
-    if parsed.get("character_snapshot"):
+    if target:
+        lines.append("### 【WeGame 国服目标 BD · 仅作参考】")
+    elif parsed.get("character_snapshot"):
         lines.append(f"<!--P2F-Character:{parsed['character_snapshot']}-->")
-    lines.append("### 【我的国服当前角色档案（来自 WeGame 官方实时分享）】")
+    if not target:
+        lines.append("### 【我的国服当前角色档案（来自 WeGame 官方实时分享）】")
     lines.append(
         f"- **角色**：{ov.get('name', '?')} | **职业**：{ov.get('class', '?')} Lv.{ov.get('level', '?')} | **赛季**：{ov.get('league', '')} | **同步时间**：{ov.get('fetched_at', '')}"
     )

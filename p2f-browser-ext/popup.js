@@ -16,6 +16,11 @@ const elBtn = document.getElementById("btn-send");
 const elBtnCookie = document.getElementById("btn-sync-cookie");
 const elMsg = document.getElementById("msg-box");
 
+const wgLink = document.getElementById("wegame-link");
+const wgMine = document.getElementById("wegame-mine");
+const wgPage = /^https?:\/\/(?:www\.)?wegame\.com\.cn\/helper\/poe2\/(?:\?[^#]*)?#\/share\//i;
+wgLink.oninput = () => { wgMine.checked=false; updateBudgetUI(); };
+wgMine.onchange = updateBudgetUI;
 let activeTab = null;
 const slotNames = ["主手武器","副手","头盔","胸甲","手套","鞋子","项链","左戒","右戒","腰带","珠宝","武器组2主手","武器组2副手","武器组3主手","武器组3副手"];
 const purchaseGoal = document.getElementById("purchase-goal");
@@ -60,8 +65,14 @@ function updateBudgetUI() {
       ch.classList.toggle("active", (ch.getAttribute("data-val") || "") === val);
     }
   }
-  const u = (activeTab && activeTab.url) || "";
-  if (!/wegame\.com\.cn\/helper\/poe2\/.*#\/share\//i.test(u)) {
+  const wg = !!wgLink.value.trim();
+  document.getElementById("wegame-options").hidden = !wg;
+  elPobOpt.disabled = wg;
+  elCompareMyChar.disabled = wg && wgMine.checked;
+  if (wg) {
+    elBtn.textContent = wgMine.checked ? "同步我的国服角色并体检" :
+      "导入 WeGame 目标并生成方案" + (val ? " · " + val + " 采购" : "");
+  } else {
     elBtn.textContent = val
       ? `⚡ 一键导入：BD 拆解 → 权重 → ${val} 采购单`
       : "⚡ 一键提取前端数据并发送到 P2F（仅拆解 BD）";
@@ -145,19 +156,16 @@ async function initPopup() {
   activeTab = tab || null;
   if (activeTab) {
     const u = activeTab.url || "";
-    const isWeGame = /wegame\.com\.cn\/helper\/poe2\/.*#\/share\//i.test(u);
+    const isWeGame = wgPage.test(u);
     const isCnTrade = /poe\.game\.qq\.com/i.test(u);
     elPageTitle.textContent = isWeGame
-      ? "WeGame 国服角色页（将自动同步为我的角色）"
+      ? "WeGame 国服分享页（默认导入为目标 BD）"
       : isCnTrade
         ? "国服 PoE2 官网市集（可直接点下方绿色按钮同步 Cookie）"
         : (activeTab.title || u || "当前页面");
     elPageTitle.title = u;
-    if (isWeGame) {
-      elBtn.textContent = "⚡ 同步我的国服角色到 P2F 并体检优化";
-    } else {
-      updateBudgetUI();
-    }
+    if (isWeGame && !wgLink.value.trim()) wgLink.value = u;
+    updateBudgetUI();
     if (isCnTrade && elBtnCookie) {
       elBtnCookie.classList.add("highlight");
     }
@@ -326,11 +334,16 @@ async function focusOrOpenP2F() {
 }
 
 elBtn.addEventListener("click", async () => {
-  if (!activeTab || !activeTab.id) {
+  const link = wgLink.value.trim();
+  const mine = wgMine.checked;
+  if (!link && activeTab && wgPage.test(activeTab.url || "")) {
+    showMsg("err", "请填写 WeGame 分享链接或分享码。"); return;
+  }
+  if (!link && (!activeTab || !activeTab.id)) {
     showMsg("err", "未获取到当前标签页，请先打开一个 poe.ninja 角色页面。");
     return;
   }
-  if (/^(chrome|edge|about|chrome-extension|extension):/i.test(activeTab.url || "")) {
+  if (!link && /^(chrome|edge|about|chrome-extension|extension):/i.test(activeTab.url || "")) {
     showMsg("err", "当前是浏览器内置页面，请切换到 poe.ninja 等构筑网页后再点此按钮。");
     return;
   }
@@ -346,19 +359,20 @@ elBtn.addEventListener("click", async () => {
       return;
     }
 
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: activeTab.id },
-      func: extractPageBuildData,
-    });
-    const extracted = results && results[0] ? results[0].result : null;
-    if (!extracted) {
-      throw new Error("未能从当前页面读取到数据");
-    }
-
-    const manualPob = (elPobOpt.value || "").trim();
-    if (manualPob) {
-      extracted.pob_code = manualPob;
-      extracted.manual_pob = true;
+    let extracted;
+    if (link) {
+      extracted = {url:link, wegame_mode:mine ? "mine" : "target"};
+    } else {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: activeTab.id }, func: extractPageBuildData,
+      });
+      extracted = results?.[0]?.result;
+      if (!extracted) throw new Error("未能从当前页面读取到数据");
+      const manualPob = elPobOpt.value.trim();
+      if (manualPob) {
+        extracted.pob_code = manualPob;
+        extracted.manual_pob = true;
+      }
     }
     const rawQuestion = (elQuestion.value || "").trim();
     const budgetVal = elBudgetOpt ? (elBudgetOpt.value || "").trim() : "";
@@ -379,10 +393,10 @@ elBtn.addEventListener("click", async () => {
     extracted.budget = budgetVal;
     extracted.new_chat = elNewChat.checked;
     extracted.auto_send = elAutoSend.checked;
-    extracted.compare_my_char = elCompareMyChar.checked;
+    extracted.compare_my_char = !(link && mine) && elCompareMyChar.checked;
 
     showMsg("info", "正在推送到本地 P2F 并映射 1.0 中文图鉴…");
-    const resp = await fetch(`${P2F_BASE}/api/ext_import`, {
+    const resp = await fetch(`${P2F_BASE}/api/${link && !mine ? "ext_wegame_target" : "ext_import"}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(extracted),
@@ -394,7 +408,7 @@ elBtn.addEventListener("click", async () => {
 
     showMsg(
       "ok",
-      `✅ 导入成功！识别到 ${data.matched_uniques} 件暗金、${data.matched_skills} 颗技能` +
+      `✅ ${data.summary || "导入成功"}！识别到 ${data.matched_uniques} 件暗金、${data.matched_skills} 组技能` +
         (data.has_pob ? "（含 PoB 完整天赋树）" : "") +
         (data.ninja_snapshot ? "，已保存原始文档" : "") +
         "，正在切到 P2F…"

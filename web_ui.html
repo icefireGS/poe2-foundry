@@ -743,7 +743,14 @@
 
     <!-- 1. 暗金图鉴（列表 + 游戏内详情页） -->
     <section class="left-view" id="view-bd">
-      <div class="bd-bar"><div id="bd-sources"></div><button class="btn" id="bd-reload">刷新</button></div>
+      <div class="bd-bar"><div id="bd-sources"></div><button class="btn" id="bd-import" aria-expanded="false" aria-controls="bd-wegame">导入 WeGame</button><button class="btn" id="bd-reload">刷新</button></div>
+      <form id="bd-wegame" hidden>
+        <input name="url" type="text" required maxlength="2048" autocomplete="off" placeholder="粘贴 WeGame 分享链接或分享码" aria-label="WeGame 分享链接或分享码">
+        <input name="budget" type="text" maxlength="40" placeholder="预算可选，如 5D" aria-label="采购预算">
+        <label><input name="compare" type="checkbox"> 对比我的角色</label>
+        <button class="btn btn-primary" type="submit">导入分析并生成方案</button>
+        <small role="status">新建对话并调用多专家。只作为目标 BD，不覆盖我的角色。</small>
+      </form>
       <div id="bd-body" aria-live="polite"></div>
     </section>
     <div class="left-view active" id="view-uniques">
@@ -3227,8 +3234,8 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   const bubble = document.createElement("div");
   bubble.className = "bubble" + (role === "assistant" ? " md" : "");
   bubble.innerHTML = role === "assistant" ? renderMarkdown(content, mentioned, mentionedSkills, mentionedBases, mentionedPassives) : escHtml(content).replace(/\n/g, "<br/>");
-  if (role === "user" && /<!--P2F-(PoB|Character|Ninja):/.test(content)) {
-    const pos = content.search(/### 【已由 P2F|<!--P2F-Character:|### 【我的国服/);
+  if (role === "user" && /<!--P2F-(PoB|Character|Ninja|WeGame):/.test(content)) {
+    const pos = content.search(/### 【已由 P2F|<!--P2F-(?:Character|WeGame):|### 【我的国服/);
     if (pos >= 0) {
       const detail = document.createElement("details");
       const summary = document.createElement("summary");
@@ -3374,7 +3381,7 @@ async function sendChat() {
         fast_model: elFastModel.value.trim(),
         concise: CONCISE_MODE,
         request_id: currentRequestId,
-        mode: document.getElementById("agent-mode").value,
+        mode: /<!--P2F-WeGame:[a-f0-9]{24}-->/.test(text) ? "multi" : document.getElementById("agent-mode").value,
       }),
     });
     const data = await resp.json();

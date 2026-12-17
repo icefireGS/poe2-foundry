@@ -17,8 +17,8 @@
     body.innerHTML='<div class="cmp-form"><div><small>比较基准</small>'+
       ['mine','purchase'].map(x=>`<button data-base="${x}" aria-pressed="${base===x}">${labels[x]}</button>`).join('')+
       '</div><div><small>参照来源</small>'+
-      [['target','忍者网 / PoB'],['share','国服分享']].map(([x,n])=>`<button data-ref="${x}" aria-pressed="${reference===x}">${n}</button>`).join('')+'</div>'+
-      (reference==='share'?'<form id="bd-share"><input required maxlength="2048" autocomplete="off" aria-label="国服分享链接或分享码" placeholder="粘贴 WeGame 分享链接或分享码"><button class="btn">对比</button></form><small>只读取公开角色，不覆盖自己的档案。</small>':
+      [['target','已导入目标'],['share','国服分享']].map(([x,n])=>`<button data-ref="${x}" aria-pressed="${reference===x}">${n}</button>`).join('')+'</div>'+
+      (reference==='share'?'<form id="bd-share"><input required maxlength="2048" autocomplete="off" aria-label="国服分享链接或分享码" placeholder="粘贴 WeGame 分享链接或分享码"><button class="btn">对比</button><button type="button" class="btn" id="bd-share-plan">导入并出方案</button></form><small>只读取公开角色，不覆盖自己的档案。</small>':
       '<small>'+(context().marker?'使用当前对话的导入快照':'使用最近导入的目标 BD')+'</small>')+'</div><div id="bd-report"></div>';
     if($('share')){
       const input=$('share').querySelector('input');
@@ -78,7 +78,7 @@
     let marker='', character='', draft=null, latest='';
     for(const m of messages){
       if(m.role==='user'||m.bdRefs){
-        const tags=String(m.bdRefs||m.content).match(/<!--P2F-(?:PoB|Ninja):[0-9a-f]+-->/g);
+        const tags=String(m.bdRefs||m.content).match(/<!--P2F-(?:PoB|Ninja|WeGame):[0-9a-f]+-->/g);
         const who=String(m.bdRefs||m.content).match(/<!--P2F-Character:([0-9a-f]{24})-->/);
         if(tags||who){ draft=null; latest=tags?'target':'mine'; }
         if(tags) marker=tags.join('');
@@ -104,7 +104,7 @@
       if(!res.ok) throw Error(data.error);
       sheet=data.sheet;
       if(!sheet){
-        body.innerHTML=empty(({target:c.marker?'该对话的目标快照缺失，请重新导入。':'从忍者网导入构筑，或在对话中发送 PoB 码。',mine:'请先导入国服角色分享链接。',purchase:'暂无可展示的采购方案，请先在采购面板生成或确认方案。'})[kind]||'暂无方案。');
+        body.innerHTML=empty(({target:c.marker?'该对话的目标快照缺失，请重新导入。':'可从 WeGame、忍者网导入构筑，或在对话中发送 PoB 码。',mine:'请先导入国服角色分享链接。',purchase:'暂无可展示的采购方案，请先在采购面板生成或确认方案。'})[kind]||'暂无方案。');
         return;
       }
       render();
@@ -189,10 +189,46 @@
       <h3 id="bd-3">方案说明</h3><div class="bd-muted">${esc(sheet.source)} · ${kind==='target'?'技能只展示导出记录，未推断总孔数。':kind==='expert'?'建议需在 PoB 中复核。':'按该快照展示。'}${list(notes)}</div>`;
     groups();
   }
+  const wgForm=$('wegame'), wgButton=$('import');
+  function showImport(open){
+    wgForm.hidden=!open;
+    wgButton.setAttribute('aria-expanded',String(open));
+    if(open) wgForm.elements.url.focus();
+  }
+  wgButton.onclick=()=>showImport(wgForm.hidden);
+  wgForm.onsubmit=async e=>{
+    e.preventDefault();
+    const status=wgForm.querySelector('small'), btn=wgForm.querySelector('button');
+    if(btn.disabled)return;
+    if(typeof window.p2fApplyWeGameTarget!=='function'){
+      status.textContent='请用 start_full.bat 启动插件版。';return;
+    }
+    if(isBusy||document.getElementById('chat-input').value.trim()){
+      status.textContent='请先等待当前分析结束并清空聊天草稿。';return;
+    }
+    btn.disabled=true; status.textContent='正在读取国服装备、技能和天赋…';
+    try{
+      const r=await fetch('/api/wegame_target',{method:'POST',
+        headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},
+        body:JSON.stringify({url:wgForm.elements.url.value.trim(),budget:wgForm.elements.budget.value.trim(),
+          compare_my_char:wgForm.elements.compare.checked})});
+      const data=await r.json();
+      if(!r.ok||!data.ok)throw Error(data.error||'分享导入失败');
+      if(isBusy||document.getElementById('chat-input').value.trim())throw Error('聊天已切换，请清空草稿后重试。');
+      window.p2fApplyWeGameTarget(data.item);
+      showImport(false);wgForm.reset();status.textContent='新建对话并调用多专家。只作为目标 BD，不覆盖我的角色。';
+    }catch(err){status.textContent=err.message}
+    finally{btn.disabled=false}
+  };
   $('sources').onclick=e=>{if(e.target.dataset.kind)load(e.target.dataset.kind)};
   $('reload').onclick=()=>{cached=null;if(kind==='compare'){form();compare(true)}else load()};
   body.onclick=e=>{
     const b=e.target.closest('button');if(!b)return;
+    if(b.id==='bd-share-plan'){
+      wgForm.elements.url.value=share;
+      wgForm.elements.compare.checked=base==='mine';
+      showImport(true);wgForm.requestSubmit();return;
+    }
     if(b.dataset.base||b.dataset.ref){
       base=b.dataset.base||base;reference=b.dataset.ref||reference;form();compare(!!b.dataset.base);return;
     }
@@ -209,7 +245,7 @@
     imported(text){pending=text;kind=null;switchLeftTab('bd');},
     afterReply(data,text){
       pending='';
-      if(data.bd_plan||data.bd_refs||/<!--P2F-(PoB|Ninja|Character):/.test(text)){
+      if(data.bd_plan||data.bd_refs||/<!--P2F-(PoB|Ninja|Character|WeGame):/.test(text)){
         kind=null;
         switchLeftTab('bd');
         if(window.innerWidth<=900) switchMobilePane('right');

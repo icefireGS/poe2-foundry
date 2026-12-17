@@ -98,6 +98,16 @@ def snapshot(messages):
         if m.get("role") != "user":
             continue
         content = str(m.get("content", ""))
+        if "<!--P2F-WeGame:" in content:
+            import p2f_character_snapshot as cs
+            import p2f_worn_pob as worn
+            frame = cs.wegame_reference([m])
+            if not frame or not frame.get("ok"):
+                return None
+            try:
+                return worn.build(dict(frame, worn_jewels=worn.jewels(frame)))[0]
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError, IndexError):
+                return None  # Never substitute an earlier ninja build for a missing target.
         tags = re.findall(r"<!--P2F-PoB:([0-9a-f]{20})-->", content)
         if tags:
             if len(set(tags)) != 1:
