@@ -1,4 +1,5 @@
 import json
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -50,3 +51,69 @@ class PoolTests(unittest.TestCase):
         self.assertIn("近战击中时获得 1 怒火", prompt)
         self.assertIn("火焰伤害提高 (8—12)%", prompt)
         self.assertEqual(result["_pool_weights"]["红玉"]["1"], 2.2)
+
+
+class WellTests(unittest.TestCase):
+    entry = {"slot": "珠宝(孔24912)", "name": "Heart of the Well", "base_type": "Diamond",
+             "mods": ["[渎灵]Recover 2% of maximum Life on Kill",
+                      "[渎灵]Gain 13% of Damage as Extra Fire Damage",
+                      "[渎灵]2% of Skill Mana Costs Converted to Life Costs",
+                      "[渎灵]+2.3% to Thorns Critical Hit Chance"]}
+
+    def test_missing_engine_never_inherits_diamond(self):
+        other = dict(slot="珠宝(孔2)", base_type="Diamond")
+        with patch.object(pools, "heart_rows", return_value=[]):
+            data = pools.collect([self.entry, other])
+        self.assertEqual(data["slots"][self.entry["slot"]], ["泉井之心"])
+        self.assertEqual(data["pools"]["泉井之心"], [])
+        self.assertEqual(data["slots"][other["slot"]], ["宝钻"])
+
+    def test_special_pool_matches_installed_pob_and_all_trade_rolls(self):
+        from p2f_paths import POB2_DIR
+        import p2f_affixes
+        path = POB2_DIR / "Data" / "QueryMods.lua"
+        if not path.exists():
+            self.skipTest("requires installed PoB2")
+        query = path.read_text("utf8").split('["HeartOfTheWell"] = {')[1].split('\n\t},')[0]
+        expected = set(re.findall(r'"(explicit.stat_\d+)"', query))
+        data = pools.collect([self.entry])
+        rows = data["pools"]["泉井之心"]
+        self.assertEqual({r["id"] for r in rows}, expected)
+        self.assertEqual(len(data["targets"][self.entry["slot"]]), 4)
+        self.assertEqual(len(pools.prompt(data)["泉井之心"]), len(rows))
+        for r in rows:
+            for n in r["limits"]:
+                text = r["template"].replace("#", f"{n:g}")
+                record = p2f_affixes.item_records(dict(name="泉井之心", mods=[text]))[0]
+                self.assertEqual((record.status, record.stat_id), ("exact", r["id"]), text)
+                self.assertEqual(record.lines[0], re.sub(r"\([\d.]+-[\d.]+\)", f"{n:g}", r["english"]))
+        profile = dict(stat_weights={})
+        pools.assign(profile, data)
+        self.assertEqual(pools.heart_priority(profile, self.entry), "explicit.stat_3015669065")
+        self.assertEqual(pools.for_item(profile, self.entry)["item_stats"]["explicit.stat_2480498143"]["limits"], [2, 3])
+
+    def test_legacy_order_migrates_only_heart(self):
+        import p2f_purchase_panel as panel
+        other = dict(slot="珠宝(孔2)", base_type="Diamond")
+        entries = [self.entry, other]
+        profile = dict(stat_weights={"inc_fire": 1})
+        pools.assign(profile, pools.collect([dict(self.entry, name="旧宝钻"), other]))
+        previous = profile["affix_pools"]["categories"]["宝钻"]
+        state = dict(profile=profile, bundles=[dict(entry=e, slot=e["slot"], lock=None) for e in entries])
+        panel.refresh_pool_queries(state)
+        data = profile["affix_pools"]
+        self.assertEqual(data["slots"][self.entry["slot"]], ["泉井之心"])
+        self.assertIs(data["categories"]["宝钻"], previous)
+
+    def test_deepseek_truncated_json_is_retried_safely_or_rejected(self):
+        op = MagicMock()
+        choice = dict(finish_reason="length", message=dict(content='{"stat_weights":{}}'))
+        op.open.return_value.__enter__.return_value.read.return_value = json.dumps(dict(choices=[choice])).encode()
+        with (patch.object(architect, "_get_llm_credentials", return_value=("https://api.deepseek.com", "fake", "deepseek-flash")),
+              patch("urllib.request.build_opener", return_value=op)):
+            r = architect._synthesize_via_llm("test", [], {}, {}, pool_data=dict(slots={}, pools={}))
+        payload = json.loads(op.open.call_args.args[0].data)
+        self.assertEqual(payload["thinking"], {"type": "disabled"})
+        self.assertEqual(payload["max_tokens"], 8192)
+        self.assertEqual(op.open.call_count, 2)
+        self.assertIsNone(r)

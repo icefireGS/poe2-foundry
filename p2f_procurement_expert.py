@@ -1518,6 +1518,15 @@ def _fetch_and_pareto_prune(
     """One exact query and up to two bounded retries, retaining every valid market candidate."""
     offense_profile = affix_pools.for_item(offense_profile or {}, entry)
     current = payload
+    anchor = affix_pools.heart_priority(offense_profile, entry)
+    if anchor:
+        q = payload["query"]
+        original = evidence.target_stats(entry, sl._load_cn_stats_map(), sl._norm_stat)
+        generated = [{"type": "and", "filters": [{"id": original[0]}]}] if original else []
+        if (q.get("name") or q.get("term")) and (q.get("stats") or []) == generated:
+            current = dict(payload, query=dict(q, stats=[{"type": "and", "filters": [{"id": anchor}]}]))
+        else:
+            anchor = None
     pooled = {}
     for step in range(3):
         result = _fetch_market_page(current, entry, base_url, league, cookie, div_rate, rates,
@@ -1544,7 +1553,8 @@ def _fetch_and_pareto_prune(
             if step or len(group) != 1 or group[0].get("type") != "and" or len(group[0]["filters"]) != 1:
                 break
             # Broaden only the generated target filter, never a user constraint.
-            if group[0]["filters"] != [{"id": k} for k in evidence.target_stats(entry, sl._load_cn_stats_map(), sl._norm_stat)[:1]]:
+            expected = [anchor] if anchor else evidence.target_stats(entry, sl._load_cn_stats_map(), sl._norm_stat)[:1]
+            if group[0]["filters"] != [{"id": k} for k in expected]:
                 break
             relaxed = dict(current, query={k: v for k, v in current["query"].items() if k != "stats"})
         else:
@@ -2247,7 +2257,11 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
             for j, opt in enumerate(opts):
                 if j > 0 and len(scenarios) >= 50:
                     continue
-                pob_lines = _cn_mods_to_pob_lines(list(opt.get("mods") or []))
+                if affix_pools.is_heart(opt):
+                    import p2f_affixes
+                    pob_lines = [line for record in p2f_affixes.item_records(opt) for line in record.lines]
+                else:
+                    pob_lines = _cn_mods_to_pob_lines(list(opt.get("mods") or []))
                 if pob_lines:
                     scenarios.append({"id": f"b{i}_o{j}", "custom_mods": "\n".join(pob_lines)})
         if not scenarios:

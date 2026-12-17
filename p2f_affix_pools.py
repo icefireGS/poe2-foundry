@@ -51,7 +51,92 @@ def local_mods():
     return [json.loads(line) for line in (ROOT / "poe2_mods.jsonl").read_text("utf8").splitlines() if line]
 
 
+HEART = "泉井之心"
+
+
+def is_heart(entry):
+    name = str(entry.get("live_item_name") or entry.get("name") or "").lower()
+    return HEART in name or "heart of the well" in name
+
+
+def heart_rows():
+    """Use the same UniqueHeart subset as PoB's generated unique, not Diamond mods."""
+    import p2f_pob_calc as pc
+    import p2f_purchase_preferences as prefs
+
+    try:
+        path = pc.POB2_DIR / "Data" / "ModVeiled.lua"
+        return _heart_rows(path, path.stat().st_mtime_ns, id(prefs.catalogue()))
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+@lru_cache(maxsize=2)
+def _heart_rows(path, stamp, catalogue_id):
+    import p2f_purchase_preferences as prefs
+
+    trade = prefs.catalogue()
+    rows = []
+    for line in path.read_text("utf8").splitlines():
+        head = re.search(r'\["UniqueHeart(Prefix|Suffix)\w+"\]\s*=\s*\{.*?affix\s*=\s*"[^"]*",\s*"([^"]+)"', line)
+        sid = re.search(r'tradeHashes\s*=\s*\{\s*\[(\d+)\]', line)
+        if not head or not sid:
+            continue
+        stat = "explicit.stat_" + sid[1]
+        template = trade.get(stat, {}).get("text", "")
+        en = head[2]
+        if "reduced Slowing Potency of Debuffs" in en:
+            template = template.replace("提高", "降低")
+        span = re.search(r"\(([\d.]+)-([\d.]+)\)", en)
+        if span:
+            limits = [float(span[1]), float(span[2])]
+            number = span[0].replace("-", "—")
+        else:
+            fixed = re.search(r"\d+(?:\.\d+)?", en)
+            if not fixed:
+                continue
+            limits = [float(fixed[0])] * 2
+            number = fixed[0]
+        label = template.replace("#", number, 1) if template else en
+        key = KEYS.get(priorities.normalize(template), "")
+        rows.append(dict(id=stat if template else "", text=label, template=template, english=en, limits=limits,
+                         source="渎灵", side="前缀" if head[1] == "Prefix" else "后缀",
+                         key=key, roll=sum(limits)/2))
+    return rows
+
+
+def _compact(line):
+    return re.sub(r"[\s+]", "", re.sub(r"^\[[^]]+\]\s*", "", str(line))).lower()
+
+
+def heart_match(line, rows, sid=None):
+    """Use the roll position in the template, not fixed numbers like the 10s flask condition."""
+    line = _compact(line).removesuffix("(珠宝)")
+    for row in rows:
+        if not row["id"] or (sid and str(sid).split(".")[-1] != row["id"].split(".")[-1]):
+            continue
+        en = row["english"]
+        if line == _compact(en):
+            return row, en
+        for text in (row["template"], re.sub(r"\([\d.]+-[\d.]+\)", "#", en)):
+            left, token, right = _compact(text.removesuffix(" (珠宝)")).partition("#")
+            if not token or not line.startswith(left) or not line.endswith(right):
+                continue
+            number = line[len(left):len(line)-len(right)]
+            if (re.fullmatch(r"\d+(?:\.\d+)?", number)
+                    and row["limits"][0] <= float(number) <= row["limits"][1]):
+                return row, re.sub(r"\([\d.]+-[\d.]+\)", number, en)
+    return None
+
+
+def heart_targets(entry, rows):
+    return list(dict.fromkeys(hit[0]["id"] for line in entry.get("mods") or []
+                              if (hit := heart_match(line, rows))))
+
+
 def category(entry):
+    if is_heart(entry):
+        return HEART
     base = str(entry.get("base_type") or "").strip()
     slot = str(entry.get("slot") or "")
     return bases().get(base.lower(), ALIASES.get(base, base)) or ALIASES.get(slot, slot)
@@ -86,6 +171,9 @@ def collect(entries, db=None):
         for entry in entries:
             slot = str(entry.get("slot") or "")
             cat = category(entry)
+            if cat == HEART:
+                slots[slot] = [HEART]
+                continue
             if cat not in known:
                 fallback = "珠宝" if "珠宝" in slot else ALIASES.get(slot, slot)
                 cat = fallback if fallback in known else slot
@@ -115,10 +203,14 @@ def collect(entries, db=None):
         groups[cat][family] = dict(text=text, key=key, id=sid or ids.get(norm, ""),
                                    roll=roll, source=m.get("source"), side=m.get("affix_type"))
     pools = {cat: list(rows.values()) for cat, rows in groups.items()}
+    targets = {}
+    if HEART in selected:
+        pools[HEART] = heart_rows()
+        targets = {e["slot"]: heart_targets(e, pools[HEART]) for e in entries if is_heart(e) and e.get("slot")}
     if not pools:
         return {}
-    digest = hashlib.sha256(json.dumps([slots, pools], sort_keys=True).encode()).hexdigest()[:16]
-    return dict(slots=slots, pools=pools, digest=digest)
+    digest = hashlib.sha256(json.dumps([slots, pools, targets], sort_keys=True).encode()).hexdigest()[:16]
+    return dict(slots=slots, pools=pools, targets=targets, digest=digest)
 
 
 def latest(db=None):
@@ -133,7 +225,10 @@ def latest(db=None):
 
 
 def prompt(data):
-    return {cat: [f"{i} {r['source']} {r['side']} {r['text']}" for i, r in enumerate(rows)]
+    targets = {sid for group in data.get("targets", {}).values() for sid in group}
+    return {cat: [f"{i} {r['source']} {r['side']} {r['text']}"
+                  + ("（目标已有）" if cat == HEART and r["id"] in targets else "")
+                  for i, r in enumerate(rows)]
             for cat, rows in data["pools"].items()}
 
 
@@ -146,6 +241,7 @@ def assign(profile, data, overrides=None):
     for cat, rows in data["pools"].items():
         chosen = overrides.get(cat) if isinstance(overrides, dict) and not custom else None
         weighted = {}
+        variants = []
         for i, row in enumerate(rows):
             key = row["key"]
             w = base.get(key, 0)
@@ -160,11 +256,34 @@ def assign(profile, data, overrides=None):
             if not row["id"] or row["source"] == "被腐化":
                 continue
             sid = row["id"]
+            if cat == HEART:
+                variants.append(dict(row, weight=round(w, 2)))
             if sid not in weighted or weighted[sid]["weight"] < w:
                 weighted[sid] = dict(row, weight=round(w, 2))
         result[cat] = dict(count=len(rows), stats=weighted)
-    profile["affix_pools"] = dict(slots=data["slots"], digest=data["digest"], categories=result,
+        if cat == HEART:
+            result[cat].update(variants=variants, missing=not variants, expert=bool(chosen))
+    profile["affix_pools"] = dict(slots=data["slots"], digest=data["digest"], categories=result, targets=data.get("targets", {}),
                                   source="手动权重" if custom else "专家与规则" if overrides else "按类别规则计算")
+
+
+def heart_priority(profile, entry):
+    """Select one legal search anchor. Full rolls are still compared in PoB."""
+    if not is_heart(entry):
+        return None
+    data = profile.get("affix_pools") or {}
+    pool = data.get("categories", {}).get(HEART, {})
+    stats = pool.get("stats", {})
+    if not stats:
+        return None
+    targets = heart_targets(entry, pool["variants"])
+    if not pool.get("expert"):
+        # Rule-only orders lack per-ID weights for extra damage. Keep that target as a search lead.
+        extra = next((sid for sid in targets if "of Damage as Extra" in stats[sid]["english"]), None)
+        if extra:
+            return extra
+    positive = [sid for sid, row in stats.items() if row["weight"] > 0]
+    return max(positive, key=lambda sid: (stats[sid]["weight"], sid in targets), default=None)
 
 
 def for_item(profile, entry, slot=None, mods=None, ids=None):
@@ -173,13 +292,15 @@ def for_item(profile, entry, slot=None, mods=None, ids=None):
         return profile
     categories = pools["categories"]
     cat = category(entry)
-    matches = [cat] if cat in categories else pools["slots"].get(slot or entry.get("slot"), [])
+    matches = [cat] if cat in categories or cat == HEART else pools["slots"].get(slot or entry.get("slot"), [])
     stats = {}
     for c in matches:
         for sid, r in categories.get(c, {}).get("stats", {}).items():
             if sid not in stats or r["weight"] > stats[sid]["weight"]:
                 stats[sid] = r
     if not stats:
+        if cat == HEART and profile.get("item_stats"):
+            return dict(profile, item_stats={}, item_category=HEART, pool_jewel_type=None)
         return profile
     # Keep intrinsic item mechanics (e.g. shield armour converted to damage) outside trade filters.
     weights = dict(profile.get("stat_weights", {}))
@@ -199,7 +320,7 @@ def for_item(profile, entry, slot=None, mods=None, ids=None):
                 totals[row["key"]].append(row["weight"])
         weights.update({key: sum(ws)/len(ws) for key, ws in totals.items()})
     item_type = matches[0] if len(matches) == 1 and re.fullmatch(r"(失落的)?(红玉|蓝玉|翡翠|宝钻)", matches[0]) else None
-    return dict(profile, stat_weights=weights, item_stats=stats, pool_jewel_type=item_type)
+    return dict(profile, stat_weights=weights, item_stats=stats, pool_jewel_type=item_type, item_category=cat)
 
 
 def matching_ids(stats, mods, ids):

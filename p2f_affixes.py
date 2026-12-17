@@ -472,6 +472,21 @@ def records(mods, ids=None):
     ]
 
 
+def item_records(o):
+    import p2f_affix_pools as pools
+
+    mods, ids = o.get("mods") or [], o.get("mod_ids") or []
+    result = records(mods, ids)
+    if pools.is_heart(o):
+        rows = pools.heart_rows()
+        for i, line in enumerate(mods):
+            hit = pools.heart_match(line, rows, ids[i] if i < len(ids) else None)
+            if hit:
+                row, en = hit
+                result[i] = Parsed("exact", row["id"], (en,))
+    return result
+
+
 def comparison_xml(xml):
     """Expand only explicit, untagged item lines in a disposable PoB comparison copy."""
     import xml.etree.ElementTree as ET
@@ -554,7 +569,7 @@ def engine_status(lines):
 
 def audit(o):
     issues = []
-    for raw, r in zip(o.get("mods", []), records(o.get("mods"), o.get("mod_ids"))):
+    for raw, r in zip(o.get("mods", []), item_records(o)):
         reason = {
             "unknown": "未识别",
             "fallback": "文本推断，未经词缀表验证",

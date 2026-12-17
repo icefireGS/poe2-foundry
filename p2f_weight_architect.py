@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import urllib.request
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -731,7 +732,9 @@ def _synthesize_via_llm(
             "\n先逐类阅读下列完整物品词缀池，再分配权重。相同名称在不同装备上可有不同价值，"
             "考虑前后缀竞争、可达数值、实际技能和替代部位。未出现在目标装备上的有效词条也要考虑。"
             "额外输出 pool_weights，格式为 {物品类别:{本类别词条编号:0到2.5的权重}}。"
-            "每类列出值得查价和应排除的词条，其余沿用规则。不要将条件收益按满覆盖计算。")
+            "每类仅输出最多 12 个关键编号，未调整的条目省略，不要复述词条。不要将条件收益按满覆盖计算。"
+            "泉井之心只能使用自身渎灵池，两个前缀和两个后缀。必须给标注目标已有的编号打分，"
+            "额外火焰伤害与火焰伤害提高分开评估。")
         user_prompt_parts.append("\n### 查价部位和基底分类\n" + json.dumps(pool_data["slots"], ensure_ascii=False))
         user_prompt_parts.append("\n### 各类完整词缀池（同类同源同词缀合并档位，展示最高档，孔位增幅器另算）\n"
                                  + json.dumps(pools.prompt(pool_data), ensure_ascii=False))
@@ -741,14 +744,16 @@ def _synthesize_via_llm(
     payload = {
         "model": model,
         "temperature": 0.1,
-        "max_tokens": 3200 if pool_data else 1200,
+        "max_tokens": 8192 if pool_data else 1200,
         "messages": [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": "\n".join(user_prompt_parts)},
         ],
     }
 
-    try:
+    if pool_data and urllib.parse.urlsplit(url).hostname == "api.deepseek.com" and "flash" in model.lower():
+        payload["thinking"] = {"type": "disabled"}
+    def request_choice():
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -764,7 +769,7 @@ def _synthesize_via_llm(
         raw_text = ""
         for op in (urllib.request.build_opener(), urllib.request.build_opener(urllib.request.ProxyHandler({}))):
             try:
-                with op.open(req, timeout=22) as resp:
+                with op.open(req, timeout=50 if pool_data else 22) as resp:
                     raw_text = resp.read().decode("utf-8", errors="replace")
                 if raw_text:
                     break
@@ -773,7 +778,19 @@ def _synthesize_via_llm(
         if not raw_text:
             return None
         resp_j = json.loads(raw_text)
-        content = (((resp_j.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        return (resp_j.get("choices") or [{}])[0]
+
+    try:
+        choice = request_choice() or {}
+        if pool_data and choice.get("finish_reason") == "length":
+            # Keep all input rows for the retry, shorten only the response.
+            payload["messages"].append(dict(role="user", content=(
+                "上次回复被截断。只返回紧凑 JSON，保留 stat_weights 和 pool_weights，"
+                "每类最多 5 个关键编号，保留目标已有的泉井之心词条，省略解释。")))
+            choice = request_choice() or {}
+        if choice.get("finish_reason") == "length":
+            return None
+        content = ((choice.get("message") or {}).get("content") or "").strip()
         if not content:
             return None
         # 提取 JSON 主体（兼容 ```json ... ``` 包裹）

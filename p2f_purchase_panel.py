@@ -402,7 +402,7 @@ def expand_market(s):
 
 
 def translated(o):
-    records = affixes.records(o["mods"], o.get("mod_ids"))
+    records = affixes.item_records(o)
     lines = [line for r in records for line in r.lines]
     lines.extend(r.item for r in records if r.item)
     if o.get("jewel"):
@@ -700,10 +700,21 @@ def refresh_pool_queries(s):
     profile = s["profile"]
     if not profile.get("stat_weights"):
         return
-    if not profile.get("affix_pools"):
-        entries = [dict(b["entry"], slot=b["slot"]) for b in s["bundles"] if b["lock"] is None]
-        data = pe.affix_pools.collect(entries, getattr(sys.modules.get("web_ui"), "DB", None))
-        pe.affix_pools.assign(profile, data)
+    pools = pe.affix_pools
+    entries = [dict(b["entry"], slot=b["slot"]) for b in s["bundles"] if b["lock"] is None]
+    db = getattr(sys.modules.get("web_ui"), "DB", None)
+    previous = profile.get("affix_pools")
+    if not previous:
+        pools.assign(profile, pools.collect(entries, db))
+    elif any(pools.is_heart(e) for e in entries) and not previous["categories"].get(pools.HEART, {}).get("variants"):
+        # Migrate pre-fix orders without losing expert weights for unrelated categories.
+        rows = pools.collect(entries, db)
+        if rows:
+            pools.assign(profile, rows)
+            fresh = profile["affix_pools"]
+            for cat in fresh["categories"]:
+                if cat != pools.HEART and cat in previous["categories"]:
+                    fresh["categories"][cat] = previous["categories"][cat]
     for b in s["bundles"]:
         entry = b["entry"]
         if (b["lock"] is not None or not b.get("query") or b["slot"] in ws.SWAPS
