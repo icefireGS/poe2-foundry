@@ -766,6 +766,8 @@ class Handler(BaseHTTPRequestHandler):
                 res["elapsed_sec"] = round(time.time() - t0, 1)
                 self._send_json(res)
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 self._send_json({"error": str(e)}, 500)
             finally:
                 if request_id:

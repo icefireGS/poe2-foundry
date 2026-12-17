@@ -164,7 +164,7 @@ def build(data, preferred=""):
         if not str(level).isdigit() or not int(level) or g.get("enabled") is False:
             unknown.append(main)
             continue
-        if g.get("weapon_sets") and "1" not in map(str, g["weapon_sets"]):
+        if g.get("weapon_sets") and 1 not in ws.binding_ids(g["weapon_sets"]):
             continue
         sk = ET.Element(
             "Skill", enabled="true", mainActiveSkill="1", set1="true", set2="false", set3="false"

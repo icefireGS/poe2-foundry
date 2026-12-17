@@ -348,7 +348,7 @@ def build_rule_weight_profile(
     primary = next((g for i,g in enumerate(groups,1)
                     if str(g.get("pob_group_idx") or i)==main_group and g.get("enabled",True)),{})
     active = int(overview.get("weapon_set") or 1)
-    bound = primary.get("weapon_sets") or []
+    bound = ws.binding_ids(primary.get("weapon_sets"))
     if bound and active not in bound:
         active = bound[0]
 
@@ -402,7 +402,7 @@ def build_rule_weight_profile(
         parts.extend(str(x) for x in (pt.get("keystones") or []))
         parts.extend(str(x) for x in (pt.get("notables") or [])[:16])
         for sg in groups:
-            if not sg.get("enabled", True) or (sg.get("weapon_sets") and active not in sg["weapon_sets"]):
+            if not sg.get("enabled", True) or (sg.get("weapon_sets") and active not in ws.binding_ids(sg["weapon_sets"])):
                 continue
             for gm in (sg.get("gems") or [])[:4]:
                 parts.append(str(gm.get("name") or ""))

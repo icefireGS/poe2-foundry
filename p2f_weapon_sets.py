@@ -1,5 +1,7 @@
 """Weapon groups in PoB2. ItemSet/SkillSet are separate saved configurations."""
 
+import re
+
 SUFFIX = {1: "", 2: " Swap", 3: " Set 3"}
 SWAPS = tuple(f"武器组{n}{hand}" for n in (2, 3) for hand in ("主手", "副手"))
 SLOTS = {
@@ -33,6 +35,18 @@ def active(items):
         if "useSecondWeaponSet" in node.attrib:
             return 2 if node.get("useSecondWeaponSet") == "true" else 1
     return 1
+
+
+def binding_ids(value):
+    """Normalize saved group ids before checking membership, without splitting multi-digit ids."""
+    if isinstance(value, str):
+        value = re.findall(r"\d+", value)
+    elif isinstance(value, dict):
+        value = [str(k).removeprefix("set") for k, on in value.items()
+                 if str(on).lower() in ("true", "1")]
+    elif not isinstance(value, (list, tuple, set)):
+        value = [value]
+    return list(dict.fromkeys(int(str(n).strip()) for n in value if str(n).strip() in ("1", "2", "3")))
 
 
 def bindings(skill):

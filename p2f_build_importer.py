@@ -892,7 +892,7 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
                     else ""
                 )
             status_tag = "" if sg.get("enabled", True) else "[未激活/切换态]"
-            bound = sg.get("weapon_sets")
+            bound = ws.binding_ids(sg["weapon_sets"]) if sg.get("weapon_sets") is not None else None
             if sg.get("pob_group_idx"):
                 status_tag += f"[组号{g_no}]"
             if (sg.get("source") or "").startswith("Item:"):
@@ -1705,7 +1705,7 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                         sg["is_weapon_granted"] = owner
                     active_set = int(parsed_pob["overview"].get("weapon_set", 1))
                     dr = dps_by_grp.get(sg.get("pob_group_idx") or idx_i)
-                    if not sg.get("enabled", True) or (sg.get("weapon_flags") and active_set not in sg["weapon_sets"]):
+                    if not sg.get("enabled", True) or (sg.get("weapon_flags") and active_set not in ws.binding_ids(sg.get("weapon_sets"))):
                         dr = None
                     sc = max(float((dr or {}).get("CombinedDPS") or 0), float((dr or {}).get("TotalDPS") or 0))
                     # 若在 URL 搜索参数中显式指定了技能，或非武器自带且 DPS 更高，优先为主输出

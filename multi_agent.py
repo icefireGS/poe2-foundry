@@ -168,6 +168,8 @@ def _extract_skill_refs(fn_name: str, result_obj: dict, tool_skills: dict):
 
 
 def _summarize_tool(fn_name: str, result_obj: dict) -> dict:
+    if result_obj.get("error") and not result_obj.get("purchase_panel"):
+        return {"error": str(result_obj["error"])[:200]}
     if fn_name == "search_mods":
         return {
             "matched_raw_rows": result_obj.get("matched_raw_rows", 0),
@@ -290,7 +292,15 @@ def run_expert(
                     fn_args["scope"] = "skills"
                 elif expert_key == "gear":
                     fn_args["scope"] = "equipment"
-            result_str = dispatch_tool(db, fn_name, fn_args)
+            try:
+                result_str = dispatch_tool(db, fn_name, fn_args)
+            except TypeError as exc:
+                if not (fn_name.startswith(("search_", "get_", "rank_")) or fn_name in
+                        ("shortest_passive_path", "calc_mod_probability")):
+                    raise
+                import traceback
+                traceback.print_exc()
+                result_str = json.dumps({"error": f"{fn_name} 查询类型错误，请核对参数类型后重试"}, ensure_ascii=False)
             result_obj = json.loads(result_str)
             _extract_skill_refs(fn_name, result_obj, tool_skills)
             if fn_name == "shortest_passive_path" and not result_obj.get("error"):

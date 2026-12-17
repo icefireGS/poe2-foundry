@@ -2232,9 +2232,38 @@ def build_system_prompt(concise: bool = True) -> str:
     )
 
 
+def _lookup_args(name, args):
+    """Keep text identifiers separate from numeric limits in model-generated database queries."""
+    schema = next((t["function"]["parameters"] for t in TOOLS if t["function"]["name"] == name), {})
+    result = dict(args)
+    for key, spec in schema.get("properties", {}).items():
+        value = args.get(key)
+        if value is None:
+            continue
+        if spec.get("type") == "array" and spec.get("items", {}).get("type") == "string":
+            values = value if isinstance(value, list) else [value]
+            if any(type(v) not in (int, float, str) for v in values):
+                raise ValueError(f"{key} 需要文本列表")
+            result[key] = [str(v) for v in values]
+        elif spec.get("type") == "string" and not isinstance(value, str):
+            if key in ("start", "query", "slug") and type(value) is int:
+                result[key] = str(value)
+            else:
+                raise ValueError(f"{key} 需要文本，请按工具说明填写名称")
+    return result
+
+
 def dispatch_tool(db: ModDatabase, name: str, args: dict) -> str:
     rs = load_runtime_settings()
-    args = dict(args or {})
+    if not isinstance(args, dict):
+        return json.dumps({"error": "工具参数必须为对象，请修正后重试"}, ensure_ascii=False)
+    if name.startswith(("search_", "get_", "rank_")) or name in ("shortest_passive_path", "calc_mod_probability"):
+        try:
+            args = _lookup_args(name, args)
+        except ValueError as exc:
+            return json.dumps({"error": f"{name} 参数错误，{exc}，请修正后重试"}, ensure_ascii=False)
+    else:
+        args = dict(args)
     if name == "list_metadata":
         res = db.list_metadata()
     elif name == "search_mods":
