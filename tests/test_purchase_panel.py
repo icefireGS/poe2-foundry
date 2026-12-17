@@ -28,6 +28,41 @@ def bundle(slot, *items):
     }
 
 
+class DemandTests(unittest.TestCase):
+    def test_preference_pools_and_locked_deficits_recompute(self):
+        entries = [dict(slot=k, rarity="rare") for k in ("项链", "胸甲", "手套", "珠宝1", "左戒")]
+        rows = panel.prefs.validate([dict(id=panel.prefs.search(k)[0]["id"])
+                                     for k in ("精魂", "近战 技能等级", "生命上限")], panel.SCOPE_SLOTS)
+        spirit, melee, life = [r["id"] for r in rows]
+        pools = panel.pe.affix_pools
+        data = pools.with_demand(pools.collect(entries), dict(preferences=rows))
+        self.assertIn("项链", data["demand"]["preferences"][0]["categories"])
+        profile = dict(stat_weights={"spirit": 0, "life": 1, "plus_melee_lv": 1})
+        pools.assign(profile, data)
+
+        def update(prefs, locks):
+            panel.analyze_demand(profile, entries, prefs, {"spirit": 130}, {"精魂": 100}, {}, {}, locks)
+            return profile["purchase_bias"]
+
+        bias = update(rows, {})
+        self.assertEqual(set(bias["项链"]), {spirit, melee, life})
+        self.assertEqual(set(bias["胸甲"]), {spirit, life})
+        self.assertEqual(set(bias["手套"]), {melee, life})
+        self.assertEqual(set(bias["左戒"]), {life})
+        self.assertNotIn("珠宝1", bias)
+        restricted = update([dict(rows[1], min=3)], {})
+        self.assertNotIn(melee, restricted.get("手套", {}))
+        self.assertIn(melee, restricted["项链"])
+        self.assertEqual(bias, update(rows, {}))
+        local = pools.for_item(profile, entries[0])
+        self.assertGreater(local["item_stats"][spirit]["weight"], 3)
+        self.assertEqual(update([], {})["项链"][spirit]["gap"], 30)
+        locked = {"头盔": dict(mods=["+30 精魂"], mod_ids=[spirit])}
+        self.assertNotIn(spirit, update(rows, locked)["项链"])
+        self.assertFalse(update([], locked))
+        self.assertEqual(pools.for_item(profile, entries[0])["item_stats"][spirit]["weight"], 0)
+
+
 class PanelTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -278,19 +313,45 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(panel.view(s)["empty"], ["武器组2主手", "武器组2副手"])
         self.assertEqual(s["current"]["total"], 0)
 
+    def test_change_conditions_reprices_and_only_miss_reuses_market(self):
+        self.start(bundle("左戒", gear("a", 5, quality=90), gear("b", 7)))
+        self.do("miss")
+        self.assertEqual(panel.read()["current"]["ids"], ["b"])
+        self.fetch.assert_not_called()
+        self.fetch.return_value = dict(total=1, listings=[gear("fresh", 12)])
+        self.do("increase", amount=15)
+        self.assertEqual(panel.read()["current"]["ids"], ["fresh"])
+        self.fetch.assert_called_once()
+        self.fetch.reset_mock()
+        self.fetch.return_value = dict(total=0, listings=[])
+        panel.action(dict(action="goal", rev=panel.read()["rev"], goal="balanced", floors={"fire":75},
+                          preferences=[dict(id=panel.prefs.search("精魂")[0]["id"])]))
+        self.fetch.assert_called_once()
+        self.assertNotIn("fresh", panel.read()["bundles"][0]["options"])
+
+    def test_miss_with_edited_preference_requires_fresh_market(self):
+        self.start(bundle("左戒", gear("a", 5, quality=90), gear("b", 7)))
+        self.fetch.return_value = dict(total=1, listings=[gear("fresh", 12)])
+        panel.action(dict(action="miss", i=0, rev=panel.read()["rev"],
+                          preferences=[dict(id=panel.prefs.search("力量")[0]["id"])]))
+        self.assertTrue(self.fetch.called)
+        self.assertNotIn("b", panel.read()["bundles"][0]["options"])
+        self.assertEqual(panel.read()["current"]["ids"], ["fresh"])
+
     def test_preferences_cap_and_replan(self):
-        stat = panel.prefs.search("近战 技能等级")[0]
+        stat = panel.prefs.search("火焰伤害提高")[0]
         row = dict(id=stat["id"], slot="珠宝", min=3, count=1)
         panel.action(dict(action="scope", slots=["珠宝"], preferences=[row]))
         def jewel(slot):
             return bundle(slot, gear(slot+"a", 1, quality=60),
-                          dict(gear(slot+"b", 2), mods=["所有近战技能等级 +3"], mod_ids=[row["id"]]),
-                          dict(gear(slot+"c", 1, quality=55), mods=["所有近战技能等级 +2"]))
+                          dict(gear(slot+"b", 2), mods=["火焰伤害提高 3%"], mod_ids=[row["id"]]),
+                          dict(gear(slot+"c", 1, quality=55), mods=["火焰伤害提高 2%"]))
         s = self.start(jewel("珠宝1"), jewel("珠宝2"))
         self.assertEqual(panel.view(s)["preferences"][0]["matched"], 1)
         self.assertEqual(panel.view(s)["nextPreferences"], [])
         self.assertEqual(self.fetch.call_args.args[0]["query"]["stats"][0]["filters"],
                          [{"id": stat["id"], "value": {"min": 3}}])
+        self.relist()
         v = panel.action(dict(action="goal", goal="balanced", rev=s["rev"], preferences=[dict(row,count=4)]))
         self.assertEqual(v["preferences"][0]["matched"], 2)
         self.assertFalse(v["blocked"])
@@ -304,6 +365,7 @@ class PanelTests(unittest.TestCase):
         s = self.start(bundle("武器组2主手", gear("剑", 20, strength=20, quality=95)),
                        bundle("武器组2副手", gear("副剑", 1, strength=15)))
         self.assertEqual(s["current"]["ids"], ["", ""])
+        self.relist()
         v = panel.action(dict(action="goal", goal="balanced", rev=s["rev"],
                               preferences=[dict(row, slot="武器组2副手")]))
         self.assertEqual(v["preferences"][0]["matched"], 1)
@@ -555,11 +617,12 @@ Treasured Blade</Item><Slot name="Weapon 1 Swap" itemId="1"/></Items>
         self.start(bundle("左戒", gear("gone", 10)), bundle("右戒", gear("cache", 20)))
         self.fetch.side_effect = [dict(total=0, listings=[]), dict(total=None, listings=[])]
         v = self.do("replan")
-        self.assertEqual(v["lastRefresh"]["cached"], ["右戒"])
+        self.assertEqual(v["lastRefresh"]["cached"], [])
+        self.assertEqual(v["lastRefresh"]["failed"], ["右戒"])
         self.assertEqual(v["lastRefresh"]["empty"], ["左戒"])
         left, right = panel.read()["bundles"]
         self.assertEqual(set(left["options"]), {""})
-        self.assertIn("cache", right["options"])
+        self.assertNotIn("cache", right["options"])
         self.assertNotIn("gone", panel.read()["current"]["ids"])
 
     def test_min_loss_and_no_sale_credit(self):
@@ -579,7 +642,7 @@ Treasured Blade</Item><Slot name="Weapon 1 Swap" itemId="1"/></Items>
         self.do("cancel")
         self.assertEqual(panel.read()["paid"], {"a": 350, "c": 100})
         # A market refresh must see the replacement again before proposing a resale.
-        self.fetch.return_value = {"total": 1, "listings": [gear("f", 20, need=65)]}
+        self.relist()
         self.do("replan")
         v = self.do("accept")
         self.assertEqual(v["spent"], 450)
@@ -749,7 +812,15 @@ Treasured Blade</Item><Slot name="Weapon 1 Swap" itemId="1"/></Items>
         self.assertEqual(s["current"]["ids"][:2], ["shield", "ok"])
         self.assertEqual(s["current"]["stats"]["str"], 50)
 
+    def relist(self):
+        # Simulate fresh market responses containing the same offers for scoring tests.
+        listings = {b["slot"]: [dict(o, listing_id=k) for k, o in b["options"].items() if k]
+                    for b in panel.read()["bundles"]}
+        self.fetch.side_effect = lambda q, e, *args, **kwargs: dict(
+            total=len(listings[e["slot"]]), listings=listings[e["slot"]])
+
     def change_goal(self, goal):
+        self.relist()
         return panel.action({"action": "goal", "goal": goal, "rev": panel.read()["rev"]})
 
     def test_change_goal_keeps_purchases_and_budget(self):
@@ -772,7 +843,7 @@ Treasured Blade</Item><Slot name="Weapon 1 Swap" itemId="1"/></Items>
         self.assertIn("装备评分", view["notice"])
         self.change_goal("defense")
         self.assertEqual(panel.read()["current"]["ids"], ["fixed", "tank"])
-        self.fetch.assert_not_called()
+        self.assertEqual([call.args[1]["slot"] for call in self.fetch.call_args_list], ["右戒", "右戒"])
 
     def test_swap_minion_weapon_does_not_override_melee(self):
         data = {

@@ -41,12 +41,17 @@
  const note=t=>'<div class="note">'+esc(t)+'</div>';
  let searchTimer,searchSeq=0;
  const prefRow=r=>'<div class="pa pref-row" data-stat="'+esc(r.id)+'"><span>'+esc(r.source+' · '+r.text)+'</span>'+
-   '<select aria-label="词条部位" data-slot><option value="">常驻装备及珠宝</option>'+s.slots.map(k=>'<option '+(k===r.slot?'selected':'')+'>'+esc(k)+'</option>').join('')+'</select>'+
+   '<select aria-label="词条部位" data-slot><option value="">自动分配</option>'+s.slots.map(k=>'<option '+(k===r.slot?'selected':'')+'>'+esc(k)+'</option>').join('')+'</select>'+
    (r.text.includes('#')?'<label>最低值 <input type="number" step="any" data-min placeholder="不限" value="'+esc(r.min)+'"></label>':'')+
    '<label>期望 <input type="number" required min="1" max="20" data-count value="'+esc(r.count)+'"> 件</label>'+
-   (r.matched!=null?'<small>本单命中 '+esc(r.matched)+' 件</small>':'')+button('removePref','删除')+'</div>';
- const prefEditor=rows=>'<details><summary>词条偏好 · '+(rows?.length?rows.length+' 条':'选填')+'</summary>'+
-   '<small>每件只计一次，含保留装备。按期望件数加分，未满足也可出方案。备用武器需单独指定部位。</small>'+
+   (r.matched!=null?'<small>本单命中 '+esc(r.matched)+' 件 · '+(Object.keys(r.assigned||{}).length?
+     Object.entries(r.assigned).map(([slot,w])=>esc(slot)+' '+esc(w)+'×').join(' / '):
+     r.matched>=r.count?'已满足':'当前可采购部位无匹配词缀池')+'</small>':'')+button('removePref','删除')+'</div>';
+ function prefCount(){
+   root.querySelector('[data-pref-count]').textContent=root.querySelectorAll('[data-stat]').length+' / 12';
+ }
+ const prefEditor=rows=>'<details><summary>词条偏好 · <span data-pref-count>'+(rows?.length||0)+' / 12</span></summary>'+
+   '<small>可连续搜索添加。只给能出现该词条的部位加权，备用武器需单独指定。含保留装备，未满足也可出方案。</small>'+
    '<div data-pref-list>'+(rows||[]).map(prefRow).join('')+'</div><input data-stat-search type="search" autocomplete="off" maxlength="80" placeholder="搜索市集词条，如 生命偷取、近战 技能等级">'+
    '<div class="pref-results" role="status"></div></details>';
  root.addEventListener('input',e=>{
@@ -69,7 +74,7 @@
            const list=root.querySelector('[data-pref-list]');
            if(list.children.length>=12){box.textContent='最多添加 12 条偏好';return}
            list.insertAdjacentHTML('beforeend',prefRow({...row,count:1}));
-           input.value='';box.textContent='';input.focus();
+           prefCount();input.value='';box.textContent='';input.focus();
          };
          box.append(choice);
        }
@@ -129,20 +134,29 @@
        '</div></details><div class="pa">'+button('scope','保存设置' ,'','primary')+button('all','清空选择')+'</div></div>';
    }else if(open&&s.rev){
      if(nextScope)html+=note(s.fullyPaid?'下方是已购齐的原单。新采购生成后自动归档，预算独立。':'下方仍是原单，修改采购范围只对新订单生效。');
-     if(s.previousArchived)html+='<small>上一单已购齐并归档，已付款不计入本单预算。</small>';
+     if(s.previousArchived)html+='<small>上一单已归档，已付款不计入本单预算。</small>';
      html+='<div class="pc"><div class="ph"><b>'+esc(s.build||'装备采购')+'</b><small>'+esc(s.planScope.join(' / ')||'按构筑')+' · 1 D ≈ '+esc(s.div)+' E</small></div>'+
        '<div class="ph money"><span>预算 '+budgetLabel+'</span><span>已付 '+money(s.spent)+'</span><b class="gold">余额 '+money(s.budget==null?null:s.budget-s.spent)+'</b></div>'+
        '<progress value="'+done+'" max="'+(s.rows.length+deferred.length||1)+'"></progress>';
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
-       (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('goal','应用条件并重算')+button('replan','刷新市集并重算')+'</div>':'')+'</div>';
+       (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('replan','应用条件并重新查价')+'</div>':'')+'</div>';
      if(!s.finalTree&&!s.treeStatus)html+=prefEditor(s.preferences)+floorEditor(s.floors);
      if(s.lastRefresh){
        const r=s.lastRefresh;
-       html+='<small>最近查价 '+esc(r.time)+' · 更新 '+r.count+'/'+r.total+' 个部位'+(r.empty?.length?' · 主查无可用挂单 '+r.empty.map(esc).join(' / '):'')+(r.cached.length?' · 沿用缓存 '+r.cached.map(esc).join(' / '):'')+'</small>';
+       html+='<small>最近查价 '+esc(r.time)+' · 更新 '+r.count+'/'+r.total+' 个部位'+(r.empty?.length?' · 主查无可用挂单 '+r.empty.map(esc).join(' / '):'')+(r.failed?.length?' · 查价失败，已排除旧挂单 '+r.failed.map(esc).join(' / '):'')+(r.cached?.length?' · 历史缓存 '+r.cached.map(esc).join(' / '):'')+'</small>';
      }
      if(s.weightPools?.categories){
        const {slots,categories}=s.weightPools;
-       html+=details('按物品类别查看词条权重 · '+s.weightPools.source,Object.entries(categories).map(([cat,pool])=>{
+       const bias=Object.entries(s.purchaseBias||{});
+       if(bias.length)html+=details('本轮需求与偏好加权 · '+bias.length+' 个部位',bias.map(([slot,stats])=>{
+         const pools=(slots[slot]||[]).map(cat=>categories[cat]?.stats);
+         return details(slot,Object.entries(stats).map(([id,r])=>{
+           const stat=pools.find(p=>p?.[id])?.[id];
+           const text=stat?.text||s.preferences.find(x=>x.id===id)?.text||id;
+           return '<div class="pr"><span>'+esc(text)+'</span><small>'+esc(r.remaining?'偏好 · 还需 '+r.remaining+' 件':r.reason+' 缺 '+r.gap)+'</small><b>'+esc(stat?.weight??0)+' → '+esc(r.weight)+'×</b></div>';
+         }).join(''));
+       }).join(''));
+       html+=details('按物品类别查看基础权重 · '+s.weightPools.source,Object.entries(categories).map(([cat,pool])=>{
          const labels=Object.keys(slots).filter(slot=>slots[slot].includes(cat));
          const rows=(pool.variants?.slice()||Object.values(pool.stats)).sort((a,b)=>b.weight-a.weight);
          const targets=new Set(labels.flatMap(slot=>s.weightPools.targets?.[slot]||[]));
@@ -291,7 +305,7 @@
    try{
      const data=await fetch('/api/purchase',{cache:'no-store'}).then(r=>r.json());
      if(id!==counter)return;
-     if(auto&&data.rev===s.rev&&data.treeStatus===s.treeStatus&&data.preference===s.preference&&String(data.scope)===String(s.scope))return;
+     if(auto&&data.rev===s.rev&&data.treeStatus===s.treeStatus&&data.preference===s.preference&&String(data.scope)===String(s.scope)&&JSON.stringify(data.nextPreferences)===JSON.stringify(s.nextPreferences))return;
      const ready=s.treeStatus&&data.finalTree;
      if(data.rev&&data.rev!==s.rev)open=true;
      s=data;draw();window.bdPanel?.purchaseChanged();
@@ -302,7 +316,7 @@
    const b=e.target.closest('button[data-op]');if(!b||busy)return;
    error='';
    const action=b.dataset.op,i=Number(b.dataset.i);
-   if(action==='removePref'){b.closest('[data-stat]').remove();return}
+   if(action==='removePref'){b.closest('[data-stat]').remove();prefCount();return}
    if(action==='showTree'){
      if(!await window.p2fShowPurchaseTree?.(s.finalTree.plan)){error='天赋画布暂时无法加载，请稍后重试。';draw()}
      return;
@@ -333,15 +347,15 @@
    if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);return}
    const req={action,i,rev:s.rev};
    if(action==='finish'&&s.deferred?.length)req.allow_partial=true;
-   if(action==='goal'||action==='replan'||action==='scope'){
+   if(['goal','replan','scope','increase','miss'].includes(action)){
      if(![...root.querySelectorAll('[data-stat] input')].every(x=>x.reportValidity()))return;
      req.preferences=[...root.querySelectorAll('[data-stat]')].map(row=>{
        const min=row.querySelector('[data-min]')?.value;
        return {id:row.dataset.stat,slot:row.querySelector('[data-slot]').value,count:Number(row.querySelector('[data-count]').value),min:min?Number(min):null};
      });
    }
-   if(action==='goal'||action==='replan'||action==='scope')req.floors=Object.fromEntries(Array.from(root.querySelectorAll('[data-floor]')).filter(x=>x.value!=='').map(x=>[x.dataset.floor,Number(x.value)]));
-   if(action==='goal'||action==='replan')req.goal=root.querySelector('#active-goal')?.value||s.goalRequest;
+   if(['goal','replan','scope','increase','miss'].includes(action))req.floors=Object.fromEntries(Array.from(root.querySelectorAll('[data-floor]')).filter(x=>x.value!=='').map(x=>[x.dataset.floor,Number(x.value)]));
+   if(['goal','replan','increase','miss'].includes(action))req.goal=root.querySelector('#active-goal')?.value||s.goalRequest;
    if(action==='scope')req.goal=root.querySelector('#next-goal').value;
    if(action==='scope')req.uncapped=Object.fromEntries(Array.from(root.querySelectorAll('[data-res]')).filter(x=>x.value!=='').map(x=>[x.dataset.res,x.value]));
    if(action==='scope'){
@@ -358,7 +372,7 @@
       req.amount=Number(amount);
    }
    if(action==='archive'&&!confirm('归档后保留本地记录，新计划将独立记账。继续吗？'))return;
-   busy=action==='replan'?'正在重新查价未购部位并核算整套方案…':['miss','increase','goal'].includes(action)?'正在匹配装备并核算整套方案…':'正在保存…';
+   busy=['replan','increase','goal'].includes(action)?'正在重算各部位权重并重新查价…':action==='miss'?'正在匹配装备并核算整套方案…':'正在保存…';
    ++counter;draw();
    try{
       const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify(req)});

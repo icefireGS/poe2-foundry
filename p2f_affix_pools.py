@@ -228,6 +228,26 @@ def collect(entries, db=None):
     return dict(slots=slots, pools=pools, targets=targets, digest=digest)
 
 
+def with_demand(data, settings, floors=None):
+    """Pass only verified candidate classes to the weight expert, outside the static BD weights."""
+    if not data:
+        return data
+    import p2f_purchase_preferences as prefs
+    rows = []
+    for row in settings.get("preferences", []):
+        eligible = {cat for slot, cats in data["slots"].items() if prefs.applies(row, slot) for cat in cats
+                    if prefs.reachable(row, data["pools"].get(cat, []))
+                    and any(r["id"] == row["id"] and (cat in unique.NAMES or r["side"] in ("前缀", "后缀"))
+                           for r in data["pools"].get(cat, []))}
+        rows.append(dict(row, categories=sorted(eligible)))
+    floors = settings.get("floors", {}) if floors is None else floors
+    if not (floors or rows):
+        return data
+    demand = dict(preferences=rows, floors=floors)
+    digest = hashlib.sha256((data["digest"] + json.dumps(demand, sort_keys=True)).encode()).hexdigest()[:16]
+    return dict(data, demand=demand, digest=digest)
+
+
 def latest(db=None):
     """Give both the standalone and the chained expert the same scope as procurement."""
     import p2f_purchase_panel as panel
@@ -236,7 +256,7 @@ def latest(db=None):
     name, targets = sl._extract_items_from_latest_build()
     scope = panel.scope()
     entries = [dict(e, slot=panel.slot_of(e)) for e in panel.restrict(targets, {}, scope)]
-    return name, targets, collect(entries, db)
+    return name, targets, with_demand(collect(entries, db), panel.read("scope"))
 
 
 def prompt(data):
@@ -307,6 +327,10 @@ def unique_priority(profile, entry):
     if not stats:
         return None
     targets = (heart_targets if cat == HEART else unique.targets)(entry, pool.get("variants", []))
+    boosted = profile.get("purchase_bias", {}).get(entry.get("slot"), {})
+    preferred = [sid for sid in boosted if sid in stats and boosted[sid].get("remaining")]
+    if preferred:
+        return max(preferred, key=lambda sid: boosted[sid]["weight"])
     if not pool.get("expert") and cat != HEART:
         return targets[0] if targets else None
     if not pool.get("expert"):
@@ -346,6 +370,9 @@ def for_item(profile, entry, slot=None, mods=None, ids=None):
         if cat in unique.NAMES and profile.get("item_stats"):
             return dict(profile, item_stats={}, item_category=cat, pool_jewel_type=None)
         return profile
+    bias = profile.get("purchase_bias", {}).get(slot or entry.get("slot"), {})
+    for sid in stats.keys() & bias.keys():
+        stats[sid] = dict(stats[sid], **bias[sid])
     # Keep intrinsic item mechanics (e.g. shield armour converted to damage) outside trade filters.
     weights = dict(profile.get("stat_weights", {}))
     for r in stats.values():

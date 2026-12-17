@@ -183,6 +183,18 @@
       color: #7c8598;
       line-height: 1.45;
     }
+    #prefs {margin:10px 0;font-size:12px;color:#d4a64a}
+    #prefs summary {cursor:pointer}
+    #prefs p {color:#aaa;line-height:1.6}
+    #prefs input,#prefs select,#prefs button {font:inherit; background:#1b1e23;color:#ddd;border:1px solid #665842;border-radius:5px;padding:5px;box-sizing:border-box}
+    #prefs button {cursor:pointer;width:auto;margin:0}
+    #prefs button:hover {color:#e2b866;border-color:#e2b866}
+    #prefs input[type=number] {width:62px}
+    #prefs input[type=search] {width:100%;margin:8px 0}
+    #pref-list>div {display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:7px 0;border-bottom:1px solid #42372b}
+    #pref-list strong {width:100%;color:#ddd;font-weight:400}
+    #pref-results {display:grid;gap:4px;max-height:145px;overflow:auto}
+    #pref-results button {text-align:left}
   </style>
 </head>
 <body>
@@ -230,6 +242,15 @@
     <div id="scope-slots" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px 3px;color:#ddd;margin:10px 0;accent-color:#d4a64a"></div>
     <div style="display:flex;gap:8px"><span class="bchip" id="scope-all">按构筑全部</span><span class="bchip" id="scope-follow">跟随 P2F</span></div>
     <p style="color:#aaa">勾选允许采购的部位，按机制和预算择优购买，可保留现穿或空位。填写预算后生效。</p>
+  </details>
+  <details id="prefs">
+    <summary id="pref-title">词条偏好 · 跟随 P2F</summary>
+    <p>可添加 12 条。填写预算后生效，自动给能出现该词条的部位加权。备用武器请单独指定。</p>
+    <div id="pref-list"></div>
+    <input id="pref-search" type="search" maxlength="80" autocomplete="off" placeholder="搜索市集词条，如 精魂、生命偷取" />
+    <div id="pref-results" role="status"></div>
+    <button type="button" id="pref-clear">清空偏好</button>
+    <button type="button" id="pref-follow">跟随 P2F</button>
   </details>
   <div class="opts" style="flex-wrap:wrap;row-gap:6px">
     <label><input type="checkbox" id="opt-newchat" checked /> 自动新建对话</label>

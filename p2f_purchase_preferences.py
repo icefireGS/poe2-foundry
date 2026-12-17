@@ -39,7 +39,15 @@ def search(query):
     rows = (r for r in catalogue().values()
             if all(w in (r["source"] + re.sub(r"[\s#%+]", "", r["text"])).lower()
                    or w in r["text"].lower() for w in words))
-    return sorted(rows, key=rank)[:30]
+    # Some labels (notably Spirit) occur under several trade IDs. Prefer the pool's canonical ID.
+    from p2f_affix_pools import stat_index, priorities
+    index = stat_index()
+    distinct = {}
+    for row in sorted(rows, key=rank):
+        key = (row["source"], row["text"])
+        if key not in distinct or row["id"] == index.get(priorities.normalize(row["text"])):
+            distinct[key] = row
+    return list(distinct.values())[:30]
 
 
 def validate(rows, slots):
@@ -96,8 +104,81 @@ def matches(row, option):
     return False
 
 
+def reachable(row, variants):
+    """Reject a known impossible single-value tier, but never guess a multi-value ceiling."""
+    if row.get("min") is None or row["min"] <= 0 or row["text"].count("#") != 1:
+        return True
+    for variant in variants:
+        if variant["id"] != row["id"]:
+            continue
+        values = re.findall(r"\d+(?:\.\d+)?", variant["text"])
+        if not values or max(map(float, values)) >= row["min"]:
+            return True
+    return False
+
+
+def allocate(profile, entries, preferences, deficits, locked=()):
+    """Rebuild the per-slot overlay from immutable expert weights, never from the last boost."""
+    import p2f_affix_pools as pools
+    import p2f_global_needs as needs
+
+    profile.pop("purchase_bias", None)
+    allocation = {}
+    remaining = {
+        (row["slot"], row["id"]): max(0, row["count"] - sum(
+            applies(row, slot) and matches(row, option) for slot, option in locked))
+        for row in preferences
+    }
+    for entry in entries:
+        slot = entry["slot"]
+        if str(entry.get("rarity", "")).lower() in ("unique", "暗金") and not pools.unique.special(entry.get("name")):
+            continue
+        stats = pools.for_item(profile, entry, slot).get("item_stats") or {}
+        bias = {}
+        for sid, stat in stats.items():
+            key = stat.get("key", "")
+            kind = {"plus_" + k + "_lv": k for k in needs.SKILLS}.get(key, key)
+            if key in ("resists", "chaos_res"):
+                kind = next((k for k, label in needs.RES.items() if label in stat["text"]), "")
+            gap = deficits.get(kind, 0) if slot not in ws.SWAPS else 0
+            if gap > 0:
+                bias[sid] = dict(weight=round(stat["weight"] + 1 + min(1, gap/max(1, stat["roll"])), 2),
+                                 reason=needs.LABELS.get(kind, kind), gap=gap)
+        for row in preferences:
+            sid = row["id"]
+            left = remaining[row["slot"], sid]
+            if not left or not applies(row, slot):
+                continue
+            stat = stats.get(sid)
+            if sid in RESISTS:
+                label = needs.RES[RESISTS[sid]]
+                if not any(label in r["text"] and "抗性" in r["text"] for r in stats.values()):
+                    continue
+            elif not stat:
+                continue
+            elif row.get("min") is not None:
+                groups = profile["affix_pools"]["categories"]
+                variants = (r for cat in {o["category"] for o in stat.get("origins", [])}
+                            for r in groups[cat].get("variants", []))
+                if not reachable(row, variants):
+                    continue
+            previous = bias.get(sid, {}).get("weight", (stat or {}).get("weight", 0))
+            if bias.get(sid, {}).get("remaining"):
+                if not row["slot"]:
+                    continue
+                previous = (stat or {}).get("weight", 0)
+            bias[sid] = dict(weight=round(previous + 3 + min(left, 5)*0.2, 2),
+                             reason="偏好", minimum=row["min"], remaining=left)
+        if bias:
+            allocation[slot] = bias
+    profile["purchase_bias"] = allocation
+
+
 def progress(s, plan):
-    return [dict(row, matched=sum(applies(row, b["slot"]) and matches(row, b["options"][key])
+    allocation = s.get("profile", {}).get("purchase_bias", {})
+    return [dict(row, assigned={slot: stats[row["id"]]["weight"] for slot, stats in allocation.items()
+                                if applies(row, slot) and stats.get(row["id"], {}).get("remaining")},
+                 matched=sum(applies(row, b["slot"]) and matches(row, b["options"][key])
                                   for b, key in zip(s["bundles"], (plan or {}).get("ids", []))))
             for row in s.get("preferences", [])]
 
@@ -110,7 +191,8 @@ def queries(s):
         if b["lock"] is not None or not q or b["entry"].get("weapon"):
             continue
         filters = [dict(id=r["id"], value={} if r["min"] is None else {"min": r["min"]})
-                   for r in s["preferences"] if applies(r, b["slot"])]
+                   for r in s["preferences"] if applies(r, b["slot"]) and
+                   s["profile"].get("purchase_bias", {}).get(b["slot"], {}).get(r["id"], {}).get("remaining")]
         if not filters:
             continue
         required = q["query"].get("stats", []) if b["entry"].get("swap_role") else []
@@ -121,4 +203,4 @@ def queries(s):
     def priority(batch):
         slot = s["bundles"][batch[0][0]]["slot"]
         return not any(row["slot"] and applies(row, slot) for row in s["preferences"])
-    yield from sorted(batches.values(), key=priority)[:6]
+    yield from sorted(batches.values(), key=priority)

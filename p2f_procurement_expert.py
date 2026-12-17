@@ -126,8 +126,8 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
                 },
                 "refresh_mode": {
                     "type": "string",
-                    "enum": ["full", "fast"],
-                    "description": "full（默认）：每次重新全量查询市集，重算时仍自动更新预算与已购抵扣；fast：仅当用户明确要求“沿用上次挂单/不要查市集”时复用上轮完整方案（不是默认流程）",
+                    "enum": ["full"],
+                    "description": "每次按现有需求重新查价。仅面板中未买到且条件未变时可复用候选。",
                 },
                 "extra_attr_reqs": {
                     "type": "object",
@@ -3668,17 +3668,6 @@ def run_optimize_budget_purchase(
         budget_disp = sl._fmt_price(budget_ex, div_rate)
     purchased_slots: set[str] = set(purchase_deduction.get("locked_slots") or set())
     deducted_ex = float(purchase_deduction.get("deducted_ex") or 0.0)
-    # 已购重算快速路径：复用上一份完整方案（last_full_plan.md），不再全量查询市集。
-    if not interactive and compare_my_character and str(refresh_mode or "full").lower() == "fast":
-        _full_snap = _load_full_plan_snapshot(div_rate, chaos_rate)
-        if _can_fast_replan(
-            _full_snap, refresh_mode, purchase_deduction, requested_budget_ex,
-            build_name, budget_mode, reset_purchases,
-        ):
-            return _run_fast_replan(
-                _full_snap, purchase_deduction, requested_budget_ex, build_name, div_rate,
-                base_url=base_url, league=league, cookie=cookie,
-            )
     use_lvl_cap = char_lvl if (char_lvl > 0 and enforce_wearable_now) else 0
     budget_tier = "starter" if budget_ex < div_rate * 1.5 else ("mid" if budget_ex < div_rate * 12 else "endgame")
     # 始终读取目标 PoB 的巨人之血/升华需求修正（防止手传 items 时漏算巨人之血 ×3！）
@@ -3686,14 +3675,15 @@ def run_optimize_budget_purchase(
     req_mods = dict(req_mods or {})
     req_mods["_bonded_mods_active"] = bool(my_char.get("bonded_mods_active"))
     # 调用「⚖️ BD 权重拆解专家」获取或生成当前 BD 专属 多维打分权重蓝图（按 PoB 指纹自动缓存，换 BD 自动重算！）
+    settings = panel.read("scope") if interactive else {}
     pool_items = panel.restrict(target_items, my_char, selected) if interactive else target_items
     if interactive:
         pool_items = [dict(e, slot=panel.slot_of(e)) for e in pool_items
-                      if focus is None or panel.slot_of(e) in focus or panel.slot_of(e) in required
+                      if settings.get("preferences") or focus is None or panel.slot_of(e) in focus or panel.slot_of(e) in required
                       or (panel.jewel_slot(panel.slot_of(e)) and "珠宝" in focus)]
     weight_profile = wa.get_or_build_weight_profile(
         build_name=build_name,
-        pool_data=affix_pools.collect(pool_items, db),
+        pool_data=affix_pools.with_demand(affix_pools.collect(pool_items, db), settings, floors),
         target_items=target_items,
         allow_llm=True,
     )
@@ -3746,14 +3736,13 @@ def run_optimize_budget_purchase(
                                        rarity="rare", is_weapon_swap=True, mods=[]))
         original_targets.update(functions)
         work_items = panel.restrict(work_items, my_char, selected)
-        if not offense_profile.get("user_customized"):
-            caps = {k: max(75, floors.get(k, 0)) for k in ("fire", "cold", "light", "chaos")}
-            current = dict(cur_res, **panel.read("scope").get("uncapped", {}))
-            for key in caps:
-                removable = sum(max(0, sl._parse_mods_res_and_attrs((my_slots.get(panel.slot_of(t)) or {}).get("mods", []))[key])
-                                for t in work_items if panel.slot_of(t) not in ws.SWAPS)
-                caps[key] = max(0, caps[key] - current.get(key, 0) + removable)
-            offense_profile["res_caps"] = caps
+        entries = [dict(e, slot=panel.slot_of(e)) for e in work_items]
+        worn = {ws.canonical(slot): dict(item, own=sl._parse_mods_res_and_attrs(item.get("mods", [])))
+                for slot, item in my_slots.items()}
+        allowed = {e["slot"] for e in entries}
+        panel.analyze_demand(offense_profile, entries, settings.get("preferences", []), floors,
+                             my_char.get("panelStats"), {**cur_res, **settings.get("uncapped", {})},
+                             worn, {k: v for k, v in worn.items() if k not in allowed})
         target_xml = panel.ROOT / "last_pob_debug.xml"
         xml = cs.reference_xml(target_xml)
         if any(k != "珠宝" and not any(panel.slot_of(t) == k for t in work_items) for k in required):
@@ -3797,7 +3786,8 @@ def run_optimize_budget_purchase(
             no_target = (part in ws.SWAPS or (part == "副手" and "主手武器" in selected and part not in required)) and part not in original_targets and not worn
             if no_target and part in required:
                 return {"ok":False,"error":part+" 是必买部位，请指定目标装备。"}
-            if no_target or (focus is not None and part not in focus and part not in required):
+            preferred = any(r.get("remaining") for r in offense_profile["purchase_bias"].get(panel.slot_of(entry), {}).values())
+            if no_target or (focus is not None and part not in focus and part not in required and not preferred):
                 # No market call for a skipped slot. Keep a query for worn-gear rescue only.
                 rescue_query = sl._build_trade2_query(entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap)[0] if worn else None
                 slot_bundles.append({"entry":entry,"slot":slot,"slot_key":slot_key,"options":[keep_opt],

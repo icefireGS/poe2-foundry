@@ -52,6 +52,85 @@ document.getElementById("scope-all").onclick = () => updateScope([]);
 document.getElementById("scope-follow").onclick = () => updateScope(null);
 updateScope(buySlots);
 
+const prefList = document.getElementById("pref-list");
+const prefSearch = document.getElementById("pref-search");
+const prefResults = document.getElementById("pref-results");
+let preferences = null, prefSeq = 0, prefTimer;
+try {
+  const saved = JSON.parse(localStorage.getItem("p2f_preferences") || "null");
+  if (Array.isArray(saved)) preferences = saved.filter(r=>typeof r?.text==="string" && typeof r.id==="string").slice(0,12);
+} catch {}
+function savePrefs() {
+  localStorage.setItem("p2f_preferences", JSON.stringify(preferences));
+  document.getElementById("pref-title").textContent = "词条偏好 · " +
+    (preferences === null ? "跟随 P2F" : preferences.length+" / 12");
+}
+function drawPrefs() {
+  savePrefs();
+  prefList.replaceChildren();
+  for (const row of preferences || []) {
+    const line = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = row.source+" · "+row.text;
+    const slot = document.createElement("select");
+    slot.add(new Option("自动分配", ""));
+    for (const name of slotNames) slot.add(new Option(name,name));
+    slot.value = row.slot;
+    slot.onchange = () => { row.slot = slot.value; savePrefs(); };
+    line.append(title,slot);
+    for (const key of row.text.includes("#") ? ["min","count"] : ["count"]) {
+      const input = document.createElement("input");
+      input.type = "number";
+      input.value = row[key] ?? "";
+      input.placeholder = "最低值";
+      input.setAttribute("aria-label", key==="min" ? "最低值" : "期望件数");
+      if (key==="min") input.step = "any";
+      else { input.required = true; input.min = 1; input.max = 20; }
+      input.oninput = () => { row[key] = input.value==="" ? null : Number(input.value); savePrefs(); };
+      line.append(input);
+    }
+    const remove = document.createElement("button");
+    remove.textContent = "删除";
+    remove.onclick = () => { preferences = preferences.filter(r=>r!==row); drawPrefs(); };
+    line.append("件",remove);
+    prefList.append(line);
+  }
+}
+document.getElementById("pref-clear").onclick = () => { preferences=[]; drawPrefs(); };
+document.getElementById("pref-follow").onclick = () => { preferences=null; drawPrefs(); };
+prefSearch.oninput = () => {
+  const query = prefSearch.value.trim(), seq = ++prefSeq;
+  clearTimeout(prefTimer);
+  prefResults.replaceChildren();
+  if (!query) return;
+  prefTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(P2F_BASE+"/api/purchase", {
+        method:"POST",headers:{"Content-Type":"application/json","X-P2F-Panel":"1"},
+        body:JSON.stringify({action:"stats",query})
+      });
+      const data = await res.json();
+      if (seq!==prefSeq) return;
+      if (!res.ok || !data.rows) throw Error(data.error);
+      if (!data.rows.length) prefResults.textContent = "未匹配到市集词条";
+      for (const row of data.rows) {
+        const button = document.createElement("button");
+        button.textContent = row.source+" · "+row.text;
+        button.onclick = () => {
+          if (preferences?.length>=12) { prefResults.textContent="最多添加 12 条"; return; }
+          preferences = [...(preferences || []), {...row,slot:"",min:null,count:1}];
+          drawPrefs();
+          prefResults.replaceChildren();
+          prefSearch.value="";
+          prefSearch.focus();
+        };
+        prefResults.append(button);
+      }
+    } catch { if (seq===prefSeq) prefResults.textContent="无法读取词条，请检查本地 P2F 服务。"; }
+  },180);
+};
+drawPrefs();
+
 function showMsg(kind, text) {
   elMsg.className = "msg " + kind;
   elMsg.textContent = text;
@@ -382,6 +461,10 @@ elBtn.addEventListener("click", async () => {
       if (purchaseGoal.value) {
         extracted.optimization_goal = purchaseGoal.value;
         extracted.question += " 采购方向采用"+purchaseGoal.selectedOptions[0].text+"。";
+      }
+      if (preferences !== null) {
+        if (![...prefList.querySelectorAll("input")].every(el=>el.reportValidity())) return;
+        extracted.preferences = preferences.map(({id,slot,min,count})=>({id,slot,min,count}));
       }
       if (buySlots !== null) {
         extracted.buy_slots = buySlots;

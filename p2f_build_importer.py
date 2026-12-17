@@ -4093,8 +4093,11 @@ def install_into_p2f() -> None:
                         payload["wegame_mode"] = "target"
                     slots = payload.get("buy_slots") if payload.get("budget") else None
                     goal = payload.get("optimization_goal") if payload.get("budget") else None
-                    if slots is not None or goal is not None:
+                    preferences = payload.get("preferences") if payload.get("budget") else None
+                    if slots is not None or goal is not None or preferences is not None:
                         import p2f_purchase_panel as panel
+                        if preferences is not None:
+                            preferences = panel.prefs.validate(preferences, panel.SCOPE_SLOTS)
                         if slots is not None:
                             slots = panel.validate_scope(slots)
                         if goal is not None:
@@ -4102,9 +4105,12 @@ def install_into_p2f() -> None:
                     res = build_prompt_from_ext_payload(web_ui.DB, payload or {})
                     if payload.get("budget"):
                         res["purchase_pending"] = True
-                    if slots is not None or goal is not None:
+                    if slots is not None or goal is not None or preferences is not None:
                         with panel.LOCK:
-                            panel.save({**panel.read("scope"),"slots": slots if slots is not None else panel.scope(),
+                            settings = panel.read("scope")
+                            if preferences is not None:
+                                settings["preferences"] = preferences
+                            panel.save({**settings, "slots": slots if slots is not None else panel.scope(),
                                         "goal": goal or panel.preference()}, "scope")
                     with _EXT_LOCK:
                         _EXT_SEQ += 1

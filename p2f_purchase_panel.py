@@ -282,7 +282,7 @@ def refill(s, indices, payload=None):
     if not indices:
         return
     if not cookie or str(config.get("league") or s["league"]) != s["league"]:
-        s["notice"] = "市集未连接或赛季已变化，仅使用缓存。"
+        s["notice"] = "市集未连接或赛季已变化，本次未取得新挂单。"
         return False
     idx = sl._load_requirements_index()
     retry_budget = {"remaining": 4 if payload is None else 0}
@@ -682,7 +682,7 @@ def upgrade_priorities(s):
     for b in s["bundles"]:
         entry = b["entry"]
         if (b["lock"] is not None or not b.get("query") or b["slot"] in ws.SWAPS
-                or entry.get("weapon") or str(entry.get("rarity", "")).lower() != "rare"):
+                or entry.get("weapon") or str(entry.get("rarity") or "rare").lower() != "rare"):
             continue
         b["query"] = pe.priorities.direct(b["query"], b["slot"], profile, pool, pe._FILTER_STATS, templates)
         ratio = profile.get("slot_offense_ratio", {}).get(pe._slot_ratio_key(b["slot"], entry), 0.5)
@@ -695,10 +695,45 @@ def upgrade_priorities(s):
             option["quality"] = max(0, option["quality"] + ratio * delta)
 
 
+def analyze_demand(profile, entries, preferences, floors, observed, res, worn, locks):
+    """Project current gear and paid replacements onto remaining needs before querying."""
+    totals = dict(res)
+    for slot, item in worn.items():
+        if slot in SLOTS:
+            for key, amount in needs.contributions(translated(item)).items():
+                totals[key] = totals.get(key, 0) + amount
+    for key, (label, _) in needs.PANELS.items():
+        raw = str((observed or {}).get(label, "")).replace(",", "")
+        if raw.isdigit():
+            totals[key] = int(raw)
+    for slot, item in locks.items():
+        if slot in ws.SWAPS or item is worn.get(slot):
+            continue
+        for sign, option in ((-1, worn.get(slot, {})), (1, item)):
+            for key, amount in (option.get("own") or {}).items():
+                if key in needs.RES:
+                    totals[key] = totals.get(key, 0) + sign * amount
+            if slot in SLOTS:
+                for key, amount in needs.contributions(translated(option)).items():
+                    totals[key] = totals.get(key, 0) + sign * amount
+    gaps = {k: v - totals.get(k, 0) for k, v in floors.items() if v > totals.get(k, 0)}
+    for key in ("fire", "cold", "light"):
+        if key in totals and totals[key] < 75:
+            gaps[key] = max(gaps.get(key, 0), 75 - totals[key])
+    if not profile.get("user_customized"):
+        profile["res_caps"] = {
+            key: max(0, max(75, floors.get(key, 0)) - totals.get(key, 0)
+                     + sum(max(0, (worn.get(e["slot"], {}).get("own") or {}).get(key, 0))
+                           for e in entries if e["slot"] not in ws.SWAPS))
+            for key in needs.RES
+        }
+    prefs.allocate(profile, entries, preferences, gaps, locks.items())
+
+
 def refresh_pool_queries(s):
     # Old orders have a saved BD profile but no per-class catalogue. Do not rerun chat.
     profile = s["profile"]
-    if not profile.get("stat_weights"):
+    if not (profile.get("stat_weights") or s.get("preferences") or s.get("floors") or profile.get("purchase_bias")):
         return
     pools = pe.affix_pools
     entries = [dict(b["entry"], slot=b["slot"]) for b in s["bundles"] if b["lock"] is None]
@@ -724,6 +759,10 @@ def refresh_pool_queries(s):
                         if prior.get("side") == row["side"]:
                             row["weight"] = prior["weight"]
                             group["stats"][row["id"]]["weight"] = prior["weight"]
+    analyze_demand(profile, entries, s.get("preferences", []), s.get("floors", {}),
+                   s.get("observedStats"), {**s.get("reportedRes", {}), **s.get("manualRes", {})},
+                   {b["slot"]: b["options"][""] for b in s["bundles"] if b.get("options")},
+                   {b["slot"]: b["options"][b["lock"]] for b in s["bundles"] if b["lock"] is not None})
     for b in s["bundles"]:
         entry = b["entry"]
         if b["lock"] is None and b.get("query") and pools.unique.special(entry.get("name")):
@@ -734,7 +773,7 @@ def refresh_pool_queries(s):
                     raw.pop("term", None)
                     raw["name"] = cn
         if (b["lock"] is not None or not b.get("query") or b["slot"] in ws.SWAPS
-                or entry.get("weapon") or str(entry.get("rarity", "")).lower() != "rare"):
+                or entry.get("weapon") or str(entry.get("rarity") or "rare").lower() != "rare"):
             continue
         local = pe.affix_pools.for_item(profile, entry, b["slot"])
         if local.get("item_stats"):
@@ -822,25 +861,28 @@ def replan(s, failed=None, retry=False, refresh=False):
         if reserved > 0:
             s.setdefault("floors", {})
             s["floors"]["spirit"] = max(s["floors"].get("spirit", 0), reserved)
+    refresh_pool_queries(s)
     if refresh:
-        refresh_pool_queries(s)
-        s["_refresh"] = {b["slot"]: "cached" for b in s["bundles"] if b["lock"] is None}
+        # Drop stale listings even when a market request fails. Rescue cannot use them either.
+        for b in s["bundles"]:
+            b["options"] = {k: o for k, o in b["options"].items()
+                            if not k or k in s["paid"] or o.get("owned_location")}
+        s["current"] = None
+        s.pop("oil_market", None)
+        s.pop("augment_market", None)
+        s["rates"] = sl._load_live_rune_and_socket_prices()
+        s["_refresh"] = {b["slot"]: "failed" for b in s["bundles"] if b["lock"] is None}
     prepare_swap_roles(s, retry, failed)
     if refresh:
         refill(s, [i for i, b in enumerate(s["bundles"])
                    if b["lock"] is None and not b["entry"].get("swap_role")])
         status = s.pop("_refresh")
-        cached = [slot for slot, state in status.items() if state != "ok"]
+        errors = [slot for slot, state in status.items() if state != "ok"]
         empty = [b["slot"] for b in s["bundles"] if status.get(b["slot"]) == "ok"
                  and not any(k and k not in s["paid"] and k not in s["excluded"] and not o.get("owned_location")
                              for k, o in b["options"].items())]
-        s["last_refresh"] = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), cached=cached, empty=empty,
-                                 count=len(status)-len(cached), total=len(status))
-        if status and len(cached) != len(status):
-            # Never display or accept an old unpurchased row after its quote changed.
-            s["current"] = None
-        if status and not cached and s.get("allow_anoint", True):
-            s.pop("oil_market", None)
+        s["last_refresh"] = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), failed=errors, cached=[], empty=empty,
+                                 count=len(status)-len(errors), total=len(status))
     if s.get("preferences") and (retry or s.get("searched_preferences") != s["preferences"]):
         expand_preferences(s)
         s["searched_preferences"] = s["preferences"]
@@ -1409,6 +1451,7 @@ def view(s):
                     for k, w in sorted(s.get("profile", {}).get("stat_weights", {}).items(), key=lambda kv: -kv[1])],
         "weightSkill": s.get("profile", {}).get("marginal", {}).get("skill"),
         "weightPools": s.get("profile", {}).get("affix_pools"),
+        "purchaseBias": s.get("profile", {}).get("purchase_bias", {}),
         "nextPreferences": read("scope").get("preferences", []),
         "preferences": prefs.progress(s, s.get("proposal") or s.get("current")),
         "nextFloors": read("scope").get("floors", {}),
@@ -1608,6 +1651,17 @@ def start_tree(s):
     threading.Thread(target=worker, name="P2F-PoB-tree", daemon=True).start()
 
 
+def apply_conditions(s, body):
+    goal = body.get("goal", s["profile"].get("goal_request", "auto"))
+    preferences = prefs.validate(body["preferences"], SCOPE_SLOTS) if "preferences" in body else s.get("preferences", [])
+    floors = needs.validate(body["floors"]) if "floors" in body else s.get("floors", {})
+    changed = (goal != s["profile"].get("goal_request", "auto") or
+               preferences != s.get("preferences", []) or floors != s.get("floors", {}))
+    set_goal(s, goal)
+    s.update(preferences=preferences, floors=floors)
+    return changed
+
+
 def action(body):
     with LOCK:
         s = read()
@@ -1690,28 +1744,17 @@ def action(body):
         elif cmd == "cancel" and s["proposal"]:
             s["proposal"] = None
             s["notice"] = "已保留原锁定。失效挂单仍排除，请调整预算或重算。"
-        elif cmd == "goal":
-            set_goal(s, body["goal"])
-            if "preferences" in body:
-                s["preferences"] = prefs.validate(body["preferences"], SCOPE_SLOTS)
-            if "floors" in body:
-                s["floors"] = needs.validate(body["floors"])
-            replan(s)
-        elif cmd == "replan":
-            if "goal" in body:
-                set_goal(s, body["goal"])
-            if "preferences" in body:
-                s["preferences"] = prefs.validate(body["preferences"], SCOPE_SLOTS)
-            if "floors" in body:
-                s["floors"] = needs.validate(body["floors"])
+        elif cmd in ("goal", "replan", "increase"):
+            if cmd == "increase":
+                if s["budget"] is None:
+                    raise ValueError("本单不限预算。")
+                s["budget"] += money(body)
+            apply_conditions(s, body)
             if s.get("league") and s.get("allow_owned", True):
                 import p2f_owned
 
                 p2f_owned.include(s, sl._load_requirements_index())
             replan(s, retry=True, refresh=True)
-        elif cmd == "increase" and s["budget"] is not None:
-            s["budget"] += money(body)
-            replan(s, retry=any(b["lock"] is None and b["entry"].get("weapon") for b in s["bundles"]))
         elif cmd in ("buy", "undo", "miss") and not s["proposal"] and s["current"]:
             p = s["current"]
             i = int(body["i"])
@@ -1726,7 +1769,7 @@ def action(body):
                 p["total"] += original - s["paid"].pop(key)
                 b["lock"] = None
                 if s["blocked"] or (s["budget"] is not None and p["total"] > s["budget"]):
-                    replan(s)
+                    replan(s, retry=True, refresh=True)
             elif cmd == "buy" and b["lock"] is None and not s["blocked"]:
                 actual = 0 if b["options"][key].get("owned_location") else money(body)
                 s["paid"][key] = actual
@@ -1735,12 +1778,14 @@ def action(body):
                 if s["budget"] is not None and p["total"] > s["budget"]:
                     s["blocked"] = True
                     save(s)
-                    replan(s)
+                    replan(s, retry=True, refresh=True)
             elif cmd == "miss" and b["lock"] is None and not s["blocked"]:
+                changed = apply_conditions(s, body)
                 s["excluded"].append(key)
                 s["blocked"] = True
-                save(s)
-                replan(s, i)
+                if not changed:
+                    save(s)
+                replan(s, None if changed else i, retry=changed, refresh=changed)
             else:
                 raise ValueError("当前操作不可用。")
         else:

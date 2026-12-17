@@ -161,7 +161,7 @@ def direct(payload, slot, profile, pool, patterns, templates):
     weights = profile.get("stat_weights") or {}
     q = payload["query"]
     stats = profile.get("item_stats")
-    if not weights or q.get("name") or (q.get("term") and not stats):
+    if (not weights and not stats) or q.get("name") or (q.get("term") and not stats):
         return payload
     slot = "珠宝" if "珠宝" in slot or "jewel" in slot.lower() else "戒指" if slot in ("左戒", "右戒") else slot
     options = pool.get(slot, {})
@@ -184,13 +184,16 @@ def direct(payload, slot, profile, pool, patterns, templates):
                 weight *= priority(key) / weights[key]
             if weight < 0.5 or (key == "boots_ms" and slot != "鞋子"):
                 continue
-            if key in ("resists", "chaos_res") and any(
+            if not row.get("reason") and key in ("resists", "chaos_res") and any(
                 label in row["text"] and profile.get("res_caps", {}).get(code) == 0
                 for label, code in (("火焰", "fire"), ("冰霜", "cold"), ("闪电", "light"), ("混沌", "chaos"))
             ):
                 continue
             f = dict(id=sid)
-            if key and row["roll"] >= 1:
+            if row.get("remaining"):
+                if row.get("minimum") is not None:
+                    f["value"] = {"min": row["minimum"]}
+            elif key and row["roll"] >= 1:
                 f["value"] = {"min": max(1, int(row["roll"] * 0.45))}
             ranked[sid] = (weight, f)
         import p2f_affix_rules as rules

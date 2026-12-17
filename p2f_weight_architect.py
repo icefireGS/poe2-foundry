@@ -744,6 +744,10 @@ def _synthesize_via_llm(
             "每类最多输出 12 个关键编号，未调整的条目省略，不要复述词条。不要将条件收益按满覆盖计算。"
             "泉井之心只能使用自身渎灵池，两个前缀和两个后缀。必须给标注目标已有的编号打分，"
             "额外火焰伤害与火焰伤害提高分开评估。")
+        if pool_data.get("demand"):
+            user_prompt_parts.append("\n### 本单偏好与整套需求\n" + json.dumps(pool_data["demand"], ensure_ascii=False)
+                + "\n仅考虑各词条合法类别，评估跨部位互补和同侧竞争。返回 BD 基础权重，"
+                  "求解器按本单未满足的件数与差额动态追加权重，避免重复加分。")
         user_prompt_parts.append("\n### 查价部位和基底分类\n" + json.dumps(pool_data["slots"], ensure_ascii=False))
         user_prompt_parts.append("\n### 各类完整词缀池（同类同源同词缀合并档位，展示最高档，孔位增幅器另算）\n"
                                  + json.dumps(pools.prompt(pool_data), ensure_ascii=False))
