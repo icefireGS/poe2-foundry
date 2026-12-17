@@ -58,6 +58,61 @@ class WeaponTests(unittest.TestCase):
                 fetch.call_args.args[0]["query"]["filters"]["req_filters"]["filters"]["lvl"], {"max": 50}
             )
 
+    def test_budget_segments_keep_floor_and_find_midrange(self):
+        queries = []
+
+        def market(payload, *args, **kwargs):
+            q = payload["query"]["filters"]
+            self.assertEqual(q["equipment_filters"]["filters"]["pdps"]["min"], 280.89)
+            price = q.get("trade_filters", {}).get("filters", {}).get("price")
+            queries.append(price)
+            rows = []
+            if price and price.get("min") == 10:
+                rows = [offer("mid", 30, "113-309", 1.75), offer("too_low", 1, "91-230", 1.75)]
+            if price and price.get("option") == "exalted":
+                rows = [offer("mid", 30, "113-309", 1.75), offer("over", 105, "200-350", 2)]
+            return dict(total=12, listings=rows)
+
+        with (
+            patch.object(panel.sl, "_load_vault_config", return_value={"poe_cn": {"cookie": "test"}}),
+            patch.object(panel.pe, "_fetch_and_pareto_prune", side_effect=market),
+        ):
+            rows, meta = w.scan(
+                dict(SPEC, budget_d=0, budget_e=100), market=("league", {"divine": 100}, 100)
+            )
+        self.assertEqual(
+            queries,
+            [
+                None,
+                dict(min=0, max=10),
+                dict(min=10, max=40),
+                dict(min=40, max=100),
+                dict(option="exalted", max=100),
+            ],
+        )
+        self.assertEqual([o["listing_id"] for o in rows], ["mid"])
+        self.assertEqual([row["added"] for row in meta["samples"]], [0, 0, 1, 0, 0])
+
+    def test_remaining_budget_and_early_stop(self):
+        with (
+            patch.object(panel.sl, "_load_vault_config", return_value={"poe_cn": {"cookie": "test"}}),
+            patch.object(
+                panel.pe, "_fetch_and_pareto_prune", return_value={"total": 0, "listings": []}
+            ) as search,
+        ):
+            for remaining, expected in [(100, 100), (1200, 800), (0, 0), (None, 800)]:
+                _, meta = w.scan(
+                    SPEC,
+                    entry={"slot": "主手武器"},
+                    market=("league", {"divine": 100}, 100),
+                    remaining_ex=remaining,
+                )
+                self.assertEqual(meta["budgetEx"], expected)
+            self.assertEqual(search.call_count, 4)
+        with self.assertRaises(ValueError):
+            w.validate(dict(SPEC, budget_e=100))
+        self.assertEqual(w.budget_bands(0), [])
+
     def test_guard(self):
         with self.assertRaises(ValueError):
             w.validate(dict(SPEC, level=0))

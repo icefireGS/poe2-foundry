@@ -3631,7 +3631,7 @@ def run_optimize_budget_purchase(
                 spec["level"]=min(spec["level"],char_lvl)
             entry=dict(entry,weapon=spec)
             pool,meta=weapons.scan(spec,entry=entry,profile=offense_profile,modifiers=req_mods,
-                                   market=(league,currency_rates,div_rate))
+                                   market=(league,currency_rates,div_rate),remaining_ex=None if no_cap else budget_ex)
             if not meta["complete"] and not pool:
                 return {"ok":False,"error":"武器市集查询失败，请检查登录或限速。"}
             bundle_obj=dict(entry=entry,slot=slot,slot_key=slot_key,options=[keep_opt],pool=pool,

@@ -28,7 +28,7 @@
  const root=document.createElement('section');
  root.id='purchase';composer.before(root);
  let s={},open=false,edit=location.hash==='#self-craft',busy='',error='',counter=0;
- let weaponOpen=false,weaponReport=null,weaponForm={category:'匕首',level:50,metric:'pdps',minimum:'',base:'',budget_d:''};
+ let weaponOpen=false,weaponReport=null,weaponForm={category:'匕首',level:50,metric:'pdps',minimum:'',base:'',budget:'',unit:'E'};
  const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  const money=n=>n==null?'不限':(n/10).toLocaleString('zh-CN',{maximumFractionDigits:1})+' E';
  const button=(cmd,text,i='',cls='')=>'<button type="button" data-op="'+cmd+'" data-i="'+i+'" class="'+cls+'" '+(busy?'disabled':'')+'>'+esc(text)+'</button>';
@@ -51,19 +51,27 @@
    if(weaponOpen){
      const f=weaponForm,r=weaponReport;
      const field=(key,label,extra='type="number" min="0" step="0.01"')=>'<label>'+label+' <input style="width:82px" data-w="'+key+'" '+extra+' value="'+esc(f[key])+'"></label>';
-     const pick=(key,opts)=>'<select aria-label="'+(key==='metric'?'DPS 类型':'武器类别')+'" data-w="'+key+'">'+Object.entries(opts).map(([k,v])=>'<option value="'+esc(k)+'" '+(f[key]===k?'selected':'')+'>'+esc(v)+'</option>').join('')+'</select>';
+     const pick=(key,opts)=>'<select aria-label="'+(key==='metric'?'DPS 类型':key==='unit'?'预算单位':'武器类别')+'" data-w="'+key+'">'+Object.entries(opts).map(([k,v])=>'<option value="'+esc(k)+'" '+(f[key]===k?'selected':'')+'>'+esc(v)+'</option>').join('')+'</select>';
      const types={pdps:'物理 DPS',edps:'元素 DPS',dps:'总 DPS'};
      html+='<div class="pc"><div class="ph"><b>武器比价</b><small>独立查价，不改采购单</small></div><div class="pa">'+
        pick('category',Object.fromEntries((s.weaponTypes||[]).map(k=>[k,k])))+field('base','底材','type="text" placeholder="不限"')+
        field('level','需求等级 ≤','type="number" min="1" max="100" required')+pick('metric',types)+
-       field('minimum','最低 DPS')+field('budget_d','预算 D')+button('weapon','查询','','primary')+'</div>'+
-       '<small>按当前面板 DPS / D 排序。预算留空不限，不计技能效果和未加工品质。</small>';
+       field('minimum','最低 DPS')+field('budget','预算','type="number" min="0" step="any"')+pick('unit',{E:'E',D:'D'})+button('weapon','查询','','primary')+'</div>'+
+       '<small>按当前面板 DPS / D 排序。按预算自动分档，留空不限。按现有品质计算，不含技能效果。</small>';
      if(r?.ok){
        const w=r.weapon,q=r.requirements;
        html+='<div class="pr"><b class="grow">'+esc(r.name)+'</b><b class="gold">'+esc(r.amount)+' '+esc(({divine:'D',chaos:'混沌',exalted:'E'})[r.currency]||r.currency)+'</b>'+
         (/^https?:/.test(r.url||'')?'<a target="_blank" rel="noopener noreferrer" href="'+esc(r.url)+'">市集 ↗</a>':'')+'</div>'+
         '<div>物理 '+esc(w.pdps)+'　元素 '+esc(w.edps)+'　总 DPS '+esc(w.dps)+'　攻速 '+esc(w.aps)+'　暴击 '+esc(w.crit)+'%</div>'+
         '<small>需求等级 '+esc(q.level)+' · 力 / 敏 / 智 '+esc([q.str,q.dex,q.int].join(' / '))+' · '+esc(r.perDiv)+' '+types[r.metric]+' / D · 1D ≈ '+esc(r.div)+'E · 取样达标 '+esc(r.eligible)+' 件</small>';
+       if(r.samples?.length){
+         const lines=r.samples.map(x=>{
+           const p=x.price;
+           const name=p?(p.option==='exalted'?'仅 E 报价':esc(p.min)+'–'+esc(p.max)+' E 等价'):(x.sort==='price'?'低价优先':'DPS 优先');
+           return '<div>'+name+' · 匹配 '+esc(x.matched)+' · 新增达标 '+esc(x.added)+'</div>';
+         });
+         html+=details('比价范围 · '+r.samples.length+' 次查询',lines.join(''));
+       }
        if(!r.complete)html+=note('部分查询未完成，按已返回的候选排序。');
      }
      html+='</div>';
@@ -226,7 +234,9 @@
      if(!fields.every(x=>x.reportValidity()))return;
      weaponForm=Object.fromEntries(fields.map(x=>[x.dataset.w,x.value]));
      const spec={...weaponForm};
-     for(const k of ['level','minimum','budget_d'])spec[k]=Number(spec[k]);
+     spec[spec.unit==='E'?'budget_e':'budget_d']=Number(spec.budget);
+     delete spec.unit;delete spec.budget;
+     for(const k of ['level','minimum'])spec[k]=Number(spec[k]);
      weaponReport=null;busy='正在复算武器面板…';++counter;draw();
      try{
        const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify({action,spec})});

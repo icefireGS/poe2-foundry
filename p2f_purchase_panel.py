@@ -275,6 +275,7 @@ def refill(s, indices, payload=None):
                 profile=s["profile"],
                 modifiers=s["modifiers"],
                 market=(s["league"], s["currency"], s["div"]),
+                remaining_ex=None if s["budget"] is None else (s["budget"] - spent(s)) / 10,
             )
             if not meta["complete"]:
                 s["notice"] += "武器查询未完成，仅按已有候选计算。"
@@ -709,6 +710,9 @@ def verified_plan(s, p):
 def _plan_order(s, failed, retry):
     retried = set()
     if retry:
+        retried.update(
+            i for i, b in enumerate(s["bundles"]) if b["lock"] is None and b["entry"].get("weapon")
+        )
         retried.update((s.get("current") or {}).get("deferred", []))
         retried.update(
             i
@@ -1299,7 +1303,7 @@ def action(body):
             replan(s, retry=True)
         elif cmd == "increase" and s["budget"] is not None:
             s["budget"] += money(body)
-            replan(s)
+            replan(s, retry=any(b["lock"] is None and b["entry"].get("weapon") for b in s["bundles"]))
         elif cmd in ("buy", "undo", "miss") and not s["proposal"] and s["current"]:
             p = s["current"]
             i = int(body["i"])

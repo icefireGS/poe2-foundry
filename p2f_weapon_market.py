@@ -37,7 +37,10 @@ PARAM = dict(
             type="number", minimum=0, description="武器当前 DPS 下限，含等号。要超过 280.88 请填 280.89"
         ),
         level=dict(type="integer", minimum=1, maximum=100, description="角色需求等级上限"),
-        budget_d=dict(type="number", minimum=0, description="单件神圣石上限，0 不限"),
+        budget_d=dict(type="number", minimum=0, description="单件神圣石上限，0 不限。与 budget_e 二选一"),
+        budget_e=dict(
+            type="number", minimum=0, description="单件崇高石等价预算，0 不限。按预算自动分档，保留所有币种"
+        ),
     ),
 )
 TOOL = "compare_market_weapons"
@@ -79,7 +82,9 @@ def validate(spec):
         or not 1 <= level <= 100
     ):
         raise ValueError("请选择武器类别、DPS 类型和 1–100 级的需求上限。")
-    for v in (spec.get("minimum"), spec.get("budget_d", 0)):
+    if spec.get("budget_e") and spec.get("budget_d"):
+        raise ValueError("预算请选择 E 或 D 一种单位。")
+    for v in (spec.get("minimum"), spec.get("budget_d", 0), spec.get("budget_e", 0)):
         if type(v) not in (int, float) or not 0 <= v <= 100000:
             raise ValueError("请检查 DPS 下限和预算。")
     base = str(spec.get("base") or "").strip()
@@ -208,7 +213,17 @@ def rank(options, metric):
     return sorted(frontier, key=lambda o: (-o["weapon"][metric] / o["price_ex"], o["price_ex"]))
 
 
-def scan(spec, *, entry=None, profile=None, modifiers=None, market=None):
+def budget_bands(cap):
+    # Trade2's price without a currency option is expressed in exalted equivalents.
+    # Adjacent inclusive endpoints deliberately overlap. The pool deduplicates listing IDs.
+    if cap <= 0:
+        return []
+    thresholds = sorted({x for x in (round(cap * 0.1, 2), round(cap * 0.4, 2)) if 1 <= x < cap})
+    points = [0, *thresholds, cap]
+    return [dict(min=lo, max=hi) for lo, hi in zip(points, points[1:])]
+
+
+def scan(spec, *, entry=None, profile=None, modifiers=None, market=None, remaining_ex=None):
     import p2f_procurement_expert as pe
     import p2f_shopping_list as sl
 
@@ -227,12 +242,25 @@ def scan(spec, *, entry=None, profile=None, modifiers=None, market=None):
     market_order = entry is not None
     entry = entry or dict(slot="主手武器", name=spec["category"], rarity="rare")
     low = spec["minimum"]
-    requests = [(metric, low), ("price", low)]
+    item_cap = spec.get("budget_e") or spec.get("budget_d", 0) * div or None
+    cap = item_cap
+    if remaining_ex is not None:
+        cap = max(0, remaining_ex) if cap is None else max(0, min(remaining_ex, cap))
+    # A cross-currency cheapest page also covers rate differences between Trade2 and P2F.
+    # Small markets need no further requests when that page contains every listing.
+    if cap is not None:
+        requests = [("price", low, None)]
+        requests.extend((metric, low, band) for band in budget_bands(cap))
+    else:
+        requests = [(metric, low, None), ("price", low, None)]
+    samples = []
     pool = {}
     complete = True
     count = 0
-    for sort, threshold in requests:
+    for sort, threshold, price in requests:
         request = payload(spec, sort, threshold)
+        if price is not None:
+            request["query"]["filters"]["trade_filters"] = {"filters": {"price": price}}
         if market_order:
             request["query"]["filters"]["type_filters"]["filters"]["rarity"] = {"option": "rare"}
         result = pe._fetch_and_pareto_prune(
@@ -252,21 +280,47 @@ def scan(spec, *, entry=None, profile=None, modifiers=None, market=None):
             complete = False
             break
         count = max(count, result["total"])
+        previous = len(pool)
         for o in result["listings"]:
             if not o.get("listing_id") or o["price_ex"] <= 0 or not eligible(o, spec):
                 continue
             o["price_ex"] = o["price_amount"] * rates[o["price_currency"]]
-            if spec.get("budget_d") and o["price_ex"] > spec["budget_d"] * div:
+            if item_cap is not None and o["price_ex"] > item_cap + 1e-8:
                 continue
+            if not market_order and cap is not None and o["price_ex"] > cap + 1e-8:
+                continue
+            # For orders keep the cheapest cross-budget alternatives for the existing
+            # explicit rescue/extra-budget proposal. The solver enforces the cash ceiling.
             pool[o["listing_id"]] = o
-        if result["total"] <= 10 and result["total"] == len(result["listings"]):
+        samples.append(dict(price=price, sort=sort, matched=result["total"], added=len(pool) - previous))
+        if (
+            price is None
+            and threshold == low
+            and result["total"] <= 10
+            and result["total"] == len(result["listings"])
+        ):
             break
-        if sort == metric and pool:
+        if (
+            cap is not None
+            and price
+            and not price.get("option")
+            and result["total"] > 10
+            and not any(p and p.get("option") == "exalted" for _, _, p in requests)
+        ):
+            # Prevent other currencies crowding out E listings in crowded tiers.
+            requests.append((metric, low, dict(option="exalted", max=cap)))
+        if cap is None and sort == metric and pool:
             top = max(o["weapon"][metric] for o in pool.values())
             if low < top * 0.75:
-                requests.append(("price", round(top * 0.75, 2)))
+                requests.append(("price", round(top * 0.75, 2), None))
     return list(pool.values()), dict(
-        league=league, div=div, complete=complete, matched=count, eligible=len(pool)
+        league=league,
+        div=div,
+        complete=complete,
+        matched=count,
+        eligible=len(pool),
+        budgetEx=cap,
+        samples=samples,
     )
 
 
