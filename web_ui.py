@@ -40,7 +40,7 @@ from agent_demo import (
 )
 from multi_agent import run_multi_agent
 from shortcut import create_desktop_shortcut
-from updater import apply_update, check_for_update, get_local_version
+from updater import UPDATE_DISABLED, check_for_update, get_local_version
 
 ROOT = Path(__file__).resolve().parent
 import p2f_bd
@@ -59,24 +59,6 @@ DB = ModDatabase(DATA_PATH, UNIQUES_PATH)
 CANCELLED_REQUESTS: set[str] = set()
 PROGRESS_LOCK = threading.Lock()
 REQUEST_PROGRESS: dict[str, list[str]] = {}
-UPDATE_LOCK = threading.Lock()
-UPDATE_STATE: dict = {"running": False, "status": "", "error": "", "done": False, "result": None}
-
-
-def _schedule_self_restart(delay: float = 1.2):
-    """更新完成后延迟热重启服务，保持当前端口不变且不重复弹新浏览器标签。"""
-    def _do_restart():
-        time.sleep(delay)
-        plugin_entry = ROOT / "p2f_run_with_plugins.py"
-        entry = plugin_entry if Path(sys.argv[0]).resolve() == plugin_entry.resolve() else ROOT / "web_ui.py"
-        args = [sys.executable, "-u", str(entry), "--no-browser"]
-        if os.name == "nt":
-            import subprocess
-            subprocess.Popen(args, cwd=str(ROOT))
-            os._exit(0)
-        else:
-            os.execv(sys.executable, args)
-    threading.Thread(target=_do_restart, daemon=True).start()
 
 # 天赋规划器：节点图只在第一次请求时构建一次（5,000+ 节点，逐请求重建太浪费）
 PASSIVE_SKIP_TYPES = {"专精"}  # 专精节点没有独立图标且不可穿行，规划器不画
@@ -538,8 +520,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/update_check":
             self._send_json(check_for_update())
         elif self.path == "/api/update_status":
-            with UPDATE_LOCK:
-                self._send_json(dict(UPDATE_STATE))
+            self._send_json({"running": False, "done": False, "can_apply": False,
+                             "error": UPDATE_DISABLED, "status": "", "result": None})
         elif self.path.startswith("/api/chat_progress/"):
             req_id = urllib.parse.unquote(self.path[len("/api/chat_progress/"):]).strip("/")
             with PROGRESS_LOCK:
@@ -927,35 +909,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(e)}, 500)
 
         elif self.path == "/api/update_apply":
-            with UPDATE_LOCK:
-                if UPDATE_STATE["running"]:
-                    self._send_json({"ok": False, "error": "正在更新中，请稍候…"}, 409)
-                    return
-                UPDATE_STATE.update({"running": True, "status": "准备下载更新包…", "error": "", "done": False, "result": None})
-
-            dl_url = (body.get("download_url") or "").strip() or None
-            preserve = body.get("preserve_user_files", True) is not False
-
-            def _worker():
-                def _on_status(msg: str):
-                    with UPDATE_LOCK:
-                        UPDATE_STATE["status"] = msg
-                try:
-                    res = apply_update(download_url=dl_url, preserve_user_files=preserve, on_status=_on_status)
-                    with UPDATE_LOCK:
-                        UPDATE_STATE.update({
-                            "running": False,
-                            "done": True,
-                            "result": res,
-                            "status": f"已更新至 v{res['new_version']}（更新 {res['updated_files']} 个文件），正在重启服务…",
-                        })
-                    _schedule_self_restart(1.4)
-                except Exception as e:
-                    with UPDATE_LOCK:
-                        UPDATE_STATE.update({"running": False, "done": False, "error": str(e), "status": ""})
-
-            threading.Thread(target=_worker, daemon=True).start()
-            self._send_json({"ok": True, "started": True})
+            self._send_json({"ok": False, "error": UPDATE_DISABLED}, 403)
 
         elif self.path == "/api/unique_tags":
             try:

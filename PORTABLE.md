@@ -112,7 +112,7 @@ python p2f_start.py
 
 ## 更新与排错
 
-**插件版请通过 Fork 的 `custom` 分支更新。** 网页内置的在线更新器读取上游原仓库的 Release，原地安装可能覆盖定制文件。请使用下方 Git 或 ZIP 方式。
+**插件版请通过 Fork 的 `custom` 分支更新。** 「设置中心 → 数据与上游版本」仅查询上游发布说明。内置安装已禁用，维护者评估后才会将选定改动合入 Fork。请使用下方 Git 或 ZIP 方式。
 
 停止服务，先备份本地配置与角色数据。按实际存在的文件保留 `.purchase_data/`、`.env`、`my_cn_character.json`、角色快照和 `output/runtime_settings.json` 等私有数据。备份请放在仓库外。
 

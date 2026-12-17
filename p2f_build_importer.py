@@ -4056,32 +4056,5 @@ def install_into_p2f() -> None:
         Handler.do_POST = wrapped_do_post
         Handler._p2f_ext_wrapped = True
 
-    # 7. 接管热重启目标为 p2f_run_with_plugins.py，确保网页内点「一键在线更新并重启」后插件依然自动生效
-    if hasattr(web_ui, "_schedule_self_restart") and not getattr(web_ui._schedule_self_restart, "_p2f_pob_wrapped", False):
-        import os
-        import subprocess
-        import sys
-        import threading
-        import time
-        from pathlib import Path
-
-        def wrapped_restart(delay: float = 1.2):
-            def _do_restart():
-                time.sleep(delay)
-                entry = Path(__file__).resolve().parent / "p2f_run_with_plugins.py"
-                py_exe = Path(sys.executable).with_name("python.exe")
-                if not py_exe.exists():
-                    py_exe = Path(sys.executable)
-                args = [str(py_exe), "-u", str(entry), "--no-browser"]
-                if os.name == "nt":
-                    subprocess.Popen(args, cwd=str(entry.parent), creationflags=0x08000000)
-                    os._exit(0)
-                else:
-                    os.execv(str(py_exe), args)
-            threading.Thread(target=_do_restart, daemon=True).start()
-
-        wrapped_restart._p2f_pob_wrapped = True  # type: ignore[attr-defined]
-        web_ui._schedule_self_restart = wrapped_restart
-
-    # 8. 后台静默检查并自动增量更新本地 PoB2 引擎
+    # 7. 后台静默检查并自动增量更新本地 PoB2 引擎
     _start_pob2_auto_update_bg()

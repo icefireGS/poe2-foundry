@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
-"""
-P2F (PoE2 Foundry) 零依赖内置自动更新模块（Python 3.9+ 标准库）
-- 自动查询 GitHub Releases 最新版本
-- 一键下载 Release 整合包（含国内镜像兜底），安全校验后原地覆盖更新
-- 严格保护用户个人文件（.env / runtime_settings.json / unique_tags.json / custom_logic.md）
-"""
+"""只读查询 P2F 上游发布信息。定制版由维护者评估后手动合入。"""
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
-import stat
-import tempfile
 import urllib.error
 import urllib.request
-import zipfile
 from pathlib import Path
 from typing import Callable
 
@@ -24,17 +14,7 @@ VERSION_FILE = ROOT / "VERSION"
 GITHUB_REPO = "11wonder/poe2-foundry"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
-# 原地更新时默认保护的用户个人文件（若本地已存在则绝不覆盖）
-USER_PRESERVE_FILES = {
-    ".env",
-    ".env.local",
-    "output/runtime_settings.json",
-    "output/uniques/unique_tags.json",
-    "output/custom_logic.md",
-}
-
-# 绝不触碰的目录前缀
-SKIP_PREFIXES = (".git/", "cache/", "__pycache__/", ".venv/", "venv/")
+UPDATE_DISABLED = "定制版已禁用直接更新。上游改动由维护者评估后合入 custom 分支。"
 
 HEADERS = {
     "User-Agent": "PoE2-Foundry-Updater/1.0",
@@ -79,21 +59,6 @@ def check_for_update(timeout: int = 12) -> dict:
     latest = tag.lstrip("vV") or current
     has_update = parse_version(latest) > parse_version(current)
 
-    # 优先选择挂载的 all-in-one.zip 附件，其次回退 GitHub 自动生成的 zipball
-    download_url = ""
-    asset_name = ""
-    asset_size = 0
-    for asset in (data.get("assets") or []):
-        aname = (asset.get("name") or "").strip()
-        if aname.lower().endswith(".zip"):
-            download_url = asset.get("browser_download_url") or ""
-            asset_name = aname
-            asset_size = int(asset.get("size") or 0)
-            break
-    if not download_url:
-        download_url = data.get("zipball_url") or ""
-        asset_name = f"poe2-foundry-{tag or latest}.zip"
-
     return {
         "ok": True,
         "current_version": current,
@@ -103,48 +68,9 @@ def check_for_update(timeout: int = 12) -> dict:
         "release_name": data.get("name") or tag or f"v{latest}",
         "release_notes": (data.get("body") or "").strip(),
         "release_url": data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases",
-        "download_url": download_url,
-        "asset_name": asset_name,
-        "asset_size": asset_size,
+        "can_apply": False,
         "published_at": data.get("published_at") or "",
     }
-
-
-def _download_with_fallback(
-    url: str,
-    dest: Path,
-    on_status: Callable[[str], None] | None = None,
-) -> None:
-    """优先直连 GitHub 下载，失败时自动尝试国内加速镜像兜底。"""
-    candidates = [
-        ("直连 GitHub", url),
-        ("加速镜像", f"https://ghfast.top/{url}"),
-    ]
-    last_err: Exception | None = None
-    for label, target in candidates:
-        try:
-            if on_status:
-                on_status(f"正在通过 {label} 下载更新包…")
-            req = urllib.request.Request(target, headers={"User-Agent": "PoE2-Foundry-Updater/1.0"})
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                total = int(resp.headers.get("Content-Length") or 0)
-                downloaded = 0
-                with dest.open("wb") as f:
-                    while True:
-                        chunk = resp.read(128 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if on_status and total > 0:
-                            pct = min(99, int(downloaded * 100 / total))
-                            on_status(f"正在下载更新包（{pct}% · {downloaded / 1048576:.1f}/{total / 1048576:.1f} MB）…")
-            if dest.stat().st_size > 10_000 and zipfile.is_zipfile(dest):
-                return
-            last_err = RuntimeError("下载的文件不是有效的 zip 压缩包")
-        except Exception as e:
-            last_err = e
-    raise RuntimeError(f"更新包下载失败：{last_err}")
 
 
 def apply_update(
@@ -152,77 +78,5 @@ def apply_update(
     preserve_user_files: bool = True,
     on_status: Callable[[str], None] | None = None,
 ) -> dict:
-    """下载并安全原地覆盖更新当前项目文件。"""
-    if not download_url:
-        info = check_for_update()
-        if not info.get("ok"):
-            raise RuntimeError(info.get("error") or "检查更新失败")
-        download_url = info.get("download_url") or ""
-        if not download_url:
-            raise RuntimeError("未找到可下载的更新压缩包")
-
-    with tempfile.TemporaryDirectory(prefix="p2f_update_") as tmp_str:
-        tmp_dir = Path(tmp_str)
-        zip_path = tmp_dir / "release.zip"
-        _download_with_fallback(download_url, zip_path, on_status=on_status)
-
-        if on_status:
-            on_status("正在校验压缩包完整性…")
-        extract_dir = tmp_dir / "extracted"
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            names = [n for n in zf.namelist() if n and not n.startswith("__MACOSX/")]
-            if not any(n.endswith("web_ui.py") for n in names):
-                raise RuntimeError("更新包校验失败：缺少核心文件 web_ui.py，已取消覆盖。")
-            zf.extractall(extract_dir)
-
-        # 剥离顶层单一文件夹（如 PoE2-Foundry-v0.2.0/）
-        top_entries = [p for p in extract_dir.iterdir() if p.name != "__MACOSX"]
-        src_root = top_entries[0] if (len(top_entries) == 1 and top_entries[0].is_dir()) else extract_dir
-        if not (src_root / "web_ui.py").exists():
-            raise RuntimeError("解压目录结构异常，未找到 web_ui.py，已取消更新。")
-
-        if on_status:
-            on_status("正在安全写入新版本文件（保护你的本地配置）…")
-
-        updated_count = 0
-        preserved: list[str] = []
-
-        for src_file in src_root.rglob("*"):
-            if not src_file.is_file():
-                continue
-            rel = src_file.relative_to(src_root).as_posix()
-            if any(rel.startswith(pref) or f"/{pref}" in rel for pref in SKIP_PREFIXES):
-                continue
-
-            dest_file = ROOT / rel
-            if preserve_user_files and rel in USER_PRESERVE_FILES and dest_file.exists():
-                preserved.append(rel)
-                # 如果是 custom_logic.md，把官方最新版另存一份供参考
-                if rel == "output/custom_logic.md":
-                    ref_path = ROOT / "output" / "custom_logic.latest.md"
-                    ref_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_file, ref_path)
-                continue
-
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dest_file)
-            updated_count += 1
-
-        # 恢复 macOS 启动脚本可执行权限
-        start_cmd = ROOT / "start.command"
-        if start_cmd.exists() and os.name != "nt":
-            try:
-                start_cmd.chmod(start_cmd.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            except Exception:
-                pass
-
-        new_ver = get_local_version()
-        if on_status:
-            on_status(f"更新完成（v{new_ver}，共更新 {updated_count} 个文件），正在重启服务…")
-
-        return {
-            "ok": True,
-            "new_version": new_ver,
-            "updated_files": updated_count,
-            "preserved_files": preserved,
-        }
+    """兼容旧调用方，拒绝所有原地更新请求。"""
+    raise PermissionError(UPDATE_DISABLED)
