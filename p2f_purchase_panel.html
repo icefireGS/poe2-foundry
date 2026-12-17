@@ -28,6 +28,7 @@
  const root=document.createElement('section');
  root.id='purchase';composer.before(root);
  let s={},open=false,edit=location.hash==='#self-craft',busy='',error='',counter=0;
+ let weaponOpen=false,weaponReport=null,weaponForm={category:'匕首',level:50,metric:'pdps',minimum:'',base:'',budget_d:''};
  const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  const money=n=>n==null?'不限':(n/10).toLocaleString('zh-CN',{maximumFractionDigits:1})+' E';
  const button=(cmd,text,i='',cls='')=>'<button type="button" data-op="'+cmd+'" data-i="'+i+'" class="'+cls+'" '+(busy?'disabled':'')+'>'+esc(text)+'</button>';
@@ -42,11 +43,31 @@
    const done=(s.rows||[]).filter(x=>x.paid).length;
    const floorEditor=values=>'<details><summary>整套最低需求 · 选填</summary><small>填写第一武器组换装后的总值。技能填装备加成，通用等级也计入对应类别。三元素抗性默认至少 75%。设置门槛或选择最低成本、性价比时，已校准的目标技能精魂保留量自动计入。</small><div class="pa">'+Object.entries(s.floorLabels||{}).map(([k,label])=>'<label>'+esc(label)+' <input type="number" min="0" max="100000" step="1" style="width:75px" data-floor="'+k+'" value="'+esc(values?.[k])+'"></label>').join('')+'</div></details>';
    let html='<div class="ph"><div class="pa">'+button('scopeEdit',edit?'关闭选择':'采购范围 · '+(s.scope.join(' / ')||'全部'))+
+       button('weaponToggle','武器比价')+
        (!s.rev?'<small>'+esc(s.goals?.[s.preference]||'专家建议')+'</small>':'')+
        (s.rev?button('toggle',(!s.blocked&&!s.pending&&!s.rows.length?'保留方案':(s.pending?'补救方案':'采购进度')+' '+done+'/'+(s.rows.length+deferred.length))+(open?' ▾':' ▴'),'','primary'):'')+
        '</div><small role="status">'+esc(busy || (s.rev?s.character:''))+'</small></div>';
    if(error)html+=note(error);
-   if(edit){
+   if(weaponOpen){
+     const f=weaponForm,r=weaponReport;
+     const field=(key,label,extra='type="number" min="0" step="0.01"')=>'<label>'+label+' <input style="width:82px" data-w="'+key+'" '+extra+' value="'+esc(f[key])+'"></label>';
+     const pick=(key,opts)=>'<select aria-label="'+(key==='metric'?'DPS 类型':'武器类别')+'" data-w="'+key+'">'+Object.entries(opts).map(([k,v])=>'<option value="'+esc(k)+'" '+(f[key]===k?'selected':'')+'>'+esc(v)+'</option>').join('')+'</select>';
+     const types={pdps:'物理 DPS',edps:'元素 DPS',dps:'总 DPS'};
+     html+='<div class="pc"><div class="ph"><b>武器比价</b><small>独立查价，不改采购单</small></div><div class="pa">'+
+       pick('category',Object.fromEntries((s.weaponTypes||[]).map(k=>[k,k])))+field('base','底材','type="text" placeholder="不限"')+
+       field('level','需求等级 ≤','type="number" min="1" max="100" required')+pick('metric',types)+
+       field('minimum','最低 DPS')+field('budget_d','预算 D')+button('weapon','查询','','primary')+'</div>'+
+       '<small>按当前面板 DPS / D 排序。预算留空不限，不计技能效果和未加工品质。</small>';
+     if(r?.ok){
+       const w=r.weapon,q=r.requirements;
+       html+='<div class="pr"><b class="grow">'+esc(r.name)+'</b><b class="gold">'+esc(r.amount)+' '+esc(({divine:'D',chaos:'混沌',exalted:'E'})[r.currency]||r.currency)+'</b>'+
+        (/^https?:/.test(r.url||'')?'<a target="_blank" rel="noopener noreferrer" href="'+esc(r.url)+'">市集 ↗</a>':'')+'</div>'+
+        '<div>物理 '+esc(w.pdps)+'　元素 '+esc(w.edps)+'　总 DPS '+esc(w.dps)+'　攻速 '+esc(w.aps)+'　暴击 '+esc(w.crit)+'%</div>'+
+        '<small>需求等级 '+esc(q.level)+' · 力 / 敏 / 智 '+esc([q.str,q.dex,q.int].join(' / '))+' · '+esc(r.perDiv)+' '+types[r.metric]+' / D · 1D ≈ '+esc(r.div)+'E · 取样达标 '+esc(r.eligible)+' 件</small>';
+       if(!r.complete)html+=note('部分查询未完成，按已返回的候选排序。');
+     }
+     html+='</div>';
+   }else if(edit){
      html+='<div class="pc"><b>下一份清单</b>　优化方向　'+goalSelect('next-goal',s.preference)+floorEditor(s.nextFloors)+'<br><b>允许采购哪些部位？</b><br><small>勾选后按机制和预算择优购买，可保留现穿或空位。不勾选表示全部。主手武器和副手属于第 1 组。</small><div class="scopegrid">'+
        s.slots.map((k,i)=>'<label><input type="checkbox" value="'+i+'" '+(s.scope.includes(k)?'checked':'')+'>'+esc(k)+'</label>').join('')+
        '</div><label><input id="allow-owned" type="checkbox" '+(s.allowOwned?'checked':'')+'> 纳入 P2V 自用页装备（零购入价）</label><label><input id="allow-finish" type="checkbox" '+(s.allowFinishing?'checked':'')+'> 自用做装 · 确定性加工参与总预算</label><label><input id="allow-anoint" type="checkbox" '+(s.allowAnoint?'checked':'')+'> 项链涂油参与总预算（含保留的项链）</label><details><summary>现穿未封顶总抗（选填，仅下一单）</summary><small>填游戏角色面板总值，含生效部分，不填溢出值。按现穿差额校准本单 PoB，假设差额固定。留空按 WeGame 生效值保守估算。</small><div class="pa">'+
@@ -141,7 +162,7 @@
         const url=/^https?:\/\//i.test(r.url)?'<a href="'+esc(r.url)+'" target="_blank" rel="noopener noreferrer">市集 ↗</a>':'';
         const ops=r.paid?'<span class="good">'+(r.owned?'已取用':'已购')+'</span>'+(s.pending||s.treeStatus||s.finalTree?'':button('undo','撤销',r.i)):r.dead?'已失效':s.blocked?'':url+button('buy',r.owned?'已取用':'已买',r.i,'primary')+button('miss',r.owned?'已移走':'没买到',r.i);
         html+='<div class="pr"><div class="grow" title="'+esc([...r.mods,r.tag].join('\n'))+'"><small>'+esc(r.slot+(r.owned?' · '+r.owned:''))+'</small><br>'+esc(r.name)+(r.contribution?'<br><small>'+esc(r.contribution)+'</small>':'')+'</div>'+
-          '<span class="money">'+money(r.price)+'</span><div class="pa">'+ops+'</div></div>';
+          (r.weapon?.dps?'<small>物理 '+esc(r.weapon.pdps)+' · 元素 '+esc(r.weapon.edps)+' · 总 DPS '+esc(r.weapon.dps)+'</small>':'')+'<span class="money">'+money(r.price)+'</span><div class="pa">'+ops+'</div></div>';
      }
      if(s.stats&&(!s.blocked||s.pending)&&!s.finalTree){
         const a=s.stats;
@@ -199,6 +220,24 @@
      return;
    }
    if(action==='finish'&&!confirm(s.deferred?.length?'还有 '+s.deferred.length+' 个珠宝孔待补，确认仅按已购和现穿物品计算天赋？':'确认所有装备、珠宝、符文和涂油已定稿？将固定当前配置，按角色点数用 PoB 比较天赋。'))return;
+   if(action==='weaponToggle'){weaponOpen=!weaponOpen;edit=false;draw();return}
+   if(action==='weapon'){
+     const fields=[...root.querySelectorAll('[data-w]')];
+     if(!fields.every(x=>x.reportValidity()))return;
+     weaponForm=Object.fromEntries(fields.map(x=>[x.dataset.w,x.value]));
+     const spec={...weaponForm};
+     for(const k of ['level','minimum','budget_d'])spec[k]=Number(spec[k]);
+     weaponReport=null;busy='正在复算武器面板…';++counter;draw();
+     try{
+       const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify({action,spec})});
+       const data=await res.json();
+       if(!res.ok||!data.ok)throw Error(data.error||'查询失败');
+       weaponReport=data;
+     }catch(ex){error=ex.message}
+     finally{busy='';draw()}
+     return;
+   }
+   if(action==='toggle'||action==='scopeEdit')weaponOpen=false;
    if(action==='toggle'){edit=false;open=!open;draw();return}
    if(action==='scopeEdit'){edit=!edit;draw();return}
    if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);return}

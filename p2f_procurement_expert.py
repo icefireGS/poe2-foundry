@@ -12,6 +12,7 @@ P2F 第 5 位专职专家：🛒 采购与预算优化专家 + 帕累托实盘�
 from __future__ import annotations
 import p2f_weapon_sets as ws
 import p2f_purchase_goals as goals
+import p2f_weapon_market as weapons
 import p2f_global_needs as needs
 
 import concurrent.futures
@@ -138,6 +139,7 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
                             "rarity": {"type": "string", "enum": ["unique", "rare", "gem", "currency"]},
                             "name": {"type": "string"},
                             "base_type": {"type": "string"},
+                            "weapon": weapons.PARAM,
                             "mods": {"type": "array", "items": {"type": "string"}},
                             "note": {"type": "string"},
                         },
@@ -319,23 +321,7 @@ def _extract_mod_texts_and_rolls(
 
 def _extract_weapon_dps_and_skill_lv(item_obj: dict[str, Any]) -> tuple[float, int]:
     """从 properties 与 grantedSkills 提取武器真实总 DPS 与自带技能等级（如 等级 20 地狱阔步）。"""
-    aps = 0.0
-    dmg_avg_sum = 0.0
-    for p in item_obj.get("properties") or []:
-        if not isinstance(p, dict):
-            continue
-        pn = _strip_cn_markup(p.get("name") or "")
-        vals = p.get("values") or []
-        v0 = _strip_cn_markup(str(vals[0][0])) if vals and isinstance(vals[0], list) and vals[0] else ""
-        if "每秒攻击次数" in pn or "attacks per second" in pn.lower():
-            m = re.search(r"\d+(?:\.\d+)?", v0)
-            if m:
-                aps = float(m.group(0))
-        elif any(k in pn for k in ("伤害", "damage")):
-            for lo, hi in re.findall(r"(\d+(?:\.\d+)?)\s*[-—~]\s*(\d+(?:\.\d+)?)", v0):
-                dmg_avg_sum += (float(lo) + float(hi)) / 2.0
-    dps = round(dmg_avg_sum * aps, 1) if (aps > 0 and dmg_avg_sum > 0) else 0.0
-
+    dps = weapons.panel(item_obj.get("properties")).get("dps", 0.0)
     sk_lv = 0
     for gs in item_obj.get("grantedSkills") or []:
         if isinstance(gs, dict):
@@ -1061,6 +1047,7 @@ def _score_live_listing(
     live_item_name = _strip_cn_markup(item.get("name") or "")
     live_base = _strip_cn_markup(item.get("baseType") or "")
     live_type_line = _strip_cn_markup(item.get("typeLine") or "")
+    live_base = live_base or live_type_line
     live_rarity = str(item.get("rarity") or "").lower()
     if live_rarity == "rare":
         live_display = (
@@ -1359,6 +1346,7 @@ def _score_live_listing(
         "enchant_mods": list(item.get("enchantMods") or []),
         "rune_mods": [_strip_cn_markup(m) for m in item.get("runeMods") or [] if isinstance(m, str)],
         "def_props": def_props,
+        "weapon": weapons.panel(item.get("properties")),
         "account": acc,
         "listing_id": listing_id,
         "live_item_name": live_item_name,
@@ -1465,6 +1453,7 @@ def _fetch_and_pareto_prune(
     req_mods: dict[str, Any] | None = None,
     char_lvl: int = 0,
     enforce_wearable_now: bool = True,
+    weapon_scan: bool = False,
 ) -> dict[str, Any]:
     """拉取国服前 10 条真实挂单，执行 429 自动退避 + 0挂单自动放宽重试 + 防钓鱼过滤 + 等级可穿筛选 + 帕累托前沿剪枝。"""
     direct_url = sl._make_direct_trade_url(base_url, league, payload)
@@ -1492,7 +1481,7 @@ def _fetch_and_pareto_prune(
 
         # 若稀有装因 3~4 条词缀 AND 过严导致 0 挂单，自动放宽次要词缀重试 1 次拿真实在售挂单！
         relaxed_tag = ""
-        if not ids and str(entry.get("rarity") or "rare").lower() == "rare":
+        if not weapon_scan and not ids and str(entry.get("rarity") or "rare").lower() == "rare":
             cur_payload = payload
             for _round in range(2):
                 relaxed = _relax_rare_payload_once(cur_payload)
@@ -1529,6 +1518,8 @@ def _fetch_and_pareto_prune(
             )
             if one:
                 scored.append(one)
+        if weapon_scan and not fdata.get("result"):
+            return {"url": short_url,"total":None,"listings":[],"pareto":[],"price_source":"取回挂单失败"}
         if not scored:
             return {"url": short_url, "total": total, "listings": [], "pareto": [], "price_source": f"实时市集({total}条)"}
 
@@ -1545,7 +1536,7 @@ def _fetch_and_pareto_prune(
         scored.sort(key=lambda x: (x["price_ex"], -priority(x)))
         p25_price = scored[min(len(scored) - 1, int(len(scored) * 0.25))]["price_ex"]
         valid = [x for x in scored if not (total >= 15 and x["price_ex"] < p25_price * 0.45)]
-        if not valid:
+        if weapon_scan or not valid:
             valid = scored
 
         # 2. 帕累托前沿剪枝：按价格升序，仅保留「更贵时品质分严格更高」的非支配解！
@@ -3630,6 +3621,25 @@ def run_optimize_budget_purchase(
                                      "fixed":True,"query":rescue_query})
                 continue
 
+        if interactive and entry.get("weapon") is not None:
+            if part not in ("主手武器", "武器组2主手", "武器组3主手") or str(entry.get("rarity","rare")).lower()!="rare":
+                return {"ok":False,"error":"武器专项筛选仅用于稀有主手。"}
+            if slot_key in slot_key_to_bundle:
+                return {"ok":False,"error":"同一主手仅可指定一次武器筛选。"}
+            spec=weapons.validate(entry["weapon"])
+            if char_lvl:
+                spec["level"]=min(spec["level"],char_lvl)
+            entry=dict(entry,weapon=spec)
+            pool,meta=weapons.scan(spec,entry=entry,profile=offense_profile,modifiers=req_mods,
+                                   market=(league,currency_rates,div_rate))
+            if not meta["complete"] and not pool:
+                return {"ok":False,"error":"武器市集查询失败，请检查登录或限速。"}
+            bundle_obj=dict(entry=entry,slot=slot,slot_key=slot_key,options=[keep_opt],pool=pool,
+                            priority=entry.get("priority") or "P1",query=weapons.payload(spec,"price",spec["minimum"]))
+            slot_bundles.append(bundle_obj)
+            slot_key_to_bundle[slot_key]=bundle_obj
+            continue
+
         payload, resolved_name, matched_labels = sl._build_trade2_query(
             entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap
         )
@@ -4601,10 +4611,16 @@ def install_into_p2f() -> None:
     if not any(t.get("function", {}).get("name") == BUDGET_OPT_TOOL_NAME for t in agent_demo.TOOLS):
         agent_demo.TOOLS.append(BUDGET_OPT_TOOL_SCHEMA)
     multi_agent.TOOLS_BY_NAME[BUDGET_OPT_TOOL_NAME] = BUDGET_OPT_TOOL_SCHEMA
+    if not any(t.get("function", {}).get("name")==weapons.TOOL for t in agent_demo.TOOLS):
+        agent_demo.TOOLS.append(weapons.SCHEMA)
+    multi_agent.TOOLS_BY_NAME[weapons.TOOL]=weapons.SCHEMA
+    if weapons.TOOL not in multi_agent.EXPERT_META["gear"]["tools"]:
+        multi_agent.EXPERT_META["gear"]["tools"].append(weapons.TOOL)
 
     # 2. 注册第 5 位专职专家：procurement（🛒 采购与预算优化专家）
     if "procurement" not in multi_agent.EXPERT_META:
         want_tools = [
+            weapons.TOOL,
             BUDGET_OPT_TOOL_NAME,
             sl.SHOPPING_TOOL_NAME,
             "get_my_cn_character",
@@ -4633,6 +4649,7 @@ def install_into_p2f() -> None:
                     "你的核心职责是在用户给定预算（如 200E / 2D / 5D）内，通过国服实时市集前 10 件真实挂单的**帕累托比价 + 多选背包（MCKP）算法**，"
                     "为用户挑出性价比最高、换装后能满抗且穿得上（自动计入瓦尔神器/多重大师/巨人之血等需求修正）的最优采购组合。\n"
                     "【核心铁律】\n"
+                    "单件武器比价、独立测试优先用 compare_market_weapons，无需导入角色。整套采购可为稀有主手 items[].weapon 指定类别、需求等级上限、面板类型和最低 DPS，纳入整套求解。\n"
                     "1. 凡涉及「预算内怎么买」「帮我配采购清单」「比价/性价比/造价/市集链接」，**必须优先调用 `optimize_budget_purchase`**（传入用户的 `budget` 字符串，如 `'2D'` 或 `'300E'`）；若只需全套参考价不限预算则调用 `generate_build_shopping_list`。\n"
                     "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
                     "3. 根据用户与 BD 已确认的整套最低值传 global_requirements。精魂、生命、总抗填换装后总量，技能填装备加成。相互替代的稀有装备都保留在搜索范围内，交由市集和求解器分配。达标最省用 optimization_goal=cost，性价比用 value。保留核心机制，避免为非暴击流追暴击，为欧罗纯火流追物理点伤或物理偷取。\n"
@@ -4970,6 +4987,11 @@ def install_into_p2f() -> None:
         orig_dispatch = agent_demo.dispatch_tool
 
         def wrapped_dispatch(db: Any, name: str, args: dict) -> str:
+            if name == weapons.TOOL:
+                try:
+                    return json.dumps(weapons.compare(args or {}),ensure_ascii=False)
+                except (ValueError,TypeError,OSError) as exc:
+                    return json.dumps({"ok":False,"error":str(exc)},ensure_ascii=False)
             if name == BUDGET_OPT_TOOL_NAME:
                 a = args or {}
                 res = run_optimize_budget_purchase(

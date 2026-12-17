@@ -9,6 +9,7 @@ from pathlib import Path
 import p2f_weapon_sets as ws
 from p2f_purchase_goals import utility
 import p2f_global_needs as needs
+import p2f_weapon_market as weapons
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / ".purchase_lib"))
@@ -87,6 +88,9 @@ def solve(s, rescue=False, allow_shortfall=False):
         for key, o in b["options"].items():
             if b["slot"] == "项链" and "oil_amulets" in s and key not in s["oil_amulets"]:
                 continue
+            spec = b.get("entry", {}).get("weapon")
+            if spec and not weapons.eligible(o, spec):
+                continue
             if o.get("stale_reserved"):
                 continue
             if old is not None and old != key and not rescue:
@@ -113,7 +117,10 @@ def solve(s, rescue=False, allow_shortfall=False):
                 stats[old_rune["stat"]] -= old_rune["amount"] * y
             for k, amount in o["delta"].items():
                 stats[k] += amount * x
-            scores.append(round(utility(o, goal) * 10) * x)
+            score = utility(o, goal)
+            if spec:
+                score = weapons.score(o, spec, goal)
+            scores.append(round(score * 10) * x)
             if goal in ("offense", "defense") and key and b["slot"] not in ws.SWAPS:
                 worn = b["options"][""]
                 if protected in worn and protected in o and worn.get("name") != "空位":
@@ -288,7 +295,10 @@ def solve(s, rescue=False, allow_shortfall=False):
     score = lp.lpSum(scores) - 0.01 * lp.lpSum(points.values())
     if goal == "value":
         # Fractional optimization over incremental score and new spending (1 E regularizer).
-        baseline = sum(round(utility(b["options"][b["lock"] or ""], goal) * 10) for b in s["bundles"])
+        baseline = sum(
+            round(weapons.score(b["options"][b["lock"] or ""], b.get("entry", {}).get("weapon"), goal) * 10)
+            for b in s["bundles"]
+        )
         gain = score - baseline + max(0, s["chaos"] - s["base"]["chaos"]) - chaos_gap
         ratio = 0
         for _ in range(8):

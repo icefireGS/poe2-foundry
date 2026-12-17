@@ -130,6 +130,7 @@ def directions(s, smap, match, feedback=False, incumbent=None):
     for i, b in enumerate(s["bundles"]):
         if (
             b["lock"] is not None
+            or b["entry"].get("weapon")
             or not b.get("query")
             or str(b["entry"].get("rarity") or "rare").lower() != "rare"
         ):

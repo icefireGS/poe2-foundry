@@ -14,6 +14,7 @@ from pathlib import Path
 import p2f_procurement_expert as pe
 import p2f_purchase_goals as goals
 import p2f_global_needs as needs
+import p2f_weapon_market as weapons
 import p2f_resistance as resistance
 import p2f_affixes as affixes
 import p2f_anoint as oils
@@ -198,6 +199,17 @@ def add_option(s, b, o, idx, keep=False):
         unknown_sockets=unknown,
         quality=float(o.get("quality") or 0),
     )
+    if spec := b["entry"].get("weapon"):
+        option = b["options"][key]
+        option["weapon"] = o.get("weapon") or weapons.panel(o.get("props"))
+        if keep:
+            option["live_base_type"] = entry.get("base_type") or o.get("live_base_type")
+            option["live_reqs"] = req
+        if key and not weapons.eligible(option, spec):
+            del b["options"][key]
+            return
+        if s.get("floors"):
+            option["global_stats"] = needs.contributions(translated(option))
 
 
 def refill_query(s, b):
@@ -253,6 +265,21 @@ def refill(s, indices, payload=None):
     for i in indices:
         b = s["bundles"][i]
         if not b.get("query"):
+            continue
+        if b["entry"].get("weapon"):
+            if payload is not None:
+                continue
+            pool, meta = weapons.scan(
+                b["entry"]["weapon"],
+                entry=b["entry"],
+                profile=s["profile"],
+                modifiers=s["modifiers"],
+                market=(s["league"], s["currency"], s["div"]),
+            )
+            if not meta["complete"]:
+                s["notice"] += "武器查询未完成，仅按已有候选计算。"
+            for opt in pool:
+                add_option(s, b, opt, idx)
             continue
         result = pe._fetch_and_pareto_prune(
             payload or refill_query(s, b),
@@ -418,7 +445,7 @@ def simulate(s, plan, alternatives=()):
             return {}
         return {
             key: {
-                **{k: result["batch"][key].get(k) for k in ("dps_after", "ehp_after")},
+                **{k: result["batch"][key].get(k) for k in ("dps_after", "ehp_after", "main_skill")},
                 "metrics": {
                     k: result["batch"][key].get("stats", {}).get(k)
                     for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield")
@@ -651,6 +678,8 @@ def verified_plan(s, p):
     if not batch and len(plans) > 1:
         plans = [p]
         batch = simulate(s, p)
+    verified = []
+    primary = any(b["slot"] == "主手武器" and b["entry"].get("weapon") for b in s["bundles"])
     for i, plan in enumerate(plans):
         key = f"alt{i - 1}" if i else "after"
         plan["pob"] = (
@@ -659,14 +688,22 @@ def verified_plan(s, p):
         errors = needs.verify(s, plan)
         if errors:
             continue
-        if any(row["source"] == "估算" for row in plan["checks"]):
-            s["notice"] += "部分门槛缺少 PoB 核验，仅按装备差值估算，请在购买前确认。"
-            plan["unverified"] = True
-        if i:
-            s["notice"] += f"PoB 已排除 {i} 套未达标组合。"
-        return plan
-    s["notice"] += "PoB 复核未通过，已暂停采购。" + "、".join(errors)
-    return None
+        verified.append(plan)
+    if not verified:
+        s["notice"] += "PoB 复核未通过，已暂停采购。" + "、".join(errors)
+        return None
+    if len(verified) < len(plans):
+        s["notice"] += f"PoB 已排除 {len(plans) - len(verified)} 套未达标组合。"
+    plan = verified[0]
+    if primary:
+        if not batch:
+            s["notice"] += "武器尚无可用 PoB 复算，面板 DPS 不代表技能输出。"
+        elif s.get("goal") in ("balanced", "offense", "defense"):
+            plan = weapons.pob_choice(verified, s["goal"])
+    if any(row["source"] == "估算" for row in plan["checks"]):
+        s["notice"] += "部分门槛缺少 PoB 核验，仅按装备差值估算，请在购买前确认。"
+        plan["unverified"] = True
+    return plan
 
 
 def _plan_order(s, failed, retry):
@@ -734,7 +771,7 @@ def _plan_order(s, failed, retry):
     except (ValueError, OSError, KeyError, TypeError, RuntimeError, ET.ParseError) as exc:
         print(f"[采购] 涂油比较跳过 {exc}", flush=True)
         p["oil_note"] = "涂油计算未完成，未追加材料费用。"
-    if s.get("floors"):
+    if s.get("floors") or any(b["entry"].get("weapon") for b in s["bundles"]):
         p = verified_plan(s, p)
         if p is None:
             return
@@ -987,6 +1024,7 @@ def view(s):
         "scope": scope(),
         "rev": s.get("rev"),
         "goals": goals.GOALS,
+        "weaponTypes": list(weapons.CATEGORIES),
         "floorLabels": needs.LABELS,
         "nextFloors": read("scope").get("floors", {}),
         "floors": s.get("floors", {}),
@@ -1099,6 +1137,7 @@ def view(s):
                     if (amount := (o["own"] if a in RES else o.get("global_stats", {})).get(a, 0))
                     and b["slot"] in SLOTS
                 ),
+                "weapon": o.get("weapon"),
                 "owned": o.get("owned_location"),
                 "price": s["paid"].get(key, units(o["price_ex"])),
                 "paid": key in s["paid"],
@@ -1358,7 +1397,8 @@ def install():
         if h.headers.get("X-P2F-Panel") != "1":
             return h._send_json({"error": "请从采购面板操作。"}, 403)
         try:
-            out = action(h._read_json())
+            body = h._read_json()
+            out = weapons.compare(body.get("spec")) if body.get("action") == "weapon" else action(body)
         except (ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
             return h._send_json({"error": str(exc)}, 409)
         except Exception:

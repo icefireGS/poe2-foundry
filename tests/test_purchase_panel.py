@@ -146,23 +146,48 @@ class PanelTests(unittest.TestCase):
         s = self.start(bundle("项链", gear("cheap", 5, quality=50), gear("expensive", 90, quality=90)))
         self.assertEqual(s["current"]["ids"], ["cheap"])
 
+    def test_weapon_floor_budget_and_replanning(self):
+        from tests.test_weapon_market import offer, SPEC
+
+        panel.action(dict(action="scope", slots=[], goal="value"))
+        part = bundle(
+            "主手武器",
+            offer("weak", 1, "91-230", 1.75),
+            offer("best", 200, "86-182", 2.11, "拆信小刀", 48),
+            offer("high", 500, "113-309", 1.75),
+        )
+        part["entry"]["weapon"] = SPEC
+        s = self.start(part, budget=800)
+        self.assertEqual(s["current"]["ids"], ["best"])
+        self.assertEqual(panel.view(s)["rows"][0]["weapon"]["pdps"], 282.74)
+        self.do("miss")
+        self.assertEqual(panel.read()["current"]["ids"], ["high"])
+
     def test_market_second_pass_uses_exact_missing_spirit(self):
-        panel.action(dict(action="scope",slots=[],goal="cost",floors={"spirit":160}))
-        self.char["panelStats"]={"精魂":"100"}
-        neck=bundle("项链",dict(gear("35",40),mods=["+35 精魂"]))
-        chest=bundle("胸甲",dict(gear("43",20),mods=["+43 精魂"]))
-        def market(query,entry,*args,**kwargs):
-            minimum=query["query"]["stats"][0]["filters"][0]["value"]["min"]
-            offers=[]
-            if entry["slot"]=="项链" and minimum==17:
-                offers=[dict(gear("17",3),mods=["+17 精魂"])]
-            return dict(total=len(offers),listings=offers)
-        self.fetch.side_effect=market
-        with patch.object(panel.needs,"matrix",return_value={"项链":{"spirit":50},"胸甲":{"spirit":61}}), patch.object(
-                panel.sl,"_match_stat_id_and_val",side_effect=lambda m,*_:("spirit",int(m.split()[0]))):
-            s=self.start(neck,chest)
-        self.assertEqual(s["proposal"]["ids"],["17","43"])
-        self.assertEqual(s["proposal"]["total"],230)
+        panel.action(dict(action="scope", slots=[], goal="cost", floors={"spirit": 160}))
+        self.char["panelStats"] = {"精魂": "100"}
+        neck = bundle("项链", dict(gear("35", 40), mods=["+35 精魂"]))
+        chest = bundle("胸甲", dict(gear("43", 20), mods=["+43 精魂"]))
+
+        def market(query, entry, *args, **kwargs):
+            minimum = query["query"]["stats"][0]["filters"][0]["value"]["min"]
+            offers = []
+            if entry["slot"] == "项链" and minimum == 17:
+                offers = [dict(gear("17", 3), mods=["+17 精魂"])]
+            return dict(total=len(offers), listings=offers)
+
+        self.fetch.side_effect = market
+        with (
+            patch.object(
+                panel.needs, "matrix", return_value={"项链": {"spirit": 50}, "胸甲": {"spirit": 61}}
+            ),
+            patch.object(
+                panel.sl, "_match_stat_id_and_val", side_effect=lambda m, *_: ("spirit", int(m.split()[0]))
+            ),
+        ):
+            s = self.start(neck, chest)
+        self.assertEqual(s["proposal"]["ids"], ["17", "43"])
+        self.assertEqual(s["proposal"]["total"], 230)
 
     def test_market_expansion_removes_slot_specific_spirit_and_preserves_filters(self):
         panel.action(dict(action="scope", slots=[], goal="cost", floors={"spirit": 150, "melee": 3}))
