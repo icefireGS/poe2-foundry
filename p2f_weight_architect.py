@@ -55,6 +55,7 @@ DEFAULT_STAT_WEIGHTS: dict[str, float] = {
     "inc_chaos": 0.2,
     "inc_ele_atk": 0.5,
     "inc_melee": 0.4,
+    "inc_attack": 0.0,
     "inc_spell": 0.3,
     "inc_minion": 0.0,
     # 速度与技能等级
@@ -265,7 +266,7 @@ def _read_pob_snapshot() -> tuple[dict[str, Any], str]:
 def _compute_fingerprint(build_name: str, target_items: list[dict[str, Any]], pob_fp: str, user_pref: str = "") -> str:
     raw = json.dumps({
         "pob": pob_fp,
-        "goal_scoring_version": 2,
+        "goal_scoring_version": 3,
         "bn": (build_name or "").strip().lower(),
         "items": [str(x.get("name") or "") for x in (target_items or [])[:8]],
         "pref": (user_pref or "").strip().lower(),
@@ -556,6 +557,8 @@ def build_rule_weight_profile(
         else:
             sw.update({"flat_fire": 0.8, "flat_cold": 0.8, "flat_light": 0.8, "flat_phys": 0.8, "inc_ele_atk": 1.0})
 
+    if not is_spell and not is_minion:
+        sw["inc_attack"] = max(sw["inc_melee"], sw["inc_ele_atk"], 0.5)
     if has_avatar_of_fire and not is_minion and not is_spell:
         # PoE2 火之化身(Avatar of Fire)：75% 伤害转火、不造成非火伤！
         # -> 火焰点伤 100%(1.45x)，冰/电/物理点伤 75% 转火(1.08x)，但转化前百分比增伤(inc_phys/cold/light)与物理偷取无效(0x)！
@@ -625,10 +628,11 @@ def build_rule_weight_profile(
     return {
         "fingerprint": "",
         "source": "rule_engine",
-        "goal_scoring_version": 2,
+        "goal_scoring_version": 3,
         "build_name": build_name or "当前构筑",
         "archetype_summary": f"{def_cn} · {elem_cn}{style_cn}{ail_cn}{sh_cn} · {crit_cn}",
         "defense_archetype": def_arch,
+        "avatar_of_fire": has_avatar_of_fire,
         "offense_archetype": off_arch,
         "stat_weights": sw,
         "slot_offense_ratio": sr,
@@ -638,7 +642,7 @@ def build_rule_weight_profile(
             "min_belt_charm_slots": 2,
             "target_chaos_res": 0 if is_ci else 25,
         },
-        "rationale": f"按 {def_cn} + {elem_cn}{style_cn}{ail_cn}（{crit_cn}）自动构建的 45 维打分权重蓝图",
+        "rationale": f"按 {def_cn} + {elem_cn}{style_cn}{ail_cn}（{crit_cn}）自动构建的 多维打分权重蓝图",
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -678,6 +682,7 @@ def _synthesize_via_llm(
         "ascendancies": pt.get("ascendancy_nodes") or [],
         "core_uniques": uniques,
         "skill_groups": skills,
+        "pob_marginal": fallback.get("marginal", {}),
         "user_preference": user_preference,
     }
 
@@ -695,6 +700,8 @@ def _synthesize_via_llm(
         "你的唯一任务：阅读下面这份 PoB 构筑档案，分析它的防御体系、伤害乘区、机制陷阱（失效词缀）与功能刚需，"
         "严格输出一个合法 JSON 对象（不要任何 Markdown 代码块以外的多余说明）来重构装备采购打分权重！\n"
         "按主技能组和对应武器判定输出体系，不能因切换武器带召唤词缀就判为召唤流。\n"
+        "从技能伤害类型、转换、装备限制、生存短板及功能需求推导权重。目标装备仅为参考，主动评估目标未带的有效属性，舍弃无效或溢出的收益。"
+        "pob_marginal 是同一目标技能逐条添加样例词缀的 DPS、EHP 百分比变化。区分命中饱和与换装需求，保留关键机制、穿戴条件及用户指定底线。"
         "JSON 字段要求：\n"
         "- expert_goal: 根据专家分析和角色短板建议采购方向，输出 offense、生存 defense、均衡 balanced、达标最低成本 cost、单位花费收益 value。只有明确达标条件时才建议 cost，证据不足选 balanced。\n"
         "- archetype_summary: 简短中文流派标签（如 '血甲格挡 · 火焰近战点燃 · 盾甲转火伤 · 非暴击流'）\n"
@@ -705,7 +712,7 @@ def _synthesize_via_llm(
         "- anti_mods: 数组 [{'mod': '词缀名', 'reason': '为什么对这套BD无效/陷阱'}]\n"
         "- hard_floors: {'min_boots_ms': 25, 'min_belt_charm_slots': 2, 'target_chaos_res': 30}\n"
         "- rationale: 1~2 句精炼中文说明核心权重拆解依据\n"
-        "注意：CI 纯盾必须设 life=0, chaos_res=0, es>=2.0；非暴击流必须设 crit_chance=0, crit_multi=0；欧罗/火之化身必须设 flat_phys=0, inc_phys=0；"
+        "注意：CI 纯盾必须设 life=0, chaos_res=0, es>=2.0；区分低暴击与无法暴击，区分转换前点伤和百分比增伤，不要仅凭武器名禁用点伤；"
         "带岩浆屏障必须设 shield_armour_to_dmg>=1.2；高蓝耗近战技能（如剔骨）应拉高 mana_on_kill。"
     )
 
@@ -809,6 +816,17 @@ def get_or_build_weight_profile(
         fallback["fingerprint"] = fp
         fallback["pob_fingerprint"] = pob_fp
 
+        import p2f_stat_priorities as priorities
+        evidence = {}
+        if pob_fp:
+            try:
+                xml = (P2F_ROOT / "last_pob_debug.xml").read_text(encoding="utf8")
+                if hashlib.sha1(xml.encode()).hexdigest()[:16] == pob_fp:
+                    evidence = priorities.measure(xml)
+            except (OSError, ValueError):
+                pass
+        if evidence:
+            fallback["marginal"] = evidence
         prof = None
         if allow_llm:
             prof = _synthesize_via_llm(
@@ -819,6 +837,7 @@ def get_or_build_weight_profile(
             )
         if not prof:
             prof = fallback
+        priorities.calibrate(prof, evidence)
         prof["fingerprint"] = fp
         prof["pob_fingerprint"] = pob_fp
         prof["inherited_bd_report"] = bool(prior_report)
@@ -889,7 +908,7 @@ _STAT_CN: dict[str, str] = {
     "flat_phys": "物理点伤", "flat_chaos": "混沌点伤",
     "inc_fire": "火焰增伤", "inc_cold": "冰霜增伤", "inc_light": "闪电增伤",
     "inc_phys": "物理增伤", "inc_chaos": "混沌增伤", "inc_ele_atk": "攻击元素伤(WED)",
-    "inc_melee": "近战增伤", "inc_spell": "法术增伤", "inc_minion": "召唤物伤",
+    "inc_attack": "攻击增伤", "inc_melee": "近战增伤", "inc_spell": "法术增伤", "inc_minion": "召唤物伤",
     "attack_speed": "攻击速度", "cast_speed": "施法速度",
     "plus_melee_lv": "+近战技能等级", "plus_spell_lv": "+法术技能等级",
     "plus_proj_lv": "+投射物技能等级", "plus_minion_lv": "+召唤技能等级",
@@ -916,6 +935,12 @@ def format_weight_profile_markdown(prof: dict[str, Any]) -> str:
         f"- **拆解依据**：{prof.get('rationale', '')}",
         f"- **核心高权重词缀（≥0.8×）**：" + "、".join(f"**{_STAT_CN.get(k, k)}** `{v:g}×`" for k, v in top_stats[:12]),
     ]
+    if prof.get("marginal"):
+        measured = prof["marginal"]
+        rows = sorted(measured["gains"].items(), key=lambda x: -max(x[1]["dps"], x[1]["ehp"]))
+        lines.append(f"- **目标 PoB 单词条实算 · {measured['skill']}**（样例增益不可直接相加）")
+        for key, row in rows[:8]:
+            lines.append(f"  - {_STAT_CN.get(key,key)} · {row['sample']} · DPS {row['dps']:+g}% / EHP {row['ehp']:+g}%")
     if zero_stats:
         lines.append(f"- **已屏蔽/置零词缀（0× 防花冤枉钱）**：" + "、".join(f"`{x}`" for x in zero_stats[:10]))
     if prof.get("anti_mods"):
@@ -969,7 +994,8 @@ def install_into_p2f() -> None:
                     "你的职责是深度拆解当前 BD 的防御体系（血甲/CI纯盾/MOM大法师/闪避偏转/血盾）与伤害乘区（主元素/物理/召唤/暴击/非暴击/异常/百属/盾甲转伤），"
                     "重构一份透明可审核的动态装备打分权重蓝图供采购专家执行。\n"
                     "1. 拆解或查看权重时必须调用 `analyze_build_scoring_weights`；用户要求修改某些词缀权重时必须调用 `update_build_weight_profile`。\n"
-                    "2. 完整输出权重蓝图中的核心高权重词缀、已屏蔽的 0× 无效词缀及原因、功能底线，告知用户随时可一句话微调。\n"
+                    "2. 目标装备是机制线索。评估未出现在目标装备上的可用词条，核对 PoB 实测收益，区分无效词条、属性溢出与必须补足的门槛。"
+                    "完整输出权重蓝图中的核心高权重词缀、已屏蔽的 0× 无效词缀及原因、功能底线，告知用户随时可一句话微调。\n"
                     "3. 严禁提及 PoE1，严禁编造数据。"
                 )
             return orig_bep(expert_key, concise=concise, for_multi=for_multi)

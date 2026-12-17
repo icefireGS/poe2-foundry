@@ -146,6 +146,21 @@ def queries(role, level):
                    sort={"price": "asc"})
 
 
+def effective(role, state):
+    # A physical weapon panel is insufficient if a locked shared item forbids physical hits.
+    forbidden = any(
+        str(m).strip() in ("火之化身", "Avatar of Fire", "Deal no Non-Fire Damage", "无法造成非火焰伤害")
+        for b in state["bundles"] if b["slot"] not in ws.SWAPS and b["lock"] is not None
+        for m in b["options"][b["lock"]].get("mods", [])
+    )
+    if not forbidden:
+        return role
+    leech = {"物理生命偷取", "物理魔力偷取"}
+    if leech.intersection(role["must"]):
+        raise ValueError("锁定装备禁止物理伤害，无法满足物理偷取要求。请核对功能位需求。")
+    return dict(role, prefer=[k for k in role["prefer"] if k not in leech])
+
+
 def label(role, o):
     if not role:
         return ""

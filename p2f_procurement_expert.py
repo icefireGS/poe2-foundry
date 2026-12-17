@@ -32,6 +32,7 @@ from typing import Any
 
 import p2f_shopping_list as sl
 import p2f_weight_architect as wa
+import p2f_stat_priorities as priorities
 
 P2F_ROOT = Path(__file__).resolve().parent
 from p2f_paths import P2V_ROOT
@@ -739,7 +740,7 @@ def _slot_ratio_key(slot: str, entry: dict[str, Any] | None = None) -> str:
 
 
 def _get_blueprint_weights(profile: dict[str, Any] | None) -> tuple[dict[str, float], dict[str, float]]:
-    """从权重蓝图（或旧式 offense_profile）安全提取 45 维 stat_weights 与 slot_offense_ratio。"""
+    """从权重蓝图（或旧式 offense_profile）安全提取 多维 stat_weights 与 slot_offense_ratio。"""
     if isinstance(profile, dict) and isinstance(profile.get("stat_weights"), dict):
         sw = dict(wa.DEFAULT_STAT_WEIGHTS)
         sw.update(profile["stat_weights"])
@@ -759,7 +760,7 @@ def _parse_offense_mods(
     return_tier_info: bool = False,
 ) -> Any:
     """
-    100% 严格按「⚖️ BD 权重拆解专家」生成的 45 维 stat_weights 蓝图 + 真实 T 阶 & Roll 百分位非线性曲线定量计算伤害分 (0~100)：
+    100% 严格按「⚖️ BD 权重拆解专家」生成的 多维 stat_weights 蓝图 + 真实 T 阶 & Roll 百分位非线性曲线定量计算伤害分 (0~100)：
     支持全流派（元素/物理/混沌、攻击/法术/近战/投射物/召唤、暴击/非暴击、点燃/流血/中毒、MOM 魔力增伤、精魂、命中、击杀回蓝）！
     """
     sw, _ = _get_blueprint_weights(profile)
@@ -897,7 +898,7 @@ def _parse_offense_mods(
                 "物理": float(sw.get("inc_phys", 0.0)),
                 "近战": float(sw.get("inc_melee", 0.0)),
                 "法术": float(sw.get("inc_spell", 0.0)),
-                "攻击": max(float(sw.get("inc_melee", 0.0)), float(sw.get("inc_ele_atk", 0.0)), 0.5 if float(sw.get("attack_speed", 0.0)) >= 0.5 else 0.0),
+                "攻击": float(sw.get("inc_attack", 0.0)),
                 "元素": max(float(sw.get("inc_fire", 0.0)), float(sw.get("inc_cold", 0.0)), float(sw.get("inc_light", 0.0)), float(sw.get("inc_ele_atk", 0.0))),
             }
             w = wmap.get(kind, 0.0)
@@ -1148,8 +1149,9 @@ def _score_live_listing(
         off_tags.insert(0, f"盾甲{int(round(shield_def_val))}(屏障火伤)")
 
     # 100% 蓝图驱动生存分（支持血甲 / CI 1血纯盾 / MOM 魔力 / 闪避偏转 / 百属堆叠 / 鞋子移速 / 腰带咒符位 + 真实 T 阶微调）
-    ele_res_sum = parsed_st["fire"] + parsed_st["cold"] + parsed_st["light"]
-    chaos_res_v = parsed_st["chaos"]
+    useful = priorities.useful_res(parsed_st, prof)
+    ele_res_sum = useful["fire"] + useful["cold"] + useful["light"]
+    chaos_res_v = useful["chaos"]
     es_total_val = max(def_props["es"], es_mod_val * 2.2)
     boots_ms_pts = _boots_ms_utility(ms_val) * float(sw.get("boots_ms", 1.2)) if is_boots else min(14.0, ms_val * 0.40)
     belt_charm_pts = ((22.0 if charm_slots >= 3 else (11.0 if charm_slots == 2 else 0.0)) * float(sw.get("belt_charm_slots", 1.1))) if is_belt else 0.0
@@ -1426,7 +1428,7 @@ def _trade2_http_json(
 _FILTER_STATS = (
     ("近战.*技能等级", "plus_melee_lv"), ("法术.*技能等级", "plus_spell_lv"),
     ("投射物.*技能等级", "plus_proj_lv"), ("召唤.*技能等级", "plus_minion_lv"),
-    ("攻击.*元素伤害", "inc_ele_atk"), ("近战伤害", "inc_melee"), ("法术伤害", "inc_spell"),
+    ("攻击.*元素伤害", "inc_ele_atk"), ("攻击伤害提高", "inc_attack"), ("近战伤害", "inc_melee"), ("法术伤害", "inc_spell"),
     ("附加.*火焰伤害", "flat_fire"), ("附加.*冰霜伤害", "flat_cold"),
     ("附加.*闪电伤害", "flat_light"), ("附加.*物理伤害", "flat_phys"),
     ("火焰伤害", "inc_fire"), ("冰霜伤害", "inc_cold"), ("闪电伤害", "inc_light"),
@@ -1443,6 +1445,15 @@ def _relax_rare_payload_once(payload, profile=None, *, step=1, templates=None):
     """Only loosen positive numeric preferences, preserving named items and hard filters."""
     copy = json.loads(json.dumps(payload))
     groups = copy.get("query", {}).get("stats") or []
+    if len(groups) == 1 and groups[0].get("type") == "count" and (profile or {}).get("goal_scoring_version") == 3:
+        group = groups[0]
+        if group.get("value", {}).get("min", 1) > 1:
+            group["value"]["min"] = 1
+        else:
+            for f in group["filters"]:
+                if (f.get("value") or {}).get("min", 0) > 1:
+                    f["value"]["min"] = max(1, int(f["value"]["min"] * 0.65))
+        return copy
     if not groups or groups[0].get("type", "and") != "and":
         return None
     filters = groups[0].get("filters") or []
@@ -1689,7 +1700,8 @@ def _score_worn_item(
         }
     mods = list(worn.get("mods") or [])
     st = sl._parse_mods_res_and_attrs(mods)
-    res_sum = st["fire"] + st["cold"] + st["light"] + st["chaos"] * 1.5
+    useful = priorities.useful_res(st, offense_profile or {})
+    res_sum = useful["fire"] + useful["cold"] + useful["light"] + useful["chaos"] * 1.5
     life_val = 0.0
     ms_val = 0.0
     for m in mods:
@@ -3610,7 +3622,7 @@ def run_optimize_budget_purchase(
     req_mods = sl._extract_attr_req_modifiers(my_char, include_target_pob=True)
     req_mods = dict(req_mods or {})
     req_mods["_bonded_mods_active"] = bool(my_char.get("bonded_mods_active"))
-    # 调用「⚖️ BD 权重拆解专家」获取或生成当前 BD 专属 45 维打分权重蓝图（按 PoB 指纹自动缓存，换 BD 自动重算！）
+    # 调用「⚖️ BD 权重拆解专家」获取或生成当前 BD 专属 多维打分权重蓝图（按 PoB 指纹自动缓存，换 BD 自动重算！）
     weight_profile = wa.get_or_build_weight_profile(
         build_name=build_name,
         target_items=target_items,
@@ -3656,6 +3668,8 @@ def run_optimize_budget_purchase(
     rem_res_gaps = dict(res_gaps_now)
 
     if interactive:
+        providers = priorities.providers(db)
+        templates = {v: k for k, v in smap.items()}
         original_targets = {panel.slot_of(t) for t in work_items if t.get("name") != panel.slot_of(t)}
         for slot, role in functions.items():
             if not any(panel.slot_of(item) == slot for item in work_items):
@@ -3663,6 +3677,14 @@ def run_optimize_budget_purchase(
                                        rarity="rare", is_weapon_swap=True, mods=[]))
         original_targets.update(functions)
         work_items = panel.restrict(work_items, my_char, selected)
+        if not offense_profile.get("user_customized"):
+            caps = {k: max(75, floors.get(k, 0)) for k in ("fire", "cold", "light", "chaos")}
+            current = dict(cur_res, **panel.read("scope").get("uncapped", {}))
+            for key in caps:
+                removable = sum(max(0, sl._parse_mods_res_and_attrs((my_slots.get(panel.slot_of(t)) or {}).get("mods", []))[key])
+                                for t in work_items if panel.slot_of(t) not in ws.SWAPS)
+                caps[key] = max(0, caps[key] - current.get(key, 0) + removable)
+            offense_profile["res_caps"] = caps
         target_xml = panel.ROOT / "last_pob_debug.xml"
         xml = target_xml.read_text(encoding="utf8") if target_xml.exists() else ""
         if any(k != "珠宝" and not any(panel.slot_of(t) == k for t in work_items) for k in required):
@@ -3684,9 +3706,10 @@ def run_optimize_budget_purchase(
     for entry in work_items:
         pool = []
         # Internal role data is derived from a validated expert request or the bound PoB source.
-        if "swap_role" in entry:
+        if "swap_role" in entry or "requested_role" in entry:
             entry = dict(entry)
-            entry.pop("swap_role")
+            entry.pop("swap_role", None)
+            entry.pop("requested_role", None)
         slot = str(entry.get("slot") or "")
         _, _, wg_slot = sl._resolve_slot_info(slot)
         is_jewel_entry = ("珠宝" in slot) or ("jewel" in slot.lower())
@@ -3746,6 +3769,8 @@ def run_optimize_budget_purchase(
         payload, resolved_name, matched_labels = sl._build_trade2_query(
             entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap
         )
+        if interactive and part not in ws.SWAPS and str(entry.get("rarity") or "rare").lower() == "rare":
+            payload = priorities.direct(payload, part, offense_profile, providers, _FILTER_STATS, templates)
         # 检查是否身上已经穿了同名暗金
         already_owned = bool(
             worn and str(entry.get("rarity") or "").lower() == "unique"
@@ -4859,7 +4884,7 @@ def install_into_p2f() -> None:
             """
             严格三阶段串行接力流水线：
               阶段 1（并发）：机制 + 技能 + 装备 + 天赋树 4 位领域专家深度查库拆解；
-              阶段 2（串行）：⚖️ BD 权重拆解专家直接接收阶段 1 刚出炉的 4 份专家实查报告，重构并落盘 45 维打分权重蓝图；
+              阶段 2（串行）：⚖️ BD 权重拆解专家直接接收阶段 1 刚出炉的 4 份专家实查报告，重构并落盘 多维打分权重蓝图；
               阶段 3（串行）：🛒 采购与预算优化专家拿着阶段 2 刚落盘的最新权重蓝图 + 阶段 1 结论，执行国服实盘比价与 MCKP 预算求解；
               阶段 4（汇总）：主控构筑师合并 6 位专家报告输出最终答复。
             """
@@ -4920,7 +4945,7 @@ def install_into_p2f() -> None:
                 prior_bd_report=fresh_stage1_report,
             )
 
-            # --- 阶段 2：⚖️ BD 权重拆解专家（基于阶段 1 刚出炉的 4 份实查结论重构 45 维权重蓝图）---
+            # --- 阶段 2：⚖️ BD 权重拆解专家（基于阶段 1 刚出炉的 4 份实查结论重构 多维权重蓝图）---
             if on_progress:
                 on_progress("阶段 2/3：⚖️ BD 权重拆解专家正在基于 4 专家实查结论重构打分权重蓝图…")
             frame_token = character_data.ACTIVE.set(character_frame)
@@ -4936,7 +4961,7 @@ def install_into_p2f() -> None:
             weight_res = {
                 "expert": "weight_architect",
                 "label": multi_agent.EXPERT_META.get("weight_architect", {}).get("label", "⚖️ BD 权重拆解专家"),
-                "task": "基于前 4 专家实查报告重构当前 BD 45 维装备打分权重蓝图",
+                "task": "基于前 4 专家实查报告重构当前 BD 多维装备打分权重蓝图",
                 "reply": weight_md,
                 "tool_trace": [{
                     "name": wa.WEIGHT_BUILD_TOOL_NAME,
@@ -4962,7 +4987,7 @@ def install_into_p2f() -> None:
             mech_brief = str((s1_results_map.get("mechanism") or {}).get("reply") or "")[:600]
             proc_prompt = (
                 f"原问题：{latest_q}\n\n"
-                f"【上游已完成接力：阶段 1 前 4 专家已核实完机制与装备，阶段 2 ⚖️权重拆解专家已生成最新 45 维打分权重蓝图并落盘】\n"
+                f"【上游已完成接力：阶段 1 前 4 专家已核实完机制与装备，阶段 2 ⚖️权重拆解专家已生成最新 多维打分权重蓝图并落盘】\n"
                 f"{weight_md}\n\n"
                 f"【阶段 1 机制与装备核心事实摘录】\n{mech_brief}\n{gear_brief}\n\n"
                 f"请你立刻调用 `optimize_budget_purchase`（严格遵守用户预算与排除条件，工具会自动加载阶段 2 刚落盘的最新权重蓝图），"

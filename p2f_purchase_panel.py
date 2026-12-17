@@ -324,9 +324,11 @@ def prepare_swap_roles(s, retry, failed):
         if b["slot"] not in ws.SWAPS or b["lock"] is not None:
             continue
         entry = b["entry"]
-        role = entry.get("swap_role") or roles.infer(entry, s.get("xml"))
+        role = entry.get("requested_role") or entry.get("swap_role") or roles.infer(entry, s.get("xml"))
         if not role:
             continue
+        entry["requested_role"] = role
+        role = roles.effective(role, s)
         entry["swap_role"] = role
         if b.get("searched_role") == role and not retry and failed != i:
             continue
@@ -644,7 +646,38 @@ def add_bonus(s, p):
 
 
 @getattr(pob_engine, "warm_search", lambda fn: fn)
+def upgrade_priorities(s):
+    # Re-evaluate old orders only on a requested replan, using their original XML and locks.
+    profile = s["profile"]
+    if profile.get("goal_scoring_version") != 2 or profile.get("user_customized") or not s.get("xml"):
+        return
+    evidence = pe.priorities.measure(s["xml"])
+    if not evidence:
+        return
+    profile["stat_weights"].setdefault("inc_attack", 0)
+    pe.priorities.calibrate(profile, evidence)
+    profile["goal_scoring_version"] = 3
+    pool = pe.priorities.providers(getattr(sys.modules.get("web_ui"), "DB", None))
+    templates = {v: k for k, v in sl._load_cn_stats_map().items()}
+    for b in s["bundles"]:
+        entry = b["entry"]
+        if (b["lock"] is not None or not b.get("query") or b["slot"] in ws.SWAPS
+                or entry.get("weapon") or str(entry.get("rarity", "")).lower() != "rare"):
+            continue
+        b["query"] = pe.priorities.direct(b["query"], b["slot"], profile, pool, pe._FILTER_STATS, templates)
+        ratio = profile.get("slot_offense_ratio", {}).get(pe._slot_ratio_key(b["slot"], entry), 0.5)
+        for option in b["options"].values():
+            if not option.get("mods"):
+                continue
+            new_score = pe._parse_offense_mods(option["mods"], profile)[0]
+            delta = new_score - option.get("offense_score", new_score)
+            option["offense_score"] = new_score
+            option["quality"] = max(0, option["quality"] + ratio * delta)
+
+
 def replan(s, failed=None, retry=False):
+    if retry:
+        upgrade_priorities(s)
     refresh_legacy_ratings(s)
     if "required_slots" not in s and "scope" in s:
         # Older orders promoted every suggested listing to mandatory, even before purchase.
@@ -1165,6 +1198,10 @@ def view(s):
         "goals": goals.GOALS,
         "weaponTypes": list(weapons.CATEGORIES),
         "floorLabels": needs.LABELS,
+        "weights": [{"name": pe.wa._STAT_CN.get(k, k), "weight": w,
+                     "gain": s["profile"].get("marginal", {}).get("gains", {}).get(k)}
+                    for k, w in sorted(s.get("profile", {}).get("stat_weights", {}).items(), key=lambda kv: -kv[1])],
+        "weightSkill": s.get("profile", {}).get("marginal", {}).get("skill"),
         "nextPreferences": read("scope").get("preferences", []),
         "preferences": prefs.progress(s, s.get("proposal") or s.get("current")),
         "nextFloors": read("scope").get("floors", {}),

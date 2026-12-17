@@ -136,6 +136,9 @@
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
        (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('goal','重算剩余')+'</div>':'')+'</div>';
      if(!s.finalTree&&!s.treeStatus)html+=prefEditor(s.preferences)+floorEditor(s.floors);
+     if(s.weights?.length)html+=details('BD 词条权重', (s.weightSkill?'<small>目标 PoB · '+esc(s.weightSkill)+' · 每次只增加一条样例词缀，实际换装收益以整套复算为准</small>':'')+
+       s.weights.map(r=>'<div class="pr"><span>'+esc(r.name)+'</span><b>'+esc(r.weight)+'×</b>'+
+         (r.gain?'<small title="'+esc(r.gain.sample)+'">DPS '+esc(r.gain.dps)+'% · EHP '+esc(r.gain.ehp)+'%</small>':'')+'</div>').join(''));
      if(s.goal==='cost'||s.goal==='value')html+='<small>'+(s.goal==='cost'?'优先降低达标总价，允许保留现穿':'按新增评分与新增花费（加 1 E）之比优化')+' · 仅比较已取得候选，不追加可选涂油和额外镶嵌</small>';
      if(s.checks?.length&&(!s.blocked||s.pending))html+='<div class="pa">'+s.checks.map(c=>'<small>'+esc(c.label)+' '+esc(c.value)+' / '+esc(c.target)+' · '+esc(c.source)+'</small>').join('')+'</div>';
      if(s.goal==='offense'||s.goal==='defense')html+='<small>'+ (s.goal==='offense'?'优先提高输出，保护现穿 EHP':'优先提高生存，保护现穿 DPS')+' · 按第一武器组估算</small>';
