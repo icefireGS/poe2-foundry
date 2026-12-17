@@ -655,13 +655,14 @@ def _synthesize_via_llm(
     user_preference: str = "",
     prior_bd_report: str = "",
     prior_bd_source: str = "",
+    pool_data=None,
 ) -> dict[str, Any] | None:
     """调用 P2F 已配置的 LLM 担任「⚖️ BD 权重拆解专家」，直接继承前 4 专家 BD 拆解报告 + PoB 档案输出定制 JSON 权重蓝图。"""
     base_url, api_key, model = _get_llm_credentials()
     if not (base_url and api_key and model):
         return None
 
-    # 压缩 PoB 上下文到 ~1200 字以内，保证 <4s 极速返回
+    # Keep the character summary separate from the complete category tables.
     ov = (pob_data or {}).get("overview") or {}
     st = (pob_data or {}).get("stats") or {}
     pt = (pob_data or {}).get("passive_tree") or {}
@@ -724,13 +725,23 @@ def _synthesize_via_llm(
         "请基于以下【前 4 位专家已核实的 BD 拆解报告】与【PoB 构筑档案】，为这套 PoE2 1.0 构筑拆解装备采购打分权重 JSON（严禁违背前 4 专家已核实的避坑结论与机制乘区）：\n",
         "### PoB 构筑摘要\n" + json.dumps(brief, ensure_ascii=False),
     ]
+    if pool_data:
+        import p2f_affix_pools as pools
+        sys_prompt += (
+            "\n先逐类阅读下列完整物品词缀池，再分配权重。相同名称在不同装备上可有不同价值，"
+            "考虑前后缀竞争、可达数值、实际技能和替代部位。未出现在目标装备上的有效词条也要考虑。"
+            "额外输出 pool_weights，格式为 {物品类别:{本类别词条编号:0到2.5的权重}}。"
+            "每类列出值得查价和应排除的词条，其余沿用规则。不要将条件收益按满覆盖计算。")
+        user_prompt_parts.append("\n### 查价部位和基底分类\n" + json.dumps(pool_data["slots"], ensure_ascii=False))
+        user_prompt_parts.append("\n### 各类完整词缀池（同类同源同词缀合并档位，展示最高档，孔位增幅器另算）\n"
+                                 + json.dumps(pools.prompt(pool_data), ensure_ascii=False))
     if prior_bd_report:
         user_prompt_parts.append(f"\n\n### 前 4 专家 BD 深度拆解报告（来源：{prior_bd_source}）\n{prior_bd_report}")
 
     payload = {
         "model": model,
         "temperature": 0.1,
-        "max_tokens": 1200,
+        "max_tokens": 3200 if pool_data else 1200,
         "messages": [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": "\n".join(user_prompt_parts)},
@@ -773,7 +784,9 @@ def _synthesize_via_llm(
         if not isinstance(parsed, dict) or not isinstance(parsed.get("stat_weights"), dict):
             return None
         parsed["source"] = f"llm_weight_architect ({model})"
-        return _sanitize_profile(parsed, fallback)
+        result = _sanitize_profile(parsed, fallback)
+        result["_pool_weights"] = parsed.get("pool_weights")
+        return result
     except Exception:
         return None
 
@@ -784,6 +797,7 @@ def get_or_build_weight_profile(
     force_rebuild: bool = False,
     allow_llm: bool = True,
     user_preference: str = "",
+    pool_data=None,
 ) -> dict[str, Any]:
     """
     获取当前 BD 的动态权重蓝图：
@@ -794,7 +808,11 @@ def get_or_build_weight_profile(
     pob_data, pob_fp = _read_pob_snapshot()
     prior_report, prior_src = _load_prior_bd_analysis_report(max_chars=3200)
     rep_fp = hashlib.sha1(prior_report[:600].encode("utf-8", errors="ignore")).hexdigest()[:8] if prior_report else ""
-    fp = _compute_fingerprint(build_name, target_items or [], f"{pob_fp}:{rep_fp}", user_pref=user_preference)
+    import p2f_affix_pools as pools
+    if pool_data is None:
+        pool_data = pools.collect(target_items or [])
+    digest = pool_data.get("digest", "")
+    fp = _compute_fingerprint(build_name, target_items or [], f"{pob_fp}:{rep_fp}:{digest}", user_pref=user_preference)
 
     with _PROFILE_LOCK:
         if not force_rebuild and WEIGHT_PROFILE_PATH.exists():
@@ -802,6 +820,9 @@ def get_or_build_weight_profile(
                 cached = json.loads(WEIGHT_PROFILE_PATH.read_text(encoding="utf-8"))
                 if isinstance(cached, dict) and isinstance(cached.get("stat_weights"), dict):
                     if cached.get("fingerprint") == fp or (cached.get("pob_fingerprint") == pob_fp and pob_fp and cached.get("user_customized") and not user_preference):
+                        if cached.get("user_customized"):
+                            cached.pop("affix_pools", None)
+                            pools.assign(cached, pool_data)
                         return cached
             except Exception:
                 pass
@@ -833,11 +854,12 @@ def get_or_build_weight_profile(
                 build_name, target_items or [], pob_data, fallback,
                 user_preference=user_preference,
                 prior_bd_report=prior_report,
-                prior_bd_source=prior_src,
+                prior_bd_source=prior_src, pool_data=pool_data,
             )
         if not prof:
             prof = fallback
         priorities.calibrate(prof, evidence)
+        pools.assign(prof, pool_data, prof.pop("_pool_weights", None))
         prof["fingerprint"] = fp
         prof["pob_fingerprint"] = pob_fp
         prof["inherited_bd_report"] = bool(prior_report)
@@ -858,7 +880,9 @@ def update_weight_profile(
     note: str = "",
 ) -> dict[str, Any]:
     """根据用户明确指令微调并持久化当前 BD 权重蓝图。"""
-    cur = get_or_build_weight_profile(allow_llm=False)
+    import p2f_affix_pools as pools
+    pool_name, items, data = pools.latest()
+    cur = get_or_build_weight_profile(build_name=pool_name, target_items=items, pool_data=data, allow_llm=False)
     sw = dict(cur.get("stat_weights") or DEFAULT_STAT_WEIGHTS)
     changed: list[str] = []
     for k, v in (stat_overrides or {}).items():
@@ -891,6 +915,10 @@ def update_weight_profile(
     cur["slot_offense_ratio"] = sr
     cur["hard_floors"] = hf
     cur["user_customized"] = True
+    for pool in (cur.get("affix_pools") or {}).get("categories", {}).values():
+        for row in pool["stats"].values():
+            if row["key"] in (stat_overrides or {}) and row["key"] in sw:
+                row["weight"] = sw[row["key"]]
     cur["source"] = f"{cur.get('source', 'rule_engine')} + 用户微调"
     if note:
         cur["rationale"] = f"{cur.get('rationale', '')}｜用户微调：{note}".strip("｜")
@@ -941,6 +969,10 @@ def format_weight_profile_markdown(prof: dict[str, Any]) -> str:
         lines.append(f"- **目标 PoB 单词条实算 · {measured['skill']}**（样例增益不可直接相加）")
         for key, row in rows[:8]:
             lines.append(f"  - {_STAT_CN.get(key,key)} · {row['sample']} · DPS {row['dps']:+g}% / EHP {row['ehp']:+g}%")
+    for cat, pool in (prof.get("affix_pools") or {}).get("categories", {}).items():
+        active = sorted((r for r in pool["stats"].values() if r["weight"]), key=lambda r: -r["weight"])
+        lines.append(f"- **{cat}**（读取 {pool['count']} 类） " + "、".join(
+            f"{r['text']} {r['weight']}×" for r in active[:5]))
     if zero_stats:
         lines.append(f"- **已屏蔽/置零词缀（0× 防花冤枉钱）**：" + "、".join(f"`{x}`" for x in zero_stats[:10]))
     if prof.get("anti_mods"):
@@ -1031,15 +1063,18 @@ def install_into_p2f() -> None:
         def wrapped_dispatch_wa(db: Any, name: str, args: dict) -> str:
             a = args or {}
             if name == WEIGHT_BUILD_TOOL_NAME:
+                import p2f_affix_pools as pools
+                pool_name, targets, data = pools.latest(db)
                 prof = get_or_build_weight_profile(
-                    build_name=str(a.get("build_name") or ""),
+                    target_items=targets, pool_data=data,
+                    build_name=str(a.get("build_name") or pool_name),
                     force_rebuild=bool(a.get("force_rebuild", False)),
                     allow_llm=True,
                     user_preference=str(a.get("user_preference") or ""),
                 )
                 return json.dumps({
                     "ok": True,
-                    "profile": prof,
+                    "profile": {k: v for k, v in prof.items() if k != "affix_pools"},
                     "markdown": format_weight_profile_markdown(prof),
                 }, ensure_ascii=False)
             if name == WEIGHT_UPDATE_TOOL_NAME:

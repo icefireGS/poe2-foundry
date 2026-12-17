@@ -265,6 +265,16 @@ def refill_query(s, b):
     return dict(query, query=q)
 
 
+def replace_market(s, b):
+    """Replace a successful search snapshot once. Keep paid, worn and stash candidates."""
+    status = s.get("_refresh")
+    if status is None or b["lock"] is not None or status.get(b["slot"]) == "ok":
+        return
+    status[b["slot"]] = "ok"
+    b["options"] = {k: o for k, o in b["options"].items()
+                    if not k or k in s["paid"] or o.get("owned_location")}
+
+
 def refill(s, indices, payload=None):
     """Only query requested slots. Credentials stay in the vault config."""
     config = sl._load_vault_config().get("poe_cn") or {}
@@ -293,11 +303,14 @@ def refill(s, indices, payload=None):
             )
             if not meta["complete"]:
                 s["notice"] += "武器查询未完成，仅按已有候选计算。"
+            elif payload is None:
+                replace_market(s, b)
             for opt in pool:
                 add_option(s, b, opt, idx)
             continue
         result = pe._fetch_and_pareto_prune(
-            payload or refill_query(s, b),
+            payload or (b["query"] if "_refresh" in s and b["entry"].get("rarity") == "rare"
+                        else refill_query(s, b)),
             b["entry"],
             str(config.get("base_url") or "https://poe.game.qq.com").rstrip("/"),
             s["league"],
@@ -310,13 +323,16 @@ def refill(s, indices, payload=None):
             budget_ex=None if s["budget"] is None else (s["budget"] - spent(s)) / 10,
             retry_budget=retry_budget,
             # An infeasible bundle needs new candidates, not a repeat of page one.
-            unavailable=set(s["excluded"]) | set(s["paid"]) | set(b["options"]),
+            unavailable=set(s["excluded"]) | set(s["paid"]) | (
+                set() if "_refresh" in s and payload is None else set(b["options"])),
         )
         b["search_rounds"] = max(b.get("search_rounds", 1), result.get("rounds", 1))
         if result.get("total") is None or "预估" in result.get("price_source", ""):
             s["notice"] = "部分市集查询未成功，仅按已取得的挂单计算。"
             if payload is not None:
                 return False
+        elif payload is None or b["entry"].get("swap_role"):
+            replace_market(s, b)
         for opt in result.get("listings") or []:
             add_option(s, b, opt, idx)
             key = opt.get("listing_id")
@@ -679,6 +695,25 @@ def upgrade_priorities(s):
             option["quality"] = max(0, option["quality"] + ratio * delta)
 
 
+def refresh_pool_queries(s):
+    # Old orders have a saved BD profile but no per-class catalogue. Do not rerun chat.
+    profile = s["profile"]
+    if not profile.get("stat_weights"):
+        return
+    if not profile.get("affix_pools"):
+        entries = [dict(b["entry"], slot=b["slot"]) for b in s["bundles"] if b["lock"] is None]
+        data = pe.affix_pools.collect(entries, getattr(sys.modules.get("web_ui"), "DB", None))
+        pe.affix_pools.assign(profile, data)
+    for b in s["bundles"]:
+        entry = b["entry"]
+        if (b["lock"] is not None or not b.get("query") or b["slot"] in ws.SWAPS
+                or entry.get("weapon") or str(entry.get("rarity", "")).lower() != "rare"):
+            continue
+        local = pe.affix_pools.for_item(profile, entry, b["slot"])
+        if local.get("item_stats"):
+            b["query"] = pe.priorities.direct(b["query"], b["slot"], local, {}, (), {})
+
+
 def rate_random_uniques(s):
     """Measure actual rolls against the same worn item, including old cached listings."""
     candidates = []
@@ -731,7 +766,7 @@ def rate_random_uniques(s):
                      defense_score=max(0, keep.get("defense_score", 0) + 4*e))
 
 
-def replan(s, failed=None, retry=False):
+def replan(s, failed=None, retry=False, refresh=False):
     if retry:
         upgrade_priorities(s)
     refresh_legacy_ratings(s)
@@ -757,7 +792,25 @@ def replan(s, failed=None, retry=False):
         if reserved > 0:
             s.setdefault("floors", {})
             s["floors"]["spirit"] = max(s["floors"].get("spirit", 0), reserved)
+    if refresh:
+        refresh_pool_queries(s)
+        s["_refresh"] = {b["slot"]: "cached" for b in s["bundles"] if b["lock"] is None}
     prepare_swap_roles(s, retry, failed)
+    if refresh:
+        refill(s, [i for i, b in enumerate(s["bundles"])
+                   if b["lock"] is None and not b["entry"].get("swap_role")])
+        status = s.pop("_refresh")
+        cached = [slot for slot, state in status.items() if state != "ok"]
+        empty = [b["slot"] for b in s["bundles"] if status.get(b["slot"]) == "ok"
+                 and not any(k and k not in s["paid"] and k not in s["excluded"] and not o.get("owned_location")
+                             for k, o in b["options"].items())]
+        s["last_refresh"] = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), cached=cached, empty=empty,
+                                 count=len(status)-len(cached), total=len(status))
+        if status and len(cached) != len(status):
+            # Never display or accept an old unpurchased row after its quote changed.
+            s["current"] = None
+        if status and not cached and s.get("allow_anoint", True):
+            s.pop("oil_market", None)
     if s.get("preferences") and (retry or s.get("searched_preferences") != s["preferences"]):
         expand_preferences(s)
         s["searched_preferences"] = s["preferences"]
@@ -796,7 +849,7 @@ def replan(s, failed=None, retry=False):
         except (ValueError, KeyError, OSError, TypeError, RuntimeError, ET.ParseError) as exc:
             print(f"[采购] 确定性加工跳过 {exc}", flush=True)
             local["notice"] += "加工报价或实算不可用，已跳过。"
-    _plan_order(local, failed, retry)
+    _plan_order(local, failed, retry and not refresh, refreshed=refresh)
     local.pop("_finishes", None)
     local.pop("_augments", None)
     s.update(local)
@@ -901,7 +954,7 @@ def verified_plan(s, p):
     return plan
 
 
-def _plan_order(s, failed, retry):
+def _plan_order(s, failed, retry, refreshed=False):
     retried = set()
     if retry:
         retried.update(
@@ -924,7 +977,7 @@ def _plan_order(s, failed, retry):
         p = solve(s)
     if not p:
         eligible = [i for i, b in enumerate(s["bundles"]) if b["lock"] is None]
-        remaining = [i for i in eligible if i not in retried]
+        remaining = [] if refreshed else [i for i in eligible if i not in retried]
         if remaining:
             refill(s, remaining)
             rate_random_uniques(s)
@@ -1316,6 +1369,7 @@ def view(s):
                      "gain": s["profile"].get("marginal", {}).get("gains", {}).get(k)}
                     for k, w in sorted(s.get("profile", {}).get("stat_weights", {}).items(), key=lambda kv: -kv[1])],
         "weightSkill": s.get("profile", {}).get("marginal", {}).get("skill"),
+        "weightPools": s.get("profile", {}).get("affix_pools"),
         "nextPreferences": read("scope").get("preferences", []),
         "preferences": prefs.progress(s, s.get("proposal") or s.get("current")),
         "nextFloors": read("scope").get("floors", {}),
@@ -1345,6 +1399,7 @@ def view(s):
         budget=s["budget"],
         spent=spent(s),
         notice=s["notice"],
+        lastRefresh=s.get("last_refresh"),
         pending=bool(s["proposal"]),
         blocked=s["blocked"],
         rows=[],
@@ -1604,11 +1659,17 @@ def action(body):
                 s["floors"] = needs.validate(body["floors"])
             replan(s)
         elif cmd == "replan":
+            if "goal" in body:
+                set_goal(s, body["goal"])
+            if "preferences" in body:
+                s["preferences"] = prefs.validate(body["preferences"], SCOPE_SLOTS)
+            if "floors" in body:
+                s["floors"] = needs.validate(body["floors"])
             if s.get("league") and s.get("allow_owned", True):
                 import p2f_owned
 
                 p2f_owned.include(s, sl._load_requirements_index())
-            replan(s, retry=True)
+            replan(s, retry=True, refresh=True)
         elif cmd == "increase" and s["budget"] is not None:
             s["budget"] += money(body)
             replan(s, retry=any(b["lock"] is None and b["entry"].get("weapon") for b in s["bundles"]))

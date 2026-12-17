@@ -160,7 +160,8 @@ def direct(payload, slot, profile, pool, patterns, templates):
     """Use the target as evidence, not as a mandatory intersection of its first rolls."""
     weights = profile.get("stat_weights") or {}
     q = payload["query"]
-    if not weights or q.get("name") or q.get("term"):
+    stats = profile.get("item_stats")
+    if not weights or q.get("name") or (q.get("term") and not stats):
         return payload
     slot = "珠宝" if "珠宝" in slot or "jewel" in slot.lower() else "戒指" if slot in ("左戒", "右戒") else slot
     options = pool.get(slot, {})
@@ -173,6 +174,32 @@ def direct(payload, slot, profile, pool, patterns, templates):
         if goal in ("offense", "defense") and key not in ("boots_ms", "spirit"):
             weight *= 1.25 if (key in defensive) == (goal == "defense") else 0.85
         return weight
+
+    if stats:
+        # These are base-class IDs, not the union of all jewels or armour variants.
+        for sid, row in stats.items():
+            key = row["key"]
+            weight = row["weight"]
+            if key and weights.get(key):
+                weight *= priority(key) / weights[key]
+            if weight < 0.5 or (key == "boots_ms" and slot != "鞋子"):
+                continue
+            if key in ("resists", "chaos_res") and any(
+                label in row["text"] and profile.get("res_caps", {}).get(code) == 0
+                for label, code in (("火焰", "fire"), ("冰霜", "cold"), ("闪电", "light"), ("混沌", "chaos"))
+            ):
+                continue
+            f = dict(id=sid)
+            if key and row["roll"] >= 1:
+                f["value"] = {"min": max(1, int(row["roll"] * 0.45))}
+            ranked[sid] = (weight, f)
+        filters = [f for _, f in sorted(ranked.values(), key=lambda pair: -pair[0])[:5]]
+        groups = [dict(type="count", value={"min": 2 if len(filters) >= 4 else 1}, filters=filters)]
+        query = dict(q, stats=groups if filters else [])
+        if profile.get("pool_jewel_type") and not query.get("type"):
+            query.pop("term", None)
+            query["type"] = profile["pool_jewel_type"]
+        return dict(payload, query=query)
 
     for group in q.get("stats", []):
         for f in group.get("filters", []):

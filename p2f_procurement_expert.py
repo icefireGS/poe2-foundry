@@ -11,6 +11,7 @@ P2F 第 5 位专职专家：🛒 采购与预算优化专家 + 帕累托实盘�
 """
 from __future__ import annotations
 import p2f_purchase_evidence as evidence
+import p2f_affix_pools as affix_pools
 import p2f_weapon_sets as ws
 import p2f_purchase_goals as goals
 import p2f_weapon_market as weapons
@@ -1082,6 +1083,8 @@ def _score_live_listing(
 
     bonded_active = bool((req_mods or {}).get("_bonded_mods_active"))
     mod_texts, roll_pcts, mod_metas = _extract_mod_texts_and_rolls(item, bonded_active=bonded_active)
+    prof = affix_pools.for_item(prof, dict(entry, base_type=item.get("baseType") or entry.get("base_type")),
+                                mods=mod_texts, ids=[m.get("stat_id") for m in mod_metas])
     dps, sk_lv = _extract_weapon_dps_and_skill_lv(item)
     def_props = _extract_defensive_properties(item)
     charm_slots = _parse_charm_slots(mod_texts, item) if is_belt else 0
@@ -1298,6 +1301,8 @@ def _score_live_listing(
         elif socketed_names:
             highlights.append(f"已插:{'/'.join(socketed_names[:2])}")
 
+    if rarity_want != "unique" or random_roll:
+        quality += affix_pools.bonus(prof, mod_texts, [m.get("stat_id") for m in mod_metas])
     quality = round(max(10.0, min(99.0, quality)), 1)
     wearable_lvl_ok = (char_lvl <= 0) or (int(live_reqs.get("req_level") or 0) <= char_lvl)
     # 常规打孔免费。瓦出的额外孔只认挂单实物，其溢价已含在挂单价内。
@@ -1511,6 +1516,7 @@ def _fetch_and_pareto_prune(
     worn_score=None,
 ) -> dict[str, Any]:
     """One exact query and up to two bounded retries, retaining every valid market candidate."""
+    offense_profile = affix_pools.for_item(offense_profile or {}, entry)
     current = payload
     pooled = {}
     for step in range(3):
@@ -1728,6 +1734,8 @@ def _score_worn_item(
     charm_slots = _parse_charm_slots(mods) if is_belt else 0
     total_charm_slots = _total_charm_slots(charm_slots) if is_belt else 0
     prof = offense_profile or {"primary_elem": "any", "is_attack": True, "uses_crit": False}
+    prof = affix_pools.for_item(prof, dict(slot=slot_label, base_type=worn.get("base_type")),
+                                mods=mods, ids=worn.get("mod_ids"))
     off_s, _ = _parse_offense_mods(mods, prof)
     ms_pts = _boots_ms_utility(ms_val) if is_boots else 0.0
     belt_pts = (24.0 if charm_slots >= 3 else (12.0 if charm_slots == 2 else 0.0)) if is_belt else 0.0
@@ -1742,7 +1750,7 @@ def _score_worn_item(
         "name": str(worn.get("name") or "现穿装备"),
         "price_ex": 0.0,
         "price_display": "0 E",
-        "quality": round(q, 1),
+        "quality": round(q + affix_pools.bonus(prof, mods, worn.get("mod_ids")), 1),
         "offense_score": off_s,
         "defense_score": def_s,
         "ms_val": ms_val,
@@ -1884,6 +1892,7 @@ def _make_transitional_rare_option(
 
     mods = mods_tier1
     st = sl._parse_mods_res_and_attrs(mods)
+    prof = affix_pools.for_item(prof, entry)
     off_s, _ = _parse_offense_mods(mods, prof)
     def_s = round(min(70.0, 20.0 + (st["fire"] + st["cold"] + st["light"]) * 0.35), 1)
     est_p = 25.0 if sg != "boots" else 35.0
@@ -3633,8 +3642,14 @@ def run_optimize_budget_purchase(
     req_mods = dict(req_mods or {})
     req_mods["_bonded_mods_active"] = bool(my_char.get("bonded_mods_active"))
     # 调用「⚖️ BD 权重拆解专家」获取或生成当前 BD 专属 多维打分权重蓝图（按 PoB 指纹自动缓存，换 BD 自动重算！）
+    pool_items = panel.restrict(target_items, my_char, selected) if interactive else target_items
+    if interactive:
+        pool_items = [dict(e, slot=panel.slot_of(e)) for e in pool_items
+                      if focus is None or panel.slot_of(e) in focus or panel.slot_of(e) in required
+                      or (panel.jewel_slot(panel.slot_of(e)) and "珠宝" in focus)]
     weight_profile = wa.get_or_build_weight_profile(
         build_name=build_name,
+        pool_data=affix_pools.collect(pool_items, db),
         target_items=target_items,
         allow_llm=True,
     )
@@ -3715,6 +3730,7 @@ def run_optimize_budget_purchase(
 
     for entry in work_items:
         pool = []
+        local_profile = affix_pools.for_item(offense_profile, entry, panel.slot_of(entry) if interactive else None)
         # Internal role data is derived from a validated expert request or the bound PoB source.
         if "swap_role" in entry or "requested_role" in entry:
             entry = dict(entry)
@@ -3779,8 +3795,10 @@ def run_optimize_budget_purchase(
         payload, resolved_name, matched_labels = sl._build_trade2_query(
             entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap
         )
-        if interactive and part not in ws.SWAPS and str(entry.get("rarity") or "rare").lower() == "rare":
-            payload = priorities.direct(payload, part, offense_profile, providers, _FILTER_STATS, templates)
+        if (str(entry.get("rarity") or "rare").lower() == "rare"
+                and (part not in ws.SWAPS if interactive else local_profile.get("item_stats"))):
+            payload = priorities.direct(payload, part if interactive else slot, local_profile,
+                                        providers if interactive else {}, _FILTER_STATS, templates if interactive else {})
         # 检查是否身上已经穿了同名暗金
         already_owned = bool(
             worn and str(entry.get("rarity") or "").lower() == "unique"
@@ -3934,7 +3952,7 @@ def run_optimize_budget_purchase(
             ):
                 best_t = min((int(o["best_core_tier"]) for o in new_opts if o.get("best_core_tier")), default=99)
                 orig_stats = (((payload.get("query") or {}).get("stats") or [{}])[0].get("filters") or [])
-                sw_hi, _ = _get_blueprint_weights(offense_profile)
+                sw_hi, _ = _get_blueprint_weights(local_profile)
                 # 找到本 BD 最核心的进攻词缀（如火焰点伤/冰霜点伤/闪电点伤/物理点伤）用于高 T 补采
                 _FLAT_CN_TPL = [
                     ("flat_fire", "攻击附加 # 到 # 基础火焰伤害", 20.0),
@@ -4004,7 +4022,7 @@ def run_optimize_budget_purchase(
                 and not is_jewel_entry
                 and budget_ex >= 40.0
             ):
-                sw_cb, _ = _get_blueprint_weights(offense_profile)
+                sw_cb, _ = _get_blueprint_weights(local_profile)
                 sl_l = slot.lower()
                 item_blob_l = f"{slot} {entry.get('name', '')} {entry.get('base_type', '')}".lower()
                 is_ring_cb = ("戒" in slot) or ("ring" in sl_l)
@@ -4037,7 +4055,12 @@ def run_optimize_budget_purchase(
                 must_and: list[dict[str, Any]] = []
                 want_cnts: list[int] = []
 
-                if is_ring_cb or is_amulet_cb:
+                if local_profile.get("item_stats"):
+                    # Use the same legal IDs for combination and premium band queries.
+                    groups = payload["query"].get("stats") or []
+                    combo_pool = [f for g in groups for f in g["filters"] if f["id"] in local_profile["item_stats"]]
+                    want_cnts = [n for n in (3, 2) if n <= len(combo_pool) and (n == 2 or budget_ex >= 150)]
+                elif is_ring_cb or is_amulet_cb:
                     _OFF_SPECS = [
                         ("flat_fire", "攻击附加 # 到 # 基础火焰伤害", 19.0),
                         ("flat_cold", "攻击附加 # 到 # 基础冰霜伤害", 19.0),
@@ -4958,11 +4981,12 @@ def install_into_p2f() -> None:
 
             # --- 阶段 2：⚖️ BD 权重拆解专家（基于阶段 1 刚出炉的 4 份实查结论重构 多维权重蓝图）---
             if on_progress:
-                on_progress("阶段 2/3：⚖️ BD 权重拆解专家正在基于 4 专家实查结论重构打分权重蓝图…")
+                on_progress("阶段 2/3 · 正在读取采购部位的词缀池，按物品类别评估 BD 权重…")
             frame_token = character_data.ACTIVE.set(character_frame)
             try:
+                pool_name, pool_targets, pool_data = affix_pools.latest(db)
                 weight_prof = wa.get_or_build_weight_profile(
-                    build_name="",
+                    build_name=pool_name, target_items=pool_targets, pool_data=pool_data,
                     force_rebuild=True,
                     allow_llm=True,
                 )

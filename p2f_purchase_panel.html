@@ -134,9 +134,22 @@
        '<div class="ph money"><span>预算 '+budgetLabel+'</span><span>已付 '+money(s.spent)+'</span><b class="gold">余额 '+money(s.budget==null?null:s.budget-s.spent)+'</b></div>'+
        '<progress value="'+done+'" max="'+(s.rows.length+deferred.length||1)+'"></progress>';
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
-       (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('goal','重算剩余')+'</div>':'')+'</div>';
+       (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('goal','应用条件并重算')+button('replan','刷新市集并重算')+'</div>':'')+'</div>';
      if(!s.finalTree&&!s.treeStatus)html+=prefEditor(s.preferences)+floorEditor(s.floors);
-     if(s.weights?.length)html+=details('BD 词条权重', (s.weightSkill?'<small>目标 PoB · '+esc(s.weightSkill)+' · 每次只增加一条样例词缀，实际换装收益以整套复算为准</small>':'')+
+     if(s.lastRefresh){
+       const r=s.lastRefresh;
+       html+='<small>最近查价 '+esc(r.time)+' · 更新 '+r.count+'/'+r.total+' 个部位'+(r.empty?.length?' · 主查无可用挂单 '+r.empty.map(esc).join(' / '):'')+(r.cached.length?' · 沿用缓存 '+r.cached.map(esc).join(' / '):'')+'</small>';
+     }
+     if(s.weightPools?.categories){
+       const {slots,categories}=s.weightPools;
+       html+=details('按物品类别查看词条权重 · '+s.weightPools.source,Object.entries(categories).map(([cat,pool])=>{
+         const labels=Object.keys(slots).filter(slot=>slots[slot].includes(cat));
+         const rows=Object.values(pool.stats).sort((a,b)=>b.weight-a.weight);
+         return details(labels.join(' / ')+' · '+cat+' · '+pool.count+' 类词条',
+           '<small>已匹配市集 '+rows.length+' 类，显示各词条最高档。未匹配项不参与自动筛选。</small>'+
+           rows.map(r=>'<div class="pr"><span>'+esc(r.text)+'</span><small>'+esc(r.source)+' '+esc(r.side)+'</small><b>'+esc(r.weight)+'×</b></div>').join(''));
+       }).join(''));
+     }else if(s.weights?.length)html+=details('全局参考权重 · 暂无分类数据', (s.weightSkill?'<small>目标 PoB · '+esc(s.weightSkill)+' · 每次只增加一条样例词缀，实际换装收益以整套复算为准</small>':'')+
        s.weights.map(r=>'<div class="pr"><span>'+esc(r.name)+'</span><b>'+esc(r.weight)+'×</b>'+
          (r.gain?'<small title="'+esc(r.gain.sample)+'">DPS '+esc(r.gain.dps)+'% · EHP '+esc(r.gain.ehp)+'%</small>':'')+'</div>').join(''));
      if(s.goal==='cost'||s.goal==='value')html+='<small>'+(s.goal==='cost'?'优先降低达标总价，允许保留现穿':'按新增评分与新增花费（加 1 E）之比优化')+' · 仅比较已取得候选，不追加可选涂油和额外镶嵌</small>';
@@ -260,7 +273,7 @@
      if(s.empty?.length)html+='<small>留空 · '+s.empty.map(esc).join(' / ')+'</small>';
      if(s.fixed.length)html+=details('保留现穿 · '+s.fixed.length,s.fixed.map(esc).join('<br>'));
      if(s.retired.length)html+=details('待出售 · 未计入余额',s.retired.map(x=>esc(x.name)+' · '+money(x.cost)).join('<br>'));
-     if(!s.treeStatus)html+='<div class="pr">'+(s.finalTree?button('reopen','返回采购'):button('replan','重算剩余装备')+(s.budget!=null?button('increase','增加预算'):''))+'<div class="grow"></div>'+button('archive','归档')+'</div></div>';
+     if(!s.treeStatus)html+='<div class="pr">'+(s.finalTree?button('reopen','返回采购'):button('replan','刷新市集并重算')+(s.budget!=null?button('increase','增加预算'):''))+'<div class="grow"></div>'+button('archive','归档')+'</div></div>';
    }
    root.innerHTML=html;
  }
@@ -312,15 +325,15 @@
    if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);return}
    const req={action,i,rev:s.rev};
    if(action==='finish'&&s.deferred?.length)req.allow_partial=true;
-   if(action==='goal'||action==='scope'){
+   if(action==='goal'||action==='replan'||action==='scope'){
      if(![...root.querySelectorAll('[data-stat] input')].every(x=>x.reportValidity()))return;
      req.preferences=[...root.querySelectorAll('[data-stat]')].map(row=>{
        const min=row.querySelector('[data-min]')?.value;
        return {id:row.dataset.stat,slot:row.querySelector('[data-slot]').value,count:Number(row.querySelector('[data-count]').value),min:min?Number(min):null};
      });
    }
-   if(action==='goal'||action==='scope')req.floors=Object.fromEntries(Array.from(root.querySelectorAll('[data-floor]')).filter(x=>x.value!=='').map(x=>[x.dataset.floor,Number(x.value)]));
-   if(action==='goal')req.goal=root.querySelector('#active-goal').value;
+   if(action==='goal'||action==='replan'||action==='scope')req.floors=Object.fromEntries(Array.from(root.querySelectorAll('[data-floor]')).filter(x=>x.value!=='').map(x=>[x.dataset.floor,Number(x.value)]));
+   if(action==='goal'||action==='replan')req.goal=root.querySelector('#active-goal')?.value||s.goalRequest;
    if(action==='scope')req.goal=root.querySelector('#next-goal').value;
    if(action==='scope')req.uncapped=Object.fromEntries(Array.from(root.querySelectorAll('[data-res]')).filter(x=>x.value!=='').map(x=>[x.dataset.res,x.value]));
    if(action==='scope'){
@@ -337,7 +350,7 @@
       req.amount=Number(amount);
    }
    if(action==='archive'&&!confirm('归档后保留本地记录，新计划将独立记账。继续吗？'))return;
-   busy=['miss','replan','increase','goal'].includes(action)?'正在匹配装备并核算整套方案…':'正在保存…';
+   busy=action==='replan'?'正在重新查价未购部位并核算整套方案…':['miss','increase','goal'].includes(action)?'正在匹配装备并核算整套方案…':'正在保存…';
    ++counter;draw();
    try{
       const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify(req)});

@@ -495,6 +495,31 @@ Treasured Blade</Item><Slot name="Weapon 1 Swap" itemId="1"/></Items>
         self.fetch.assert_not_called()
         self.assertEqual(self.do("undo")["spent"], 0)
 
+    def test_refresh_reprices_same_id_and_removes_missing_listing(self):
+        self.start(bundle("左戒", gear("paid", 10)), bundle("右戒", gear("same", 20), gear("gone", 40)))
+        self.do("buy", 0, 10)
+        self.fetch.reset_mock()
+        self.fetch.return_value = dict(total=1, listings=[gear("same", 13)])
+        v = self.do("replan")
+        self.assertEqual([c.args[1]["slot"] for c in self.fetch.call_args_list], ["右戒"])
+        state = panel.read()
+        self.assertEqual(state["paid"], {"paid": 100})
+        self.assertEqual(set(state["bundles"][1]["options"]), {"", "same"})
+        self.assertEqual(state["bundles"][1]["options"]["same"]["price_ex"], 13)
+        self.assertEqual(v["lastRefresh"]["count"], 1)
+        self.assertEqual(v["total"], 230)
+
+    def test_refresh_zero_is_not_a_failed_request(self):
+        self.start(bundle("左戒", gear("gone", 10)), bundle("右戒", gear("cache", 20)))
+        self.fetch.side_effect = [dict(total=0, listings=[]), dict(total=None, listings=[])]
+        v = self.do("replan")
+        self.assertEqual(v["lastRefresh"]["cached"], ["右戒"])
+        self.assertEqual(v["lastRefresh"]["empty"], ["左戒"])
+        left, right = panel.read()["bundles"]
+        self.assertEqual(set(left["options"]), {""})
+        self.assertIn("cache", right["options"])
+        self.assertNotIn("gone", panel.read()["current"]["ids"])
+
     def test_min_loss_and_no_sale_credit(self):
         self.start(
             bundle("左戒", gear("a", 35, quality=90), gear("b", 12, 20)),
@@ -511,6 +536,8 @@ Treasured Blade</Item><Slot name="Weapon 1 Swap" itemId="1"/></Items>
         self.assertEqual(v["spent"], 450)
         self.do("cancel")
         self.assertEqual(panel.read()["paid"], {"a": 350, "c": 100})
+        # A market refresh must see the replacement again before proposing a resale.
+        self.fetch.return_value = {"total": 1, "listings": [gear("f", 20, need=65)]}
         self.do("replan")
         v = self.do("accept")
         self.assertEqual(v["spent"], 450)
