@@ -1,3 +1,5 @@
+> 本仓库是 [11wonder/poe2-foundry](https://github.com/11wonder/poe2-foundry) 的 Fork。定制功能在 [icefireGS/poe2-foundry 的 custom 分支](https://github.com/icefireGS/poe2-foundry/tree/custom) 维护。
+>
 > **插件版** 请先阅读 [P2F 部署与使用指南](PORTABLE.md)，下载本仓库的 `custom` 分支。Windows 使用 `start_full.bat` 加载交互采购、BD 和专家扩展。基础版启动方式见下文。
 
 <p align="center">

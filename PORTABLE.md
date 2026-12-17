@@ -1,6 +1,6 @@
 # P2F 插件版部署与使用指南
 
-适用于 [icefireGS/poe2-foundry 的 custom 分支](https://github.com/icefireGS/poe2-foundry/tree/custom)。仓库默认分支是 `main`。需要交互采购、武器比价、BD 方案或专家扩展时，请下载 `custom` 并用 `start_full.bat` 启动。
+本项目从 [11wonder/poe2-foundry](https://github.com/11wonder/poe2-foundry) Fork 而来。本指南适用于 [icefireGS/poe2-foundry 的 custom 分支](https://github.com/icefireGS/poe2-foundry/tree/custom)。仓库默认分支是 `main`。需要交互采购、武器比价、BD 方案或专家扩展时，请下载 `custom` 并用 `start_full.bat` 启动。
 
 ## 下载与准备
 
@@ -112,6 +112,8 @@ python p2f_start.py
 
 ## 更新与排错
 
+**插件版请通过 Fork 的 `custom` 分支更新。** 网页内置的在线更新器读取上游原仓库的 Release，原地安装可能覆盖定制文件。请使用下方 Git 或 ZIP 方式。
+
 停止服务，先备份本地配置与角色数据。按实际存在的文件保留 `.purchase_data/`、`.env`、`my_cn_character.json`、角色快照和 `output/runtime_settings.json` 等私有数据。备份请放在仓库外。
 
 Git 安装时先执行 `git status -sb`，确认位于 `custom` 且没有待处理的本地修改，再执行以下命令。使用虚拟环境时将 `python` 换成该环境的解释器。
@@ -130,3 +132,16 @@ ZIP 安装时将新版解压到新目录，迁移个人配置与数据，重新�
 | 依赖安装失败 | 用同一个 Python 检查 pip、网络和项目目录写权限，重试 `--install --check` |
 | PoB2 无法实算 | 检查 Python 与 PoB2 均为 64 位，确认运行文件直接位于指定目录，在设置环境变量的窗口启动 |
 | 查不到挂单 | 先检查登录、赛季、限速和接口错误，再放宽筛选条件。请求失败时无法判断市场有无货源 |
+
+## 维护者如何检查上游更新
+
+日常用户只需更新 Fork。维护者可在 `custom` 分支运行以下命令查看原仓库的新增提交。全新克隆时通常只有 `origin`，若尚无 `upstream`，先执行一次 `git remote add upstream https://github.com/11wonder/poe2-foundry.git`。
+
+```powershell
+git remote -v
+git fetch upstream main
+git log --oneline HEAD..upstream/main
+git diff --stat HEAD...upstream/main
+```
+
+这些命令只获取和比较变更。需要同步时，单独合并并验证定制功能，随后推送到 Fork 的 `origin/custom`。保留原仓库署名与许可。

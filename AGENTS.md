@@ -1,5 +1,7 @@
-# 提交与推送
+# Fork 维护与推送
 
-在本仓库创建提交后，立即将当前工作分支推送到对应的远端分支。插件版开发分支为 `custom`，对应 `origin/custom`。
+本项目基于 `11wonder/poe2-foundry` 开发。上游 `upstream` 仅用于获取和比较原仓库更新。所有开发提交都推送到自己的 Fork `icefireGS/poe2-foundry`。推送前用 `git remote get-url --push origin` 核对目标。
 
-推送后用 `git rev-parse HEAD` 和 `git ls-remote origin refs/heads/custom` 核对提交哈希。其他分支使用其对应的远端和分支名。若推送失败，保留本地提交并说明原因，避免强制推送或覆盖他人改动。
+日常开发使用 `custom` 分支。创建提交后立即执行 `git push origin HEAD:refs/heads/custom`，并用 `git rev-parse HEAD` 和 `git ls-remote origin refs/heads/custom` 核对提交哈希。若用户指定其他开发分支，使用 Fork 中对应的同名分支。推送失败时保留本地提交并说明原因，避免强推。
+
+保留上游署名和许可。同步上游时先检查差异，保留 Fork 的定制功能，合并后运行测试。日常提交不改动 `main`，不向上游推送或自动创建 PR。
