@@ -71,7 +71,8 @@ def jewels(data):
                 result.append(
                     dict(
                         slot=f"Weapon {hand} Jewel Socket {int(j['socket']) + 1}",
-                        name=wg.strip_poe_markup(j.get("baseType") or j.get("name") or "宝石"),
+                        name=wg.strip_poe_markup(j.get("name") or j.get("baseType") or "宝石"),
+                        **wg.jewel_identity(j),
                         mods=wg._extract_mod_list(j.get("implicitMods"))
                         + wg._extract_mod_list(j.get("explicitMods")),
                     )

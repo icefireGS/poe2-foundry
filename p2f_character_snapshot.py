@@ -2,6 +2,7 @@
 
 import p2f_ninja_snapshot as ninja
 import contextvars
+from contextlib import contextmanager
 import hashlib
 import json
 import re
@@ -367,6 +368,29 @@ def context(frame, role):
         "可调用 get_my_cn_character(section=分区,index=从1开始的记录号) 查原始字段。\n"
         + json.dumps(result, ensure_ascii=False, separators=(",", ":"))
     )
+
+
+@contextmanager
+def reference_context(messages):
+    """Keep reference data local to the single-agent and weight-expert calls too."""
+    frame = wegame_reference(messages)
+    if frame is None:
+        yield
+        return
+    from p2f_expert_pob import snapshot
+    xml_token = TARGET.set(snapshot(messages))
+    token = WG_TARGET.set(frame)
+    try:
+        yield
+    finally:
+        WG_TARGET.reset(token)
+        TARGET.reset(xml_token)
+
+
+def reference_xml(path):
+    if WG_TARGET.get() is not None:
+        return TARGET.get() or ""
+    return path.read_text(encoding="utf8", errors="replace") if path.exists() else ""
 
 
 def bind(fn):

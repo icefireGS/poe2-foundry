@@ -52,7 +52,7 @@ def snapshot(s, char):
         return {}
     budget = bi._estimate_general_main_budget(s["level"], ids, len(main))["budget"]
     asc = min(8, int(tree.get("real_ascendancy_points", 8)))
-    saved = bi.get_saved_tree_sync_payload().get("ai_plan") or {}
+    saved = {} if s.get("wegame_target") else (bi.get_saved_tree_sync_payload().get("ai_plan") or {})
     wanted = [str(i) for i in saved.get("node_ids", []) if str(i) in nodes]
     jewels = [i for i in sorted(main) if nodes[i].get("is_jewel_socket")]
     existing = list(char.get("jewels", []))

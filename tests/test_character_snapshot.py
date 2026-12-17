@@ -62,6 +62,45 @@ class SnapshotTests(unittest.TestCase):
         with patch.object(wg, "_post_wegame", side_effect=lambda endpoint, q: data[endpoint]):
             return bi.build_prompt_from_ext_payload(None, dict(url=link, **options))
 
+    def test_chat_and_tool_import_wegame_as_reference(self):
+        import p2f_shopping_list as sl
+        import p2f_weight_architect as wa
+        self.make()
+        old = wg.MY_CHAR_FILE.read_bytes()
+        link = "https://www.wegame.com.cn/helper/poe2/#/share/" + "y" * 30
+        data = dict(GetRoleInfo={"role": {"name": "目标", "level": 90, "role_id": "private"}}, GetRoleKeyData={"data": {}},
+                    GetSkills={"skills": [{"baseType": "目标技能"}]},
+                    GetJewels={"jewel_data": [{"socket_id": "PassiveJewel_1", "jewel": {
+                        "display_name": "聚光之石", "name": "红玉", "rarity": 3}}]},
+                    GetTalentTree={"talent_tree": {"hashes": [123], "jewel_data": {"1": {"type": 1}}}},
+                    GetEquipments={"equipments": [{"inventoryId": "Weapon2", "name": "目标武器",
+                                                   "baseType": "庇护之剑", "rarity": "Unique"}]})
+        with patch.object(wg, "_post_wegame", side_effect=lambda endpoint, q: data[endpoint]):
+            msgs = bi.preprocess_user_messages(None, [dict(role="user", content=link+" 分析技能")])
+            result = bi.run_import_build_code(None, link)
+        self.assertTrue(result["ok"])
+        self.assertNotIn("raw", result)
+        self.assertIn("分析技能", msgs[0]["content"])
+        self.assertNotIn(link, msgs[0]["content"])
+        with patch("p2f_worn_pob.build", return_value=("<PathOfBuilding/>", [], 1, [])), cs.reference_context(msgs):
+            self.assertEqual(wa._read_pob_snapshot()[0]["overview"]["name"], "目标")
+            self.assertEqual(bi.run_import_build_code(None, "latest")["overview"]["name"], "目标")
+            jewel = wg.passive_jewels(cs.WG_TARGET.get()["raw"])[0]
+            self.assertEqual((jewel["name"], jewel["base_type"], jewel["rarity"]), ("聚光之石", "红玉", "unique"))
+            weapon = sl._extract_items_from_latest_build()[1][0]
+            self.assertEqual((weapon["slot"],weapon["name"],weapon["base_type"]), ("武器组2主手","目标武器","庇护之剑"))
+        self.assertIsNone(cs.WG_TARGET.get())
+        self.assertEqual(wg.MY_CHAR_FILE.read_bytes(), old)
+
+    def test_chat_bad_share_blocks_stale_target(self):
+        import p2f_procurement_expert as pe
+        link = "https://www.wegame.com.cn/helper/poe2/#/share/" + "z" * 30
+        with patch.object(wg, "fetch_and_parse_wegame_character", side_effect=ValueError("invalid")):
+            msgs = bi.preprocess_user_messages(None, [dict(role="user", content=link)])
+        with cs.reference_context(msgs):
+            self.assertFalse(pe.run_optimize_budget_purchase(None)["ok"])
+            self.assertFalse(bi.run_import_build_code(None, "latest")["ok"])
+
     def test_target_does_not_rebind_or_require_my_character(self):
         import p2f_bd as bd
         import p2f_expert_pob as ep

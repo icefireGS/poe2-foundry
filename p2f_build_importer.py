@@ -36,7 +36,7 @@ TOOL_SCHEMA: dict[str, Any] = {
         "name": TOOL_NAME,
         "description": (
             "解析《流放之路2》角色构筑代码或链接，支持：(1) poe.ninja 右上角 'Copy PoB code' 复制出来的 PoB 分享码(eNp...)；"
-            "(2) pobb.in 分享链接（自动拉取 /raw 解码）；(3) poe.ninja 角色链接（自动解析网址中的职业/暗金/技能并映射中文图鉴）。"
+            "(2) pobb.in 分享链接（自动拉取 /raw 解码）；(3) WeGame 国服分享链接（只读参考 BD，不绑定为我的角色）；(4) poe.ninja 角色链接（自动解析网址中的职业/暗金/技能并映射中文图鉴）。"
             "返回完整的中文翻译后暗金、穿戴装备词缀、技能连线、升华/基石/核心大点天赋与面板数据，供深度拆解 BD 思路。"
         ),
         "parameters": {
@@ -44,7 +44,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "PoB 分享码文本（eNp...）、pobb.in 链接或 poe.ninja 角色链接",
+                    "description": "PoB 分享码文本（eNp...）、pobb.in、WeGame 国服分享或 poe.ninja 角色链接",
                 },
             },
             "required": ["source"],
@@ -120,7 +120,7 @@ MY_CHAR_TOOL_SCHEMA: dict[str, Any] = {
                 "index": {"type":"integer","minimum":1,"description":"忍者网 target_raw_* 和网页分区按页读取，其他列表按记录读取，从1开始。技能按组号查，避免超长被截断。"},
                 "share_url": {
                     "type": "string",
-                    "description": "可选：新的 WeGame 角色分享链接（https://www.wegame.com.cn/helper/poe2/#/share/...）；不传则读取已绑定的国服角色",
+                    "description": "可选：仅用户明确要求绑定本人角色时提供的 WeGame 分享链接，参考 BD 请用 import_build_code 解析（https://www.wegame.com.cn/helper/poe2/#/share/...）；不传则读取已绑定的国服角色",
                 },
                 "refresh": {
                     "type": "boolean",
@@ -965,7 +965,12 @@ def preprocess_user_messages(
 
         content = m["content"]
         if "<!--P2F-WeGame:" in content:
-            # This request already contains a pinned reference, never auto-bind links within it.
+            # Restore the local reference for follow-ups without fetching the link again.
+            if "【WeGame 国服目标 BD" not in content and character_data.WEGAME.search(content):
+                import p2f_wegame_importer as wg
+                frame = character_data.wegame_reference([m])
+                if frame and frame.get("ok"):
+                    m = dict(m, content=content + "\n" + wg.format_wegame_character_markdown(frame, target=True))
             out_msgs.append(m)
             continue
         new_content = content
@@ -1016,38 +1021,26 @@ def preprocess_user_messages(
                     pass
                 if callable(on_progress):
                     on_progress(err_msg)
-        # 情况 C: 用户消息包含 WeGame 国服角色分享链接（自动拉取完整国服角色并保存为「我的当前角色」）
+        # Chat links are reference builds. Binding is an explicit personal-character action.
         else:
-            wegame_handled = False
-            try:
-                import p2f_wegame_importer as _wgi
-                wg_code, wg_url = _wgi.extract_wegame_share_code(content)
-                if wg_code and wg_url:
-                    wegame_handled = True
-                    wg_res = _wgi.fetch_and_parse_wegame_character(wg_url, db=db, save_as_mine=True)
-                    wg_md = wg_res.get("markdown") or _wgi.format_wegame_character_markdown(wg_res)
-                    new_content = content.replace(wg_url, "\n\n" + wg_md + "\n\n").strip()
-                    ov = wg_res.get("overview") or {}
-                    status_msg = (
-                        f"[WeGame国服导入] 已同步我的角色: {ov.get('name','?')} ({ov.get('class','?')} Lv.{ov.get('level','?')}) | "
-                        f"{len(wg_res.get('equipped_items') or [])}件装备 | {len(wg_res.get('skill_groups') or [])}组技能 | "
-                        f"{(wg_res.get('passive_tree') or {}).get('total_allocated_nodes',0)}天赋点"
-                    )
-                    try:
-                        print(status_msg, flush=True)
-                    except Exception:
-                        pass
-                    if callable(on_progress):
-                        on_progress(status_msg)
-            except Exception as e:
-                if wegame_handled:
-                    err_msg = f"[WeGame国服导入] 拉取分享链接失败: {e}"
-                    try:
-                        print(err_msg, flush=True)
-                    except Exception:
-                        pass
-                    if callable(on_progress):
-                        on_progress(err_msg)
+            import p2f_wegame_importer as wg
+            code, link = wg.extract_wegame_share_code(content)
+            wegame_handled = bool(code and link) or "wegame.com.cn/helper/poe2/" in content.lower()
+            if wegame_handled:
+                question = content.replace(link, "").strip() if link and link in content else ""
+                try:
+                    if wg.WEGAME_SHARE_RE.search(question):
+                        raise ValueError("请一次只发送一份目标 BD。")
+                    item = wegame_target(db, {"url": link}, chat=True)
+                    new_content = (question + "\n" + item["prompt"]).strip()
+                    status = "[WeGame] 已解析参考 BD " + item["summary"]
+                except Exception as exc:
+                    status = "[WeGame] 目标解析失败，请检查分享链接并重新发送。"
+                    new_content = status + " 禁止沿用旧构筑或发起采购。\n<!--P2F-WeGame:invalid-->"
+                    if isinstance(exc, ValueError) and "一次只" in str(exc):
+                        new_content += "请一次只发送一份目标 BD。"
+                if callable(on_progress):
+                    on_progress(status)
 
             url_m = None if wegame_handled else POB_URL_RE.search(content)
             if url_m:
@@ -1103,8 +1096,18 @@ def run_import_build_code(db: Any, source: str) -> dict[str, Any]:
     global _LAST_PARSED_BUILD
     src = (source or "").strip()
     if not src:
-        return {"ok": False, "error": "请提供 PoB 分享码、pobb.in 链接或 poe.ninja 链接。"}
+        return {"ok": False, "error": "请提供 PoB 分享码、pobb.in、WeGame 国服分享或 poe.ninja 链接。"}
 
+    import p2f_wegame_importer as wg
+    if wg.WEGAME_SHARE_RE.search(src):
+        try:
+            item = wegame_target(db, {"url": src}, chat=True)
+            frame = character_data.read(item["wegame_target"])
+            return {k: v for k, v in frame.items() if k != "raw"} | {"wegame_target": item["wegame_target"]}
+        except Exception:
+            return {"ok": False, "error": "WeGame 目标解析失败，请检查分享链接。"}
+    if src.lower() == "latest" and character_data.WG_TARGET.get() is not None:
+        return {k: v for k, v in character_data.WG_TARGET.get().items() if k != "raw"}
     if src.lower() == "latest" and _LAST_PARSED_BUILD is not None:
         return _LAST_PARSED_BUILD
 
@@ -1435,7 +1438,7 @@ def _match_unique_by_hints(db: Any, payload: dict[str, Any]) -> list[dict[str, A
 TARGET_TREE_FILE = Path(__file__).resolve().parent / "last_tree_sync.json"
 
 
-def wegame_target(db, payload):
+def wegame_target(db, payload, *, chat=False):
     """Import a reference build without changing the user's bound character."""
     import p2f_wegame_importer as wg
 
@@ -1457,6 +1460,9 @@ def wegame_target(db, payload):
         + ("\n" + question if question else "")
         + f"\n<!--P2F-WeGame:{key}-->\n" + wg.format_wegame_character_markdown(data, target=True)
     )
+    if chat:
+        prompt = (f"<!--P2F-WeGame:{key}-->\n以下是参考 BD，不能当作我的现穿。\n"
+                  + wg.format_wegame_character_markdown(data, target=True))
     if payload.get("compare_my_char"):
         mine = wg.load_saved_my_character(db=db, refresh=False)
         if not mine.get("ok"):
@@ -3925,7 +3931,8 @@ def install_into_p2f() -> None:
         def wrapped_run_chat(user_messages: Any, *args: Any, **kwargs: Any):
             processed = preprocess_user_messages(web_ui.DB, user_messages)
             from p2f_bd import attach_import
-            return attach_import(orig_run_chat(processed, *args, **kwargs), processed)
+            with character_data.reference_context(processed):
+                return attach_import(orig_run_chat(processed, *args, **kwargs), processed)
 
         wrapped_run_chat._p2f_pob_wrapped = True  # type: ignore[attr-defined]
         web_ui.run_chat = wrapped_run_chat

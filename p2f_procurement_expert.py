@@ -11,6 +11,7 @@ P2F 第 5 位专职专家：🛒 采购与预算优化专家 + 帕累托实盘�
 """
 from __future__ import annotations
 import p2f_purchase_evidence as evidence
+import p2f_character_snapshot as cs
 import p2f_affix_pools as affix_pools
 import p2f_weapon_sets as ws
 import p2f_purchase_goals as goals
@@ -114,6 +115,10 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
                     "type": "string",
                     "enum": ["total", "remaining"],
                     "description": "total（默认）= budget 是总预算，自动扣除已购清单价后求剩余可用；remaining = budget 已经是本次可用余额，不再重复扣减已购（已购件仍锁定不重复购买）",
+                },
+                "order_action": {
+                    "type": "string", "enum": ["new", "rebuild", "archive"],
+                    "description": "默认 new。用户明确要改条件重建、换方案重新出单时传 rebuild，新单成功才归档旧单，独立预算。只要求归档时传 archive。普通刷新、重算剩余或咨询不得归档。",
                 },
                 "reset_purchases": {
                     "type": "boolean",
@@ -356,9 +361,9 @@ def _infer_build_offense_profile(
     pob_crit: float | None = None
     try:
         xml_p = P2F_ROOT / "last_pob_debug.xml"
-        if xml_p.exists():
+        if cs.WG_TARGET.get() is not None or xml_p.exists():
             import p2f_build_importer as _bi
-            b = getattr(_bi, "_LAST_PARSED_BUILD", None)
+            b = cs.WG_TARGET.get() or getattr(_bi, "_LAST_PARSED_BUILD", None)
             if not isinstance(b, dict):
                 b = _bi._parse_pob_xml(xml_p.read_text(encoding="utf-8", errors="replace"), None)
             if isinstance(b, dict):
@@ -2246,10 +2251,12 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
     真实 ΔDPS% 与 ΔEHP%，直接回写到每个候选的 quality，让 MCKP 做真正的全局 PoB 实算最优分配！
     """
     xml_p = P2F_ROOT / "last_pob_debug.xml"
-    if not xml_p.exists() or not slot_bundles:
+    if not slot_bundles:
         return {"ok": False}
     try:
-        xml_text = xml_p.read_text(encoding="utf-8", errors="replace")
+        xml_text = cs.reference_xml(xml_p)
+        if not xml_text:
+            return {"ok": False}
         scenarios: list[dict[str, str]] = []
         # 限制单批最多 50 个场景（单次 Lua VM 内仅需 ~5~7 秒），确保全部 10 部位+珠宝的所有帕累托档位都进 PoB2 实算
         for i, b in enumerate(slot_bundles):
@@ -2472,10 +2479,12 @@ def _evaluate_full_plan_with_pob2(
 ) -> dict[str, Any]:
     """MCKP 选定整套采购方案后，将所有入选新装备 + 规划插入的符文/灵核 vs 对应现穿装备合并跑一次 PoB2 全局总面板实算！"""
     xml_p = P2F_ROOT / "last_pob_debug.xml"
-    if not xml_p.exists() or not slot_bundles:
+    if not slot_bundles:
         return {"ok": False}
     try:
-        xml_text = xml_p.read_text(encoding="utf-8", errors="replace")
+        xml_text = cs.reference_xml(xml_p)
+        if not xml_text:
+            return {"ok": False}
         worn_lines: list[str] = []
         bought_lines: list[str] = []
         bought_cnt = 0
@@ -2539,10 +2548,10 @@ def _build_gem_investment_markdown(rem_ex: float, div_rate: float) -> list[str]:
     """
     xml_p = P2F_ROOT / "last_pob_debug.xml"
     intel_p = P2V_ROOT / "market_intelligence.json"
-    if not xml_p.exists() or not intel_p.exists():
+    if (cs.WG_TARGET.get() is None and not xml_p.exists()) or not intel_p.exists():
         return []
     import p2f_build_importer as _bi
-    b = getattr(_bi, "_LAST_PARSED_BUILD", None)
+    b = cs.WG_TARGET.get() or getattr(_bi, "_LAST_PARSED_BUILD", None)
     if not isinstance(b, dict):
         b = _bi._parse_pob_xml(xml_p.read_text(encoding="utf-8", errors="replace"), None)
     groups = [g for g in (b.get("skill_groups") or []) if isinstance(g, dict)]
@@ -3539,11 +3548,26 @@ def run_optimize_budget_purchase(
     focus_slots=None,
     required_slots=None,
     swap_roles=None,
+    order_action="new",
 ) -> dict[str, Any]:
     """执行帕累托实盘比价 + MCKP 多选背包预算优化 + 满抗/升华修正属性联合校验，产出可直接采购清单。"""
     import sys
+    if order_action != "archive" and cs.WG_TARGET.get() is not None and not cs.WG_TARGET.get().get("ok"):
+        return {"ok": False, "error": "国服目标快照不可用，未发起采购。"}
     panel = sys.modules.get("p2f_purchase_panel")
     interactive = bool(panel and panel.ENABLED)
+    if order_action not in ("new", "archive", "rebuild") or (order_action != "new" and not interactive):
+        return {"ok": False, "error": "采购操作无效或未开启交互采购面板。"}
+    rebuild = order_action == "rebuild"
+    if order_action == "archive":
+        active = panel.read()
+        if not active:
+            return {"ok": False, "error": "没有可归档的采购单。"}
+        try:
+            panel.action({"action": "archive", "rev": active["rev"]})
+        except ValueError as exc:
+            return {"ok": False, "purchase_panel": False, "error": str(exc)}
+        return {"ok": True, "previous_archived": True, "status": "采购单及已购记录已归档。"}
     floors=needs.validate(global_requirements if global_requirements is not None else {})
     if not interactive and (swap_roles or floors or optimization_goal in ("cost","value")):
         return {"ok":False,"error":"整套需求与成本优化请通过 P2F 交互采购面板执行。"}
@@ -3553,11 +3577,15 @@ def run_optimize_budget_purchase(
         goals.validate_goal(expert_goal)
     if interactive:
         active = panel.read()
-        if error := panel.new_order_error(active):
+        if error := panel.new_order_error(active, rebuild):
             return {"ok": False, "purchase_panel": False, "error": error,
                     "instruction": "说明原单尚未结束，不能声称本次已比价、无解或预算不足。"}
         floors.update(panel.read("scope").get("floors", {}))
         start_rev = active.get("rev")
+        if rebuild and not budget:
+            if active.get("budget") is None:
+                return {"ok": False, "error": "请指定新采购单的预算。"}
+            budget = f"{active['budget'] / 10:g}E"
         selected = panel.scope() or buy_slots or []
         if not isinstance(selected, list) or any(not isinstance(x,str) or x not in panel.SCOPE_SLOTS for x in selected):
             return {"ok":False, "error":"请在采购范围选择要买的部位。"}
@@ -3727,7 +3755,7 @@ def run_optimize_budget_purchase(
                 caps[key] = max(0, caps[key] - current.get(key, 0) + removable)
             offense_profile["res_caps"] = caps
         target_xml = panel.ROOT / "last_pob_debug.xml"
-        xml = target_xml.read_text(encoding="utf8") if target_xml.exists() else ""
+        xml = cs.reference_xml(target_xml)
         if any(k != "珠宝" and not any(panel.slot_of(t) == k for t in work_items) for k in required):
             return {"ok":False,"error":"必买部位缺少采购目标，请指定目标装备。"}
         has_target_jewels = any(panel.jewel_slot(str(x.get("slot"))) for x in work_items)
@@ -4352,7 +4380,7 @@ def run_optimize_budget_purchase(
         return panel.create(slot_bundles, my_char, target_items, budget_tier,
                             None if no_cap else requested_budget_ex, deducted_ex,
                             extra_attr_reqs, req_mods, offense_profile, league, currency_rates,
-                            div_rate, target_chaos, db, build_name, selected, start_rev, required_slots=required, floors=floors)
+                            div_rate, target_chaos, db, build_name, selected, start_rev, required_slots=required, floors=floors, rebuild=rebuild)
 
     # 在 MCKP 全局求解前，调用本地 PoB2 无头引擎单次批量实算每个候选件的真实 ΔDPS% 与 ΔEHP%！
     pob_batch_meta = _apply_pob2_batch_eval_to_bundles(slot_bundles)
@@ -4828,6 +4856,7 @@ def install_into_p2f() -> None:
                     "为用户挑出性价比最高、换装后能满抗且穿得上（自动计入瓦尔神器/多重大师/巨人之血等需求修正）的最优采购组合。\n"
                     "【核心铁律】\n"
                     "单件武器比价、独立测试优先用 compare_market_weapons，无需导入角色。整套采购可为稀有主手 items[].weapon 指定类别、需求等级上限、面板类型和最低 DPS，纳入整套求解。\n"
+                    "用户明确要求改条件重建、重新生成购物单时，直接调用 optimize_budget_purchase(order_action='rebuild') 并传新条件，无需先归档，未指定新预算则省略 budget 沿用原预算。仅要求归档用 order_action='archive'。普通咨询、刷新或重算剩余禁止归档。不要用 reset_purchases 代替重建。\n"
                     "1. 凡涉及「预算内怎么买」「帮我配采购清单」「比价/性价比/造价/市集链接」，**必须优先调用 `optimize_budget_purchase`**（传入用户的 `budget` 字符串，如 `'2D'` 或 `'300E'`）；若只需全套参考价不限预算则调用 `generate_build_shopping_list`。\n"
                     "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
                     "3. 根据用户与 BD 已确认的整套最低值传 global_requirements。精魂、生命、总抗填换装后总量，技能填装备加成。相互替代的稀有装备都保留在搜索范围内，交由市集和求解器分配。达标最省用 optimization_goal=cost，性价比用 value。保留核心机制，避免为非暴击流追暴击，为欧罗纯火流追物理点伤或物理偷取。\n"
@@ -4869,7 +4898,7 @@ def install_into_p2f() -> None:
     #    - 自动模式：纯采购/预算问题直达第 5 专家；综合 BD+采购并发拉入第 5 专家；
     #    - 强制多专家模式（mode='multi'）：检测到采购/清单/预算/比价关键词时自动升级为「5 专家并发协作（含🛒采购与预算优化专家）」！
     _PROC_KWS = (
-        "购物清单", "采购清单", "采购", "市集链接", "比价", "预算", "总价", "不超过",
+        "购物清单", "购物单", "重建清单", "归档订单", "采购清单", "采购", "市集链接", "比价", "预算", "总价", "不超过",
         "多少钱", "造价", "怎么买", "买什么", "性价比", "划算", "省钱配装", "买哪件", "先买", "市集查价",
         "已购", "买了", "买了一些", "重新算", "按现状", "扣除", "重新生成表单", "表单",
     )
@@ -4877,7 +4906,7 @@ def install_into_p2f() -> None:
     def _extract_user_intent_text(msgs: list) -> str:
         """只提取用户真正输入的提问正文，剥离网页扩展自动拼接的 PoB/WeGame 档案与天赋预算提示（防止误触发采购流水线！）。"""
         raw = str((msgs[-1].get("content") if msgs else "") or "")
-        for sep in ("\n### 【已由 P2F", "\n### 【已绑定", "\n- **来源页面**", "### 【已由 P2F", "### 【已绑定"):
+        for sep in ("<!--P2F-WeGame:", "\n### 【已由 P2F", "\n### 【已绑定", "\n- **来源页面**", "### 【已由 P2F", "### 【已绑定"):
             idx = raw.find(sep)
             if idx >= 0:
                 raw = raw[:idx]
@@ -5138,22 +5167,25 @@ def install_into_p2f() -> None:
                 q_last = _extract_user_intent_text(user_msgs)
                 hit_proc = any(k in q_last for k in _PROC_KWS)
                 hit_deep_bd = any(k in q_last for k in ("机制", "天赋路线", "升华", "拆解", "技能连线", "避坑"))
-                if hit_proc and (mode_val == "multi" or hit_deep_bd or (mode_val=="auto" and (P2F_ROOT / "last_pob_debug.xml").exists())):
+                if hit_proc and "归档" not in q_last and (mode_val == "multi" or hit_deep_bd or (mode_val=="auto" and (P2F_ROOT / "last_pob_debug.xml").exists())):
                     # The staged path bypasses the ordinary multi-agent import wrapper.
                     import p2f_build_importer as importer
                     staged_messages = importer.preprocess_user_messages(db_arg, user_msgs, on_progress=on_prog)
-                    return _run_staged_pipeline(
-                        db=db_arg,
-                        user_messages=staged_messages,
-                        base_url=str(b_url),
-                        api_key=str(a_key),
-                        model=str(m_name),
-                        fast_model=str(fm_name),
-                        concise=bool(concise_v),
-                        is_cancelled=is_canc,
-                        on_progress=on_prog,
-                        stage1_experts=["mechanism", "skill", "gear", "passive"],
-                    )
+                    from p2f_bd import attach_import
+                    with cs.reference_context(staged_messages):
+                        result = _run_staged_pipeline(
+                            db=db_arg,
+                            user_messages=staged_messages,
+                            base_url=str(b_url),
+                            api_key=str(a_key),
+                            model=str(m_name),
+                            fast_model=str(fm_name),
+                            concise=bool(concise_v),
+                            is_cancelled=is_canc,
+                            on_progress=on_prog,
+                            stage1_experts=["mechanism", "skill", "gear", "passive"],
+                        )
+                    return attach_import(result, staged_messages)
             return orig_rma_five(*args, **kwargs)
 
         wrapped_rma_five._p2f_proc_five_wrapped = True  # type: ignore[attr-defined]
@@ -5175,7 +5207,8 @@ def install_into_p2f() -> None:
                 a = args or {}
                 res = run_optimize_budget_purchase(
                     db=db,
-                    budget=str(a.get("budget") or "300E"),
+                    order_action=a.get("order_action", "new"),
+                    budget=str(a.get("budget") or ("" if a.get("order_action") == "rebuild" else "300E")),
                     build_name=str(a.get("build_name") or ""),
                     items=a.get("items"),
                     use_latest_build=bool(a.get("use_latest_build", True)),

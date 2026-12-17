@@ -247,6 +247,11 @@ def _get_llm_credentials() -> tuple[str, str, str]:
 
 def _read_pob_snapshot() -> tuple[dict[str, Any], str]:
     """读取最近导入的 PoB 结构化摘要与内容指纹（用于缓存失效判定）。"""
+    import p2f_character_snapshot as cs
+    target = cs.WG_TARGET.get()
+    if target is not None:
+        xml = cs.TARGET.get() or ""
+        return target, hashlib.sha1(xml.encode()).hexdigest()[:16] if xml else target.get("character_snapshot", "")
     xml_p = P2F_ROOT / "last_pob_debug.xml"
     if not xml_p.exists():
         return {}, ""
@@ -862,7 +867,8 @@ def get_or_build_weight_profile(
         evidence = {}
         if pob_fp:
             try:
-                xml = (P2F_ROOT / "last_pob_debug.xml").read_text(encoding="utf8")
+                import p2f_character_snapshot as cs
+                xml = cs.reference_xml(P2F_ROOT / "last_pob_debug.xml")
                 if hashlib.sha1(xml.encode()).hexdigest()[:16] == pob_fp:
                     evidence = priorities.measure(xml)
             except (OSError, ValueError):

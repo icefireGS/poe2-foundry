@@ -2383,6 +2383,13 @@ function renderConvBar() {
   `).join("");
 }
 
+function pinWeGameHistory(message, refs) {
+  const marker = refs?.match(/<!--P2F-WeGame:[a-f0-9]{24}-->/)?.[0];
+  if (!marker || message?.role !== "user" || message.content.includes("<!--P2F-WeGame:")) return;
+  const pinned = message.content.replace(/https?:\/\/(?:www\.)?wegame\.com\.cn\/helper\/poe2\/(?:\?[^#\s]*)?#\/share\/[A-Za-z0-9_%~.=+-]{16,256}/i, marker);
+  if (pinned !== message.content) message.content = pinned;
+}
+
 function bdHistoryContent(text, plan) {
   return plan ? text + "\n已展示的专家建议（未实算）\n" + JSON.stringify(plan) : text;
 }
@@ -2397,6 +2404,7 @@ function renderActiveConvMessages() {
   }
   for (const m of conv.messages) {
     if (m.role === "user" || m.role === "assistant") {
+      if (m.role === "assistant") pinWeGameHistory(chatHistory.at(-1), m.bdRefs);
       chatHistory.push({ role: m.role, content: bdHistoryContent(m.content, m.bdPlan) });
     }
     appendMessage(m.role, m.content, m.toolTrace, m.toolSkills, m.routeInfo, m.expertTrace, m.passivePath, false, m.elapsedSec);
@@ -3397,6 +3405,7 @@ async function sendChat() {
       if (conv) { conv.messages.pop(); saveConversations(); }
     } else {
       const elapsedSec = data.elapsed_sec ?? Number(((Date.now() - startMs) / 1000).toFixed(1));
+      pinWeGameHistory(chatHistory.at(-1), data.bd_refs);
       chatHistory.push({ role: "assistant", content: bdHistoryContent(data.reply, data.bd_plan) });
       if (conv) {
         conv.messages.push({

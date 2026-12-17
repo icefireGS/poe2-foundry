@@ -401,6 +401,48 @@ class PanelTests(unittest.TestCase):
                 self.assertIn("未执行", result["error"])
                 self.assertEqual(panel.read(), before)
 
+    def test_expert_archive_incomplete_order(self):
+        self.start(bundle("头盔", gear("paid", 10)), bundle("鞋子", gear("other", 10)))
+        self.do("buy", 0, 10)
+        old = panel.read()
+        with patch.object(panel, "ENABLED", True):
+            res = panel.pe.run_optimize_budget_purchase(None, order_action="archive")
+        self.assertTrue(res["previous_archived"])
+        self.assertFalse(panel.read())
+        self.assertEqual(panel.read("history-" + old["rev"])["paid"], old["paid"])
+
+    def test_rebuild_only_archives_on_success(self):
+        self.start(bundle("头盔", gear("paid", 10)), bundle("鞋子", gear("other", 10)))
+        self.do("buy", 0, 10)
+        old = panel.read()
+        self.assertFalse(panel.new_order_error(old, rebuild=True))
+        with self.assertRaisesRegex(ValueError,"未求出"):
+            panel.publish_order(dict(blocked=True), old["rev"], rebuild=True)
+        with self.assertRaisesRegex(ValueError,"进度已变化"):
+            panel.publish_order(dict(current={"ids":[None]}), "stale", rebuild=True)
+        self.assertEqual(panel.read(), old)
+        self.assertFalse(list(panel.DATA.glob("history-*")))
+        with patch.dict(panel.JOBS, {old["rev"]:True}):
+            self.assertIn("优化天赋",panel.new_order_error(old, rebuild=True))
+        item = gear("new", 10, price_display="10E", summary="实盘")
+        self.fetch.return_value = dict(total=1, listings=[item], pareto=[item], price_source="实时市集")
+        with (
+            patch.object(panel, "ENABLED", True),
+            patch.object(panel.sl, "_load_my_character_full", return_value=self.char),
+            patch.object(panel.sl, "_load_intel_economy", return_value={"divine_to_exalted": 100}),
+            patch.object(panel.pe.wa, "get_or_build_weight_profile", return_value={}),
+            patch.object(panel.pe, "_apply_pob2_batch_eval_to_bundles"),
+        ):
+            result = panel.pe.run_optimize_budget_purchase(None, order_action="rebuild", budget="",
+                items=[{"slot": "鞋子", "name": "鞋子"}], buy_slots=["鞋子"], optimization_goal="cost")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["previous_archived"])
+        self.assertEqual(result["budget_e"], 100)
+        self.assertTrue(self.fetch.called)
+        new = panel.read()
+        self.assertEqual(new["paid"], {})
+        self.assertEqual(panel.read(new["previous_order"])["paid"], old["paid"])
+
     def test_expert_focus_narrows_scope(self):
         slots = ["武器组2主手", "武器组2副手", "武器组3主手", "武器组3副手"]
         panel.action({"action": "scope", "slots": slots})

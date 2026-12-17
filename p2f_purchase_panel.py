@@ -1137,23 +1137,25 @@ def fully_paid(s):
     )
 
 
-def new_order_error(s):
+def new_order_error(s, rebuild=False):
     if s.get("rev") in JOBS:
         return "当前订单正在优化天赋，本次采购未执行。请等待计算完成。"
-    if (s.get("paid") or s.get("retired")) and not fully_paid(s):
-        return "当前订单仍有已购记录和未完成事项，本次采购未执行。请在面板继续原单，或先归档再发起新采购。"
+    if not rebuild and (s.get("paid") or s.get("retired")) and not fully_paid(s):
+        return "当前订单仍有已购记录和未完成事项，本次采购未执行。可以继续原单，或告诉专家按新条件重建采购单。"
     return ""
 
 
-def publish_order(s, start_rev):
+def publish_order(s, start_rev, rebuild=False):
     """Never replace the previous order until the new solve is ready and still current."""
     with LOCK:
         previous = read()
         if previous.get("rev") != start_rev:
             raise ValueError("采购进度已变化，保留最新操作。")
-        if error := new_order_error(previous):
+        if error := new_order_error(previous, rebuild):
             raise ValueError(error)
-        if fully_paid(previous):
+        if rebuild and previous and not (s.get("proposal") or (s.get("current") and not s.get("blocked"))):
+            raise ValueError("新条件未求出可用方案，原采购单和已购记录已保留。" + str(s.get("notice") or ""))
+        if previous and (rebuild or fully_paid(previous)):
             archive = "history-" + previous["rev"]
             save(previous, archive)
             s["previous_order"] = archive
@@ -1180,6 +1182,7 @@ def create(
     start_rev,
     required_slots=(),
     floors=None,
+    rebuild=False,
 ):
     idx = sl._load_requirements_index()
     tree = sl._compute_ai_tree_attr_adjustment() if char.get("ok") else {}
@@ -1191,6 +1194,7 @@ def create(
     base.update(overrides)
     for k in ATTR:
         base[k] += tree.get("fixed_delta", {}).get(k, 0)
+    import p2f_character_snapshot as cs
     xml = ROOT / "last_pob_debug.xml"
     s = {
         "bundles": [],
@@ -1220,7 +1224,8 @@ def create(
         "div": div,
         "chaos": chaos,
         "extra": extra or {},
-        "xml": xml.read_text(encoding="utf8") if xml.exists() else "",
+        "xml": cs.reference_xml(xml),
+        "wegame_target": (cs.WG_TARGET.get() or {}).get("character_snapshot"),
         "scope": selected,
         "required_slots": list(required_slots),
         "allow_owned": read("scope").get("allow_owned", True),
@@ -1296,7 +1301,10 @@ def create(
             pass  # The panel explicitly reports the missing calibration.
     replan(s)
     with LOCK:
-        publish_order(s, start_rev)
+        try:
+            publish_order(s, start_rev, rebuild)
+        except ValueError as exc:
+            return {"ok": False, "purchase_panel": False, "error": str(exc)}
         settings = read("scope")
         if s["preferences"] and settings.get("preferences") == s["preferences"]:
             settings.pop("preferences")
@@ -1329,7 +1337,8 @@ def summary(s):
         "scope": s["scope"],
         "budget_e": s["budget"] / 10 if s["budget"] is not None else None,
         "blocked": s["blocked"],
-        "status": msg,
+        "previous_archived": bool(s.get("previous_order")),
+        "status": ("旧单及已购记录已归档，新单独立计费。" if s.get("previous_order") else "") + msg,
         "preferences": prefs.progress(s, s.get("proposal") or s.get("current")),
         "optimization_goal": goals.GOALS[s.get("goal", "balanced")],
         "goal_source": s.get("goal_source", "默认"),

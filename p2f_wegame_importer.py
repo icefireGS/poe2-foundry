@@ -217,6 +217,14 @@ def _extract_mod_list(raw_mods: Any, prefix: str = "") -> list[str]:
     return out
 
 
+def jewel_identity(gem):
+    """GetJewels uses display_name for the unique and name for its base."""
+    base = strip_poe_markup(gem.get("baseType") or gem.get("typeLine") or gem.get("name") or "")
+    rarity = str(gem.get("rarity") or gem.get("frameTypeId") or "").lower()
+    return dict(base_type=base, rarity={"3": "unique", "传奇": "unique", "暗金": "unique",
+                                      "2": "rare", "1": "magic"}.get(rarity, rarity or "rare"))
+
+
 def passive_jewels(raw):
     """Combine occupancy from GetTalentTree with details from GetJewels by socket ID."""
     occupied = (raw.get("passives") or {}).get("jewel_data") or {}
@@ -246,7 +254,7 @@ def passive_jewels(raw):
                 for v in m.get("values") or [] if isinstance(v, str)]
         if not mods:
             mods = _extract_mod_list(gem.get("implicitMods")) + _extract_mod_list(gem.get("explicitMods"))
-        rows[socket or f"unknown_{i}"] = dict(socket_id=socket, name=name, mods=mods)
+        rows[socket or f"unknown_{i}"] = dict(socket_id=socket, name=name, mods=mods, **jewel_identity(gem))
     return list(rows.values())
 
 
@@ -431,6 +439,7 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
 
         equipped_list.append({
             "slot": slot_label,
+            "base_type": tl,
             "raw_index": raw_index,
             # WeGame omits sockets on undrilled gear. A legacy cache omits this normalized field.
             "sockets": len(it["sockets"]) if isinstance(it.get("sockets"), list) else int(it.get("sockets") or 0),
@@ -785,7 +794,7 @@ def load_saved_my_character(db: Any = None, refresh: bool = False) -> dict[str, 
     if not MY_CHAR_FILE.exists():
         return {
             "ok": False,
-            "error": "尚未绑定你的国服角色。请从 WeGame → 流放之路2 → 数据 → 角色 → 点「一键分享」，把链接发过来即可自动绑定！",
+            "error": "尚未绑定你的国服角色。请从 WeGame → 流放之路2 → 数据 → 角色 → 点「一键分享」，在我的角色页绑定分享链接。",
         }
     try:
         saved = snapshots.upgrade_slots(json.loads(MY_CHAR_FILE.read_text(encoding="utf-8")))

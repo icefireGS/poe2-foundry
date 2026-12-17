@@ -860,7 +860,8 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
     }
     try:
         import p2f_build_importer
-        b = getattr(p2f_build_importer, "_LAST_PARSED_BUILD", None)
+        target = character_data.WG_TARGET.get()
+        b = target if target is not None else getattr(p2f_build_importer, "_LAST_PARSED_BUILD", None)
         if not isinstance(b, dict):
             xml_p = P2F_ROOT / "last_pob_debug.xml"
             if xml_p.exists():
@@ -874,7 +875,25 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
         # 兼容两种结构：equipped_items (dict: slot->item) 与 items (list)
         raw_pairs: list[tuple[str, dict[str, Any]]] = []
         eq_map = b.get("equipped_items")
-        if isinstance(eq_map, dict) and eq_map:
+        if target is not None:
+            import p2f_worn_pob
+            for it in eq_map or []:
+                name, sep, base = str(it.get("name") or "").partition(" (")
+                rarity = {"3": "unique", "暗金": "unique", "传奇": "unique", "2": "rare", "稀有": "rare",
+                          "1": "magic", "魔法": "magic"}.get(str(it.get("rarity")), it.get("rarity"))
+                raw_pairs.append((it["slot"], dict(it, name=name, rarity=rarity,
+                    base_type=it.get("base_type") or (base.rstrip(")") if sep else name))))
+            import p2f_unique_pools
+            for slot, jewel in p2f_worn_pob.purchase_jewels(target)[0].items():
+                if jewel.get("incomplete"):
+                    continue
+                name = jewel.get("name") or ""
+                special = p2f_unique_pools.special(name)
+                base = re.search(r"红玉|蓝玉|翡翠|宝钻", name)
+                raw_pairs.append((slot, dict(jewel, name=special or name,
+                    base_type=jewel.get("base_type") or (base[0] if base else ""),
+                    rarity="unique" if special else jewel.get("rarity", "rare"))))
+        elif isinstance(eq_map, dict) and eq_map:
             for sk, iv in eq_map.items():
                 if isinstance(iv, dict):
                     raw_pairs.append((str(sk), iv))
@@ -983,7 +1002,7 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
                         tags.append("高生命")
                     tag_s = f"（{'/'.join(tags[:2])}）" if tags else ""
                     nm = f"稀有{slot_cn}{tag_s}"
-            is_jewel_slot = sl_low.startswith("jewel") or is_wpn_jewel
+            is_jewel_slot = sl_low.startswith("jewel") or is_wpn_jewel or "珠宝" in slot_cn
             is_rand_uniq = evidence.random_unique(nm)
             if is_swap_slot:
                 prio_lbl = "P2副武器组"
@@ -1126,10 +1145,10 @@ def _extract_attr_req_modifiers(my_char: dict[str, Any], include_target_pob: boo
     if include_target_pob:
         dbg_xml = P2F_ROOT / "last_pob_debug.xml"
         gp = P2F_ROOT / "output" / "passive_tree" / "poe2_passive_graph.json"
-        if dbg_xml.exists() and gp.exists():
+        if (character_data.WG_TARGET.get() is not None or dbg_xml.exists()) and gp.exists():
             try:
                 import xml.etree.ElementTree as ET
-                raw_x = dbg_xml.read_text(encoding="utf-8")
+                raw_x = character_data.reference_xml(dbg_xml)
                 root = ET.fromstring(raw_x)
                 spec = root.find(".//Tree/Spec")
                 t_ids = {x.strip() for x in (spec.attrib.get("nodes") or "").split(",") if x.strip()} if spec is not None else set()
@@ -1212,7 +1231,7 @@ def _compute_ai_tree_attr_adjustment() -> dict[str, Any]:
     """
     plan_p = P2F_ROOT / "last_ai_tree_plan.json"
     tree_p = P2F_ROOT / "output" / "passive_tree" / "raw_tree_cn.json"
-    if not plan_p.exists() or not tree_p.exists() or not MY_CHAR_PATH.exists():
+    if character_data.WG_TARGET.get() is not None or not plan_p.exists() or not tree_p.exists() or not MY_CHAR_PATH.exists():
         return {"has_plan": False}
     try:
         plan = json.loads(plan_p.read_text(encoding="utf-8"))

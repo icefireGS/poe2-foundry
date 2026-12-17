@@ -28,9 +28,10 @@ def notable(node):
 
 def expert_request():
     path = ROOT / "last_pob_debug.xml"
-    if not path.exists():
+    import p2f_character_snapshot as cs
+    xml = cs.reference_xml(path)
+    if not xml:
         return "", ""
-    xml = path.read_text(encoding="utf8")
     try:
         root = ET.fromstring(xml)
         build = root.find("Build")
@@ -39,7 +40,7 @@ def expert_request():
         spec = tree.findall("Spec")[int(tree.get("activeSpec", "1")) - 1]
         ids = set(spec.get("nodes", "").split(","))
         seed = ROOT / "last_ai_tree_plan.json"
-        if seed.exists():
+        if seed.exists() and cs.WG_TARGET.get() is None:
             ids.update(json.loads(seed.read_text(encoding="utf8")).get("node_ids", []))
         nodes = bi.passive_nodes_for_class(bi._load_local_passive_graph()["nodes"], cls)
         facts = [
