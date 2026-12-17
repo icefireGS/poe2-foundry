@@ -1,0 +1,356 @@
+"""Finite pool integer model for gear, purchases, attribute points and socketables."""
+
+from __future__ import annotations
+
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import p2f_weapon_sets as ws
+from p2f_purchase_goals import utility
+import p2f_global_needs as needs
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / ".purchase_lib"))
+import pulp as lp
+
+ATTR = ("str", "dex", "int")
+RES = ("fire", "cold", "light", "chaos")
+RUNE = (
+    ("fire", "fire_rune", "沙漠符文", 14, "Fire"),
+    ("cold", "cold_rune", "冰川符文", 14, "Cold"),
+    ("light", "light_rune", "风暴符文", 14, "Lightning"),
+    ("fire", "perf_fire_rune", "完美沙漠符文", 22, "Fire"),
+    ("cold", "perf_cold_rune", "完美冰川符文", 22, "Cold"),
+    ("light", "perf_light_rune", "完美风暴符文", 22, "Lightning"),
+    ("chaos", "chaos_core", "塔卡提的灵核", 13, "Chaos"),
+)
+
+
+def units(value):
+    return round(float(value or 0) * 10)
+
+
+def spent(s):
+    return s["prior"] + sum(s["paid"].values()) + sum(x["cost"] for x in s["retired"])
+
+
+def estimate(s, b, old):
+    """A low quantile of comparable listings, never a credit to cash."""
+    if not old:
+        return None
+    o = b["options"][old]
+    base = o.get("live_base_type")
+    if not base:
+        return None
+    samples = [
+        (v["price_ex"], key)
+        for key, v in b["options"].items()
+        if key
+        and not v.get("owned_location")
+        and key != old
+        and key not in s["excluded"]
+        and key not in s["paid"]
+        and v.get("live_base_type") == base
+        and v.get("corrupted") == o.get("corrupted")
+        and abs(v["quality"] - o["quality"]) <= 8
+    ]
+    if len(samples) < 4:
+        return None
+    # Match P2V's ordinary listing estimator even on standalone installations.
+    prices = sorted(float(price) for price, _ in samples)
+    n = len(prices)
+    if n >= 5:
+        prices = prices[n // 10 : n - n // 5]
+    return units(round(prices[(len(prices) - 1) * 3 // 10], 1))
+
+
+def jewel_slot(slot):
+    return "珠宝" in slot or "jewel" in slot.lower()
+
+
+def solve(s, rescue=False, allow_shortfall=False):
+    """None means proven infeasible. Never treat a timeout as proof of infeasibility."""
+    model = lp.LpProblem("purchase", lp.LpMinimize)
+    rows, choices, locks, prices, free, losses, scores = [], {}, {}, [], [], [], []
+    goal = s.get("goal", "balanced")
+    protected = "defense_score" if goal == "offense" else "offense_score"
+    protection = []
+    same_id = defaultdict(list)
+    deferred = {}
+    enhanced = bool(s.get("_augments"))
+    stats = {k: lp.LpAffineExpression(constant=s["base"][k]) for k in ATTR + RES}
+    holes, swaps = [], {}
+    for i, b in enumerate(s["bundles"]):
+        old = b["lock"]
+        available = {}
+        for key, o in b["options"].items():
+            if b["slot"] == "项链" and "oil_amulets" in s and key not in s["oil_amulets"]:
+                continue
+            if o.get("stale_reserved"):
+                continue
+            if old is not None and old != key and not rescue:
+                continue
+            if key and (key in s["excluded"] or (key in s["paid"] and key != old)):
+                continue
+            if not key and b["required"] and not (old is None and jewel_slot(b["slot"])):
+                continue
+            if key and s["level"] and o["req"].get("req_level", 0) > s["level"]:
+                continue
+            x = lp.LpVariable(f"x{i}_{len(available)}", cat="Binary")
+            available[key] = x
+            if key:
+                same_id[key].append(x)
+                if key not in s["paid"]:
+                    prices.append(units(o["price_ex"]) * x)
+                rows.append(x)
+            holes.append(o["holes"] * x)
+            free.append(o.get("free", o["holes"]) * x)
+            if not enhanced and (old_rune := o.get("replaceable")):
+                y = lp.LpVariable(f"replace_{len(swaps)}", cat="Binary")
+                model += y <= x
+                swaps[i, key] = (y, old_rune)
+                stats[old_rune["stat"]] -= old_rune["amount"] * y
+            for k, amount in o["delta"].items():
+                stats[k] += amount * x
+            scores.append(round(utility(o, goal) * 10) * x)
+            if goal in ("offense", "defense") and key and b["slot"] not in ws.SWAPS:
+                worn = b["options"][""]
+                if protected in worn and protected in o and worn.get("name") != "空位":
+                    protection.append(round((o[protected] - worn[protected]) * 10) * x)
+        if not available:
+            return None
+        if b["required"] and old is None and "" in available:
+            deferred[i] = available[""]
+        choices[i] = available
+        model += lp.lpSum(available.values()) == 1
+        if rescue and old is not None:
+            resale = estimate(s, b, old)
+            paid = s["paid"].get(old, 0)
+            loss = max(0, paid - (resale or 0))
+            changed = 1 - available.get(old, 0)
+            losses.append(loss * changed)
+            locks[i] = (changed, resale, loss)
+    # A wardrobe upgrade can legitimately cost zero. A dedicated jewel search
+    # still needs at least one result, otherwise keep its retry workflow.
+    if not choices:
+        return None
+    if s.get("jewels_only"):
+        if not rows:
+            return None
+        model += lp.lpSum(rows) >= 1
+    for ids in s.get("_rejected", []):
+        model += lp.lpSum(choices[i].get(k, 0) for i, k in enumerate(ids)) <= len(ids) - 1
+    for group in same_id.values():
+        if len(group) > 1:
+            model += lp.lpSum(group) <= 1
+
+    finishes = []
+    for op in s.get("_finishes", []):
+        x = choices[op["index"]].get(op["key"])
+        if x is None:
+            continue
+        y = lp.LpVariable(f"finish_{len(finishes)}", cat="Binary")
+        model += y <= x
+        prices.append(op["cost"] * y)
+        scores.append(op["score"] * y)
+        finishes.append((y, op))
+    aug_vars, aug_attrs = [], {}
+    if enhanced:
+        import p2f_augments
+
+        aug_vars, aug_attrs = p2f_augments.joint(model, s, choices, stats, scores, prices, lp)
+
+    points = {a: lp.LpVariable("point_" + a, 0, s["flex"], cat="Integer") for a in ATTR}
+    model += lp.lpSum(points.values()) <= s["flex"]
+    for a in ATTR:
+        stats[a] += 5 * points[a]
+
+    # Remove the active pair before checking the other weapon groups. A weapon cannot
+    # use its own bonuses to qualify, but its paired item may contribute.
+    shared = {a: stats[a].copy() for a in ATTR}
+    pairs = {slot: {a: lp.LpAffineExpression() for a in ATTR} for slot in ws.SWAPS}
+    for i, available in choices.items():
+        b = s["bundles"][i]
+        slot = b["slot"]
+        for a in ATTR:
+            if slot in ("主手武器", "副手"):
+                shared[a] -= aug_attrs.get(slot, {}).get(a, 0)
+                shared[a] -= lp.lpSum(x * b["options"][key]["own"][a] for key, x in available.items())
+            elif slot in pairs:
+                pairs[slot][a] += lp.lpSum(x * b["options"][key]["own"][a] for key, x in available.items())
+
+    def require(a, need, own, active, values=stats, socket_attrs=None):
+        nonlocal model
+        if not need:
+            return
+        if socket_attrs:
+            values = {k: values[k] - socket_attrs.get(k, 0) for k in ATTR}
+        if s["adaptive"]:
+            tests = [lp.LpVariable(f"adaptive{len(model.constraints)}_{k}", cat="Binary") for k in ATTR]
+            model += lp.lpSum(tests) == active
+            for k, flag in zip(ATTR, tests):
+                model += values[k] >= (need + own.get(k, 0)) * flag
+        else:
+            model += values[a] >= (need + own.get(a, 0)) * active
+
+    for a in ATTR:
+        require(a, int(s["extra"].get(a) or 0), {}, 1)
+        model += stats[a] >= 0
+    for i, available in choices.items():
+        for key, x in available.items():
+            o = s["bundles"][i]["options"][key]
+            for a in ATTR:
+                slot = s["bundles"][i]["slot"]
+                if slot in pairs:
+                    other = ws.SWAPS[ws.SWAPS.index(slot) ^ 1]
+                    values = {k: shared[k] + pairs[other][k] for k in ATTR}
+                    require(a, o["req"].get("req_" + a, 0), {}, x, values)
+                else:
+                    require(a, o["req"].get("req_" + a, 0), o["own"], x, socket_attrs=aug_attrs.get(slot))
+
+    runes, costs = [], []
+    for k, code, name, amount, en in () if enhanced else RUNE:
+        n = lp.LpVariable(code, 0, 20, cat="Integer")
+        runes.append(n)
+        costs.append(n * units(s["rates"][code]))
+        stats[k] += amount * n
+    replaced = lp.lpSum(y for y, _ in swaps.values())
+    model += lp.lpSum(runes) <= lp.lpSum(holes) + replaced
+    model += lp.lpSum(runes) >= replaced
+    deficits = []
+    for k in RES[:3]:
+        if allow_shortfall or s.get("jewels_only"):
+            deficit = lp.LpVariable("missing_" + k, 0)
+            deficits.append(deficit)
+            model += stats[k] + deficit >= 75
+            if s.get("jewels_only"):
+                model += stats[k] >= min(75, s["base"][k])
+        else:
+            model += stats[k] >= 75
+    targets = needs.add_constraints(s, model, lp, choices, stats, aug_vars)
+    chaos_gap = lp.LpVariable("chaos_gap", 0)
+    model += chaos_gap >= s["chaos"] - stats["chaos"]
+    cost = lp.lpSum(prices + costs)
+    total = cost + spent(s)
+    gap = lp.LpVariable("extra_cash", 0, cat="Integer")
+    if s["budget"] is not None:
+        model += total <= s["budget"] + (gap if rescue else 0)
+
+    def minimize(expr, pin=True):
+        nonlocal model
+        objective = lp.lpSum([expr])
+        if not len(objective):
+            return True
+        model.setObjective(objective)
+        status = model.solve(lp.PULP_CBC_CMD(msg=False, timeLimit=12, threads=1))
+        if status == lp.LpStatusInfeasible:
+            return False
+        if status != lp.LpStatusOptimal or model.sol_status != lp.LpSolutionOptimal:
+            raise ValueError("求解超时，未判定无解。请缩小采购范围后重试。")
+        if pin:
+            model += objective <= round(lp.value(objective), 5) + 0.00001
+        return True
+
+    if rescue:
+        if s["budget"] is not None and not minimize(gap):
+            return None
+        if not minimize(lp.lpSum(losses)):
+            return None
+        if not minimize(lp.lpSum(x[0] for x in locks.values())):
+            return None
+    # Every unfilled requested jewel costs one position, regardless of item score.
+    if deferred and not minimize(lp.lpSum(deferred.values())):
+        return None
+    if deficits and not minimize(lp.lpSum(deficits)):
+        return None
+    if goal == "cost" and not minimize(cost):
+        return None
+    if swaps:
+        if not minimize(replaced):
+            return None
+        if not minimize(lp.lpSum(y * r["loss"] for y, r in swaps.values())):
+            return None
+    if goal == "offense":
+        # Preserve current chaos up to the tier target. Extra chaos competes with offense.
+        current_gap = lp.LpVariable("current_chaos_gap", 0)
+        model += current_gap >= min(s["chaos"], s["base"]["chaos"]) - stats["chaos"]
+        if not minimize(current_gap):
+            return None
+        scores.append(-chaos_gap)
+    elif goal != "value" and not minimize(chaos_gap):
+        return None
+    if protection:
+        loss = lp.LpVariable("protected_loss", 0)
+        model += loss >= -lp.lpSum(protection)
+        if not minimize(loss):
+            return None
+    score = lp.lpSum(scores) - 0.01 * lp.lpSum(points.values())
+    if goal == "value":
+        # Fractional optimization over incremental score and new spending (1 E regularizer).
+        baseline = sum(round(utility(b["options"][b["lock"] or ""], goal) * 10) for b in s["bundles"])
+        gain = score - baseline + max(0, s["chaos"] - s["base"]["chaos"]) - chaos_gap
+        ratio = 0
+        for _ in range(8):
+            if not minimize(ratio * cost - gain + 0.00001 * cost, False):
+                return None
+            updated = max(0, lp.value(gain)) / (10 + lp.value(cost))
+            if abs(updated - ratio) < 1e-7:
+                break
+            ratio = updated
+    elif not minimize(-score + 0.00001 * cost, False):
+        return None
+    selected = [next(k for k, x in choices[i].items() if x.value() > 0.5) for i in choices]
+    changes = []
+    for i, (_, resale, loss) in locks.items():
+        b = s["bundles"][i]
+        if selected[i] != b["lock"]:
+            changes.append({"i": i, "old": b["lock"], "resale": resale, "loss": loss})
+    gems = []
+    for n, (k, code, name, amount, en) in zip(runes, RUNE):
+        cnt = round(n.value())
+        if cnt:
+            gems.append(
+                {
+                    "name": name,
+                    "cnt": cnt,
+                    "cost_ex": round(cnt * s["rates"][code], 1),
+                    "pob_line": f"+{cnt * amount}% to {en} Resistance",
+                }
+            )
+    # The LP pools equivalent armour sockets. Assign concrete locations only after selection.
+    locations, placements, removed = [], [], []
+    names = [g["name"] for g in gems for _ in range(g["cnt"])]
+    for i, key in enumerate(selected):
+        b = s["bundles"][i]
+        o = b["options"][key]
+        slot = b["slot"]
+        count = o.get("free", o["holes"])
+        locations.extend([(int(bool(key)), slot, "空孔")] * count)
+        locations.extend([(2, slot, "打孔")] * (o["holes"] - count))
+        if (i, key) in swaps:
+            y, old_rune = swaps[i, key]
+            if y.value() > 0.5:
+                placements.append(dict(slot=slot, action="替换", name=names.pop(), **old_rune))
+                removed.append(f"-{old_rune['amount']}% to {old_rune['en']} Resistance")
+    for name, (_, slot, action) in zip(names, sorted(locations)):
+        placements.append(dict(slot=slot, action=action, name=name))
+    if enhanced:
+        p2f_augments.materialize(s, selected, aug_vars, gems, placements, removed)
+    full = round(lp.value(total))
+    return {
+        "ids": selected,
+        "achieved": {k: round(lp.value(v), 2) for k, v in targets.items()},
+        "deferred": [i for i in deferred if not selected[i]],
+        "changes": changes,
+        "total": full,
+        "extra": max(0, full - s["budget"]) if s["budget"] is not None else 0,
+        "stats": {k: round(lp.value(v), 1) for k, v in stats.items()},
+        "points": {k: round(x.value()) for k, x in points.items()},
+        "sockets": 0,
+        "placements": placements,
+        "removed_rune_lines": removed,
+        "res_gaps": {k: round(75 - lp.value(stats[k]), 1) for k in RES[:3] if lp.value(stats[k]) < 75},
+        "runes": gems,
+        "finishes": [op for y, op in finishes if y.value() > 0.5],
+    }

@@ -31,6 +31,12 @@ import web_ui
 
 p2f_build_importer.install_into_p2f()
 p2f_shopping_list.install_into_p2f()
+import p2f_purchase_panel
+p2f_purchase_panel.install()
+import p2f_build_profiles
+p2f_build_profiles.install()
+import p2f_expert_pob
+p2f_expert_pob.install()
 
 if __name__ == "__main__":
     raise SystemExit(web_ui.main())

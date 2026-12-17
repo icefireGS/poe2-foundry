@@ -7,6 +7,8 @@ AI 的价值上限取决于这些工具的正确性：模型只负责挑工具�
 from __future__ import annotations
 
 import sys
+import json
+import inspect
 import unittest
 from pathlib import Path
 
@@ -63,6 +65,27 @@ class ToolTests(unittest.TestCase):
         self.assertLessEqual(len(res["items"]), 3)
         if res["grouped_count"] > 3:
             self.assertTrue(res["truncated"])
+
+    def test_search_mods_schema_and_range(self):
+        schema = next(t["function"] for t in agent_demo.TOOLS if t["function"]["name"] == "search_mods")
+        self.assertEqual(set(schema["parameters"]["properties"]), set(inspect.signature(self.db.search_mods).parameters))
+        levels = sorted({m["level"] for m in self.db.mods if isinstance(m["level"], int)})
+        low, high = levels[2], levels[5]
+        for bounds in ({"min_ilvl": low}, {"min_ilvl": low, "max_ilvl": high},
+                       {"min_ilvl": str(low), "max_ilvl": low}):
+            result = json.loads(agent_demo.dispatch_tool(self.db, "search_mods", bounds))
+            upper = bounds.get("max_ilvl", levels[-1])
+            expected = sum(low <= m["level"] <= upper for m in self.db.mods if isinstance(m["level"], int))
+            self.assertEqual(result["matched_raw_rows"], expected)
+            self.assertTrue(result["items"])
+            for row in result["items"]:
+                self.assertTrue(low <= row["level"] <= upper)
+
+    def test_search_mods_invalid_arguments_return_tool_error(self):
+        for args in ({"min_ilvl": 80, "max_ilvl": 30}, {"min_ilvl": -1},
+                     {"min_ilvl": "bad"}, {"min_ilvl": True}, {"unknown_filter": 1}):
+            result = json.loads(agent_demo.dispatch_tool(self.db, "search_mods", args))
+            self.assertIn("error", result)
 
     def test_search_mods_max_ilvl_filter(self):
         res = self.db.search_mods(max_ilvl=10, limit=200)

@@ -14,6 +14,9 @@ import concurrent.futures
 import json
 from typing import Callable
 
+import p2f_character_snapshot as character_data
+import p2f_bd
+
 from agent_demo import (
     CUSTOM_LOGIC_PATH,
     DOC_PATH,
@@ -42,7 +45,7 @@ EXPERT_META = {
     },
     "skill": {
         "label": "技能 & 连线专家",
-        "tools": ["search_skills", "get_skill_detail", "rank_skills_by_level", "search_mechanism"],
+        "tools": ["search_skills", "get_skill_detail", "check_support_compatibility", "rank_skills_by_level", "search_mechanism"],
     },
     "passive": {
         "label": "天赋树专家",
@@ -93,6 +96,7 @@ def build_expert_prompt(expert_key: str, concise: bool = True, for_multi: bool =
         return (
             "你是《流放之路2》（PoE2）**装备与做装专家**。\n"
             "你的职责是查询普通/稀有装备词缀、全量 1,827 件装备底材（`search_bases`）、全部 31 个部位 337 条瓦尔宝珠腐化附魔（`search_vaal_enchants`）、55 件常规做装通货与工艺预兆（`search_crafting`）、暗金装备以及洗练权重概率。**只回答装备、底材、词缀与做装相关内容，不要主动扯无关技能**。\n"
+            "自用做装属于 P2F 整套 BD 求解。将现穿、P2V 自用商店页和市集装备同场比较，自用页装备按零购入价，材料费照计。仅以实算确认的确定性加工进入预算，禁止用随机结果满足硬约束。卖货工艺交给 P2V。\n"
             "遇到「堆叠某属性换取输出/防御」时，优先调用 `search_mechanism(..., scope='equipment')` 拿全确定性装备清单；算洗练概率必须调用 `calc_mod_probability`。\n"
             f"{common_rules}"
             f"{logic_block}\n"
@@ -103,11 +107,13 @@ def build_expert_prompt(expert_key: str, concise: bool = True, for_multi: bool =
     if expert_key == "skill":
         return (
             "你是《流放之路2》（PoE2）**技能与连线专家**。\n"
-            "你的职责是查询全量 1119 个技能宝石、精神/增益宝石和辅助宝石（含 1—40 级数值表与 Supported By）。**只回答技能、精神增益与辅助宝石相关内容，不要主动扯装备和暗金**。\n"
+            "你的职责是查询全量技能宝石、精神/增益宝石和辅助宝石（含 1—40 级数值表与 Supported By）。**只回答技能、精神增益与辅助宝石相关内容，不要主动扯装备和暗金**。\n"
             "规则：\n"
             "1. 遇到「什么技能 X 级倍率/点伤/蓝耗最高」时，必须调用 `rank_skills_by_level` 全量排行。\n"
             "2. 遇到「什么技能能通过某属性（魔力/生命等）获得伤害/防御」时，必须调用 `search_mechanism(..., scope='skills')`（会一并扫描主动、精神增益和辅助宝石，绝不漏掉大法师等精神宝石）。\n"
             "3. 需要具体某级数值或可连辅助列表时，调用 `get_skill_detail`。\n"
+            "4. 判断指定辅助能否连接时，必须调用 check_support_compatibility 逐阶核实。以内部类型和实际兼容表为准，不可用显示标签、推荐列表或截断结果推断不能连接。冲突或缺失时说明未确认，尊重游戏实测。\n"
+            "5. 可辅助、效果适用与实际收益分别回答。伤害基数不可增幅不能直接推出点燃强度无效，不能仅凭主技能面板判断触发或持续伤害收益。\n"
             f"{common_rules}"
             f"{logic_block}"
         )
@@ -202,6 +208,7 @@ def _summarize_tool(fn_name: str, result_obj: dict) -> dict:
     return {"matched_count": result_obj.get("matched_count", 0)}
 
 
+@character_data.bind
 def run_expert(
     db: ModDatabase,
     expert_key: str,
@@ -222,8 +229,16 @@ def run_expert(
     context_window = rs["context_window"]
     meta = EXPERT_META[expert_key]
     tools = [TOOLS_BY_NAME[n] for n in meta["tools"]]
+    prompt = build_expert_prompt(expert_key, concise=concise, for_multi=for_multi)
+    if character_data.ninja.ACTIVE.get():
+        prompt += "\n" + character_data.ninja.context()
+    if not for_multi:
+        prompt += p2f_bd.PROMPT
+    frame = character_data.ACTIVE.get()
+    if frame:
+        prompt += "\n" + character_data.context(frame, expert_key)
     messages, _dropped = prepare_messages(
-        build_expert_prompt(expert_key, concise=concise, for_multi=for_multi),
+        prompt,
         task_messages,
         context_window=context_window,
         reserve_tokens=rs["max_output_tokens"],
@@ -401,7 +416,7 @@ def synthesize_reports(
         + (f"\n参考用户底层逻辑：\n{logic}\n" if logic else "")
     )
     msgs = [
-        {"role": "system", "content": synth_prompt},
+        {"role": "system", "content": synth_prompt + p2f_bd.PROMPT},
         {"role": "user", "content": f"用户问题：{latest_q}\n\n以下是各专家查库报告：\n\n{reports_text}"},
     ]
     import urllib.request
@@ -458,6 +473,7 @@ def run_multi_agent(
     if is_cancelled():
         return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
 
+    character_frame = character_data.pin(db, user_messages)
     # --- 路径 A：单专家快查（直接用主模型一步出结果） ---
     if plan.get("route") == "single":
         exp_key = plan["expert"]
@@ -465,7 +481,7 @@ def run_multi_agent(
             on_progress(f"直达【{EXPERT_META[exp_key]['label']}】…")
         res = run_expert(
             db, exp_key, user_messages, base_url, api_key, model, is_cancelled,
-            on_progress=on_progress, concise=concise, for_multi=False,
+            on_progress=on_progress, concise=concise, for_multi=False, character_frame=character_frame,
         )
         if res.get("cancelled"):
             return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
@@ -502,7 +518,7 @@ def run_multi_agent(
         sub_msgs = user_messages[:-1] + [{"role": "user", "content": f"原问题：{latest_q}\n只回答你负责的领域，精简列出查库事实。"}]
         r = run_expert(
             db, ek, sub_msgs, base_url, api_key, expert_model, is_cancelled,
-            on_progress=on_progress, concise=concise, for_multi=True,
+            on_progress=on_progress, concise=concise, for_multi=True, character_frame=character_frame,
         )
         r["task"] = sub_task
         return r

@@ -5,10 +5,15 @@ P2F 零侵入扩展插件：PoB 2 分享码 / pobb.in 链接 / poe.ninja 链接�
 - 通过运行时挂载注入 agent_demo 与 multi_agent，不修改官方文件，免疫 P2F 在线更新覆盖
 """
 from __future__ import annotations
+import p2f_weapon_sets as ws
+import p2f_character_snapshot as character_data
 
 import base64
+import math
 import json
+import copy
 import re
+import p2f_resistance as resistance
 import threading
 import time
 import urllib.parse
@@ -111,13 +116,15 @@ MY_CHAR_TOOL_SCHEMA: dict[str, Any] = {
         "parameters": {
             "type": "object",
             "properties": {
+                "section": {"type":"string", "enum":list(character_data.SECTIONS), "description":"读取本轮角色快照。raw_ 为国服脱敏源结构，原始 socket 从0开始。target_ 为独立的目标 PoB 文件数据，不能借用其孔数。"},
+                "index": {"type":"integer","minimum":1,"description":"忍者网 target_raw_* 和网页分区按页读取，其他列表按记录读取，从1开始。技能按组号查，避免超长被截断。"},
                 "share_url": {
                     "type": "string",
                     "description": "可选：新的 WeGame 角色分享链接（https://www.wegame.com.cn/helper/poe2/#/share/...）；不传则读取已绑定的国服角色",
                 },
                 "refresh": {
                     "type": "boolean",
-                    "description": "是否实时从 WeGame 刷新最新装备与等级（默认 true）",
+                    "description": "未绑定本轮快照时是否实时刷新。本轮已绑定的专家共享一次读取结果。",
                 },
             },
         },
@@ -172,7 +179,7 @@ PLAN_TREE_TOOL_SCHEMA: dict[str, Any] = {
                 "priority_targets": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "按优先级从高到低排列的必点/核心基石与大点名称列表（中/英文均可，如 ['巨人之血', '炽焰武臂', '剧烈爆发', '烈焰看守者', '宏伟巨剑', '残酷无情']）",
+                    "description": "按优先级从高到低排列的必点/核心基石与大点名称列表（中/英文均可，如 ['巨人之血', '炽焰武臂', '剧烈爆发', '烈焰看守者', '宏伟巨剑', '胆识与荣耀']）",
                 },
                 "ascendancy_targets": {
                     "type": "array",
@@ -287,7 +294,9 @@ def _translate_unique(db: Any, name: str) -> str:
 
 _EXTRA_SKILL_CN_MAP: dict[str, str] = {
     "infernal step": "地狱步伐",
-    "blood of the arena": "竞技场之血",
+    "blood of the arena": "斗场之血",
+    "blades of the blackguard": "乌旗守卫之刃",
+    "sand of the dunes": "大漠之沙",
     "forge of the molten one": "熔炉之铸",
     "infernal empowerment": "炼狱强化",
 }
@@ -457,6 +466,45 @@ def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
     }
 
 
+def target_reference(root):
+    """Keep exported values tied to the original selection even if the skill sweep changes it."""
+    build = root.find("Build")
+    if build is None:
+        return {}
+    values = {ps.get("stat"): ps.get("value") for ps in build.findall("PlayerStat")}
+    try:
+        group = int(build.get("mainSocketGroup", ""))
+        stats = {k: float(values[k]) for k in ("CombinedDPS", "TotalEHP", "Spirit", "SpiritUnreserved") if k in values}
+        if not all(map(math.isfinite, stats.values())) or stats["CombinedDPS"] <= 0 or stats["TotalEHP"] <= 0:
+            return {}
+    except (ValueError, KeyError, TypeError):
+        return {}
+    context = ws.describe(root)
+    n = context["active"]
+    row = next((g for g in context["groups"] if g["group"] == group), None)
+    if not row or not row["enabled"] or not row["skill"] or (row["flags"] and not row["flags"].get(n)):
+        return {}
+    config = root.find("Config")
+    flags = {}
+    if config is not None:
+        active = config.get("activeConfigSet", "1")
+        cs = next((c for c in config.findall("ConfigSet") if c.get("id") == active), config)
+        for v in cs.findall("Input"):
+            name = v.get("name", "")
+            if name.startswith("quest"):
+                continue
+            if v.get("boolean") == "true":
+                flags[name] = True
+            elif v.get("number") or v.get("string"):
+                flags[name] = v.get("number") or v.get("string")
+    return dict(level=build.get("level"), weapon_set=n, group=group, skill=row["skill"],
+                conditions=flags, **stats)
+
+
+TARGET_RULE = ("目标仅作参考，按同武器组、同技能和相同战斗条件比较 CombinedDPS 与 TotalEHP，"
+               "标明等级差异，禁止累加各组输出。精魂为负先核查导出任务奖励、总精魂、辅助倍率及武器组，禁止据此判定玩家缺精魂。")
+
+
 def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
     root = ET.fromstring(xml_text)
 
@@ -464,10 +512,10 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
     build_el = root.find("Build")
     overview: dict[str, Any] = {}
     stats_keep = {
-        "Level", "Life", "EnergyShield", "Mana", "Spirit", "TotalDPS", "CombinedDPS",
+        "Level", "Life", "EnergyShield", "Mana", "Spirit", "SpiritUnreserved", "TotalDPS", "CombinedDPS",
         "FullDPS", "TotalDotDPS", "IgniteDPS", "BleedDPS", "PoisonDPS", "AverageDamage",
         "Speed", "CritChance", "CritMultiplier", "HitChance", "Armour", "Evasion",
-        "FireResist", "ColdResist", "LightningResist", "ChaosResist", "TotalEHP", "EffectiveBlockChance",
+        *resistance.FIELDS, "TotalEHP", "EffectiveBlockChance",
     }
     stats: dict[str, str] = {}
     if build_el is not None:
@@ -476,6 +524,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
             "class": build_el.attrib.get("className", ""),
             "ascendancy": build_el.attrib.get("ascendClassName", ""),
             "main_socket_group": build_el.attrib.get("mainSocketGroup", ""),
+            "weapon_set": str(ws.active(root.find("Items"))),
         }
         for ps in build_el.findall("PlayerStat"):
             sname = ps.attrib.get("stat", "")
@@ -542,6 +591,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
                         gname = gname.rsplit("/", 1)[-1]
                     gems.append({
                         "name": _translate_skill(db, gname),
+                        "raw_name": gname,
                         "level": g.attrib.get("level", ""),
                         "quality": g.attrib.get("quality", "0"),
                         "enabled": g_enabled,
@@ -549,6 +599,8 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
                 if gems or source_attr or sk.attrib.get("label"):
                     skill_groups.append({
                         "pob_group_idx": raw_sk_idx,
+                        "weapon_sets": [n for n,on in ws.bindings(sk).items() if on] if ws.bindings(sk) else None,
+                        "weapon_flags": {str(n):on for n,on in ws.bindings(sk).items()},
                         "slot": sk.attrib.get("slot", ""),
                         "label": sk.attrib.get("label", ""),
                         "source": source_attr,
@@ -646,8 +698,11 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
             f"原始 PoB XML 中仅有 {len(skill_groups)} 组技能且面板 DPS=0，大概率主输出技能（如 1.0 新职业/新武器技能）在 poe.ninja 导出 PoB 码时被丢弃！切勿将战旗/光环/战吼/反伤误判为 BD 核心输出技能！"
         )
 
+    from p2f_expert_pob import remember
     return {
         "ok": True,
+        "pob_snapshot": remember(xml_text),
+        "target_reference": target_reference(root),
         "source_type": "pob_code",
         "overview": overview,
         "stats": stats,
@@ -659,6 +714,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
         "skill_groups": skill_groups,
         "passive_tree": {
             "total_allocated_nodes": total_nodes,
+            "weapon_set_nodes": ws.nodes(ws.spec(root)),
             "node_ids": node_ids,
             "ascendancy_nodes": asc_nodes,
             "keystones": keystones,
@@ -752,6 +808,8 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
     st = parsed.get("stats") or {}
     lines: list[str] = []
     lines.append("### 【已由 P2F 后端完整解码的 PoB2 角色构筑档案（100% 未截断）】")
+    if parsed.get("pob_snapshot"):
+        lines.append(f"<!--P2F-PoB:{parsed['pob_snapshot']}-->")
     lines.append(
         "> **数据权威说明**：下方穿戴装备的完整词缀直接解码自官方/poe.ninja 角色导出的 PoB2 数据（为 1.0 游戏内真实数值）。"
         "若个别 1.0 新暗金（如 `Molten Tenet`）尚未录入本地图鉴，请直接依据本档案给出的真实词缀分析，不要将其判为“不可核对/不可参考”；"
@@ -761,9 +819,17 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
         f"- **职业/升华**：{ov.get('class', '?')} / {ov.get('ascendancy', '?')}（等级 {ov.get('level', '?')}）"
     )
     if st:
+        totals = resistance.totals(st)
+        if any(t is not None for t in totals):
+            lines.append("- 目标 PoB 抗性（生效 / 未封顶总值） " + "、".join(
+                f"{label} {st.get(e+'Resist','?')}% / {float(t):g}%"
+                for label,e,t in zip("火冰电混",resistance.ELEMENTS,totals) if t is not None))
         stat_str = " | ".join(f"{k}:{v}" for k, v in st.items() if str(v).strip() not in ("", "0", "0.0"))
         if stat_str:
             lines.append(f"- **核心面板**：{stat_str}")
+
+    if ref := parsed.get("target_reference"):
+        lines.append("- 目标原始导出面板 " + json.dumps(ref, ensure_ascii=False) + "。" + TARGET_RULE)
 
     warns = parsed.get("export_warnings") or []
     if warns:
@@ -776,7 +842,9 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
     equipped = parsed.get("equipped_items") or {}
     if equipped:
         lines.append("\n#### 1. 穿戴装备与完整词缀（含面板与符文）")
+        lines.append(f"当前武器组{ov.get('weapon_set','?')}。各组武器和专属天赋分开生效，禁止跨组叠加。")
         for slot, it in equipped.items():
+            slot = ws.canonical(slot)
             rar = it.get("rarity", "")
             nm = it.get("name", "")
             props = it.get("props") or []
@@ -812,6 +880,12 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
                     else ""
                 )
             status_tag = "" if sg.get("enabled", True) else "[未激活/切换态]"
+            bound = sg.get("weapon_sets")
+            if sg.get("pob_group_idx"):
+                status_tag += f"[组号{g_no}]"
+            if (sg.get("source") or "").startswith("Item:"):
+                status_tag += "[装备授予 " + sg["source"].split(":",2)[-1] + "]"
+            status_tag += "[武器组" + ("/".join(map(str,bound)) if bound else ("未确认" if bound is None else "未勾选")) + "]"
             gem_parts = []
             for g in sg.get("gems") or []:
                 lv = g.get("level")
@@ -828,6 +902,11 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
     pt = parsed.get("passive_tree") or {}
     if pt:
         lines.append(f"\n#### 3. 天赋树与升华节点（共点选 {pt.get('total_allocated_nodes', 0)} 个节点，未匹配 {pt.get('unmatched_nodes', 0)} 个）")
+        if pt.get("weapon_set_nodes"):
+            graph = _load_local_passive_graph().get("nodes", {})
+            for group_key, ids in pt["weapon_set_nodes"].items():
+                labels = [f"{graph.get(nid,{}).get('n') or '未匹配'}({nid})" for nid in ids]
+                lines.append(f"- 武器组{group_key[-1]}专属天赋 " + ("、".join(labels) or "无"))
         asc = pt.get("ascendancy_nodes") or []
         if asc:
             lines.append("- **升华节点**：")
@@ -844,6 +923,10 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
         if nots:
             lines.append("- **核心大点(Notable)**：" + "、".join(n["name"] for n in nots))
 
+    from p2f_build_profiles import from_build, hint
+    reference = hint(from_build(parsed))
+    if reference:
+        lines.extend(["", reference])
     return "\n".join(lines)
 
 
@@ -957,6 +1040,8 @@ def preprocess_user_messages(
                     xml_text = _decode_pob_code(pob_code)
                     if "<PathOfBuilding" in xml_text:
                         parsed = _parse_pob_xml(xml_text, db)
+                        from p2f_ninja_samples import register
+                        register(xml_text,url_m.group(0))
                         _LAST_PARSED_BUILD = parsed
                         md_profile = format_build_as_markdown(parsed)
                         try:
@@ -1014,6 +1099,8 @@ def run_import_build_code(db: Any, source: str) -> dict[str, Any]:
             pob_code = _fetch_remote_pob_raw(url_found)
             xml_text = _decode_pob_code(pob_code)
             res = _parse_pob_xml(xml_text, db)
+            from p2f_ninja_samples import register
+            register(xml_text,url_found)
             res["source_url"] = url_found
             _LAST_PARSED_BUILD = res
             return res
@@ -1122,6 +1209,23 @@ def _clean_frontend_page_text(raw_text: str, max_chars: int = 5500) -> str:
     if len(text) > max_chars:
         text = text[:max_chars] + "\n...(前端其余辅助信息已精简)"
     return text
+
+
+def _merge_frontend_skills(original, frontend):
+    """Keep XML group indices and explicit bindings. Append only additional occurrences."""
+    def main_name(group):
+        gem = (group.get("gems") or [{}])[0]
+        return str(gem.get("raw_name") or gem.get("name") or "").casefold()
+
+    remaining = list(original)
+    merged = list(original)
+    for group in frontend:
+        match = next((g for g in remaining if main_name(g) and main_name(g) == main_name(group)), None)
+        if match:
+            remaining.remove(match)
+        else:
+            merged.append(group)
+    return merged
 
 
 def _parse_poeninja_skills_text(skills_text: str, page_text: str, db: Any) -> list[dict[str, Any]]:
@@ -1402,12 +1506,16 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
 
     # 3. 融合 PoB 与前端实时数据
     pob_calc_md = ""
+    patch_notes = []
+    snapshot_xml = None
     if parsed_pob is not None:
-        # 3a. 若前端抓取到的技能组比 PoB 多，直接用前端完整技能组替换残缺的 PoB 技能组（绝不盲目把第 1 组标为【主技能】！）
+        snapshot_xml = xml_text
+        # 保留 XML 组号和武器绑定，补入前端额外技能。
         pob_sgs = parsed_pob.get("skill_groups") or []
         if len(fe_skill_groups) > len(pob_sgs):
-            parsed_pob["skill_groups"] = fe_skill_groups
-            parsed_pob["overview"]["main_socket_group"] = ""
+            parsed_pob["skill_groups"] = _merge_frontend_skills(pob_sgs, fe_skill_groups)
+            if not pob_sgs:
+                parsed_pob["overview"]["main_socket_group"] = ""
             # 清除“技能残缺”告警，保留武器是否补全状态
             parsed_pob["export_warnings"] = [
                 w for w in (parsed_pob.get("export_warnings") or [])
@@ -1487,13 +1595,16 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
             import p2f_pob_calc as _pc
             _dbg_xml_p = Path(__file__).resolve().parent / "last_pob_debug.xml"
             if _dbg_xml_p.exists():
-                raw_xml = _dbg_xml_p.read_text(encoding="utf-8")
+                raw_xml = xml_text
                 patched_xml, patch_notes = _pc.patch_pob_xml_with_frontend(
                     raw_xml,
                     fe_skill_groups=parsed_pob.get("skill_groups") or [],
                     fe_uniques=fe_uniques,
                 )
                 _dbg_xml_p.write_text(patched_xml, encoding="utf-8")
+                from p2f_expert_pob import remember
+                parsed_pob["pob_snapshot"] = remember(patched_xml)
+                snapshot_xml = patched_xml
 
                 # 标注武器自带技能（如地狱步伐）并在单次 2.5s 内实算全部主力技能组 DPS，彻底杜绝幻觉误判主输出！
                 sgs_now = parsed_pob.get("skill_groups") or []
@@ -1530,7 +1641,10 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                             break
                     if owner:
                         sg["is_weapon_granted"] = owner
-                    dr = dps_by_grp.get(idx_i)
+                    active_set = int(parsed_pob["overview"].get("weapon_set", 1))
+                    dr = dps_by_grp.get(sg.get("pob_group_idx") or idx_i)
+                    if not sg.get("enabled", True) or (sg.get("weapon_flags") and active_set not in sg["weapon_sets"]):
+                        dr = None
                     sc = max(float((dr or {}).get("CombinedDPS") or 0), float((dr or {}).get("TotalDPS") or 0))
                     # 若在 URL 搜索参数中显式指定了技能，或非武器自带且 DPS 更高，优先为主输出
                     eff_sc = sc * (1.15 if (g0_raw and g0_raw in url_skills_low) else 1.0) * (0.85 if owner else 1.0)
@@ -1564,10 +1678,10 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                         "TotalDPS", "CombinedDPS", "Speed", "CritChance", "CritMultiplier", "HitChance",
                         "ManaCost", "ManaRegenRecovery", "Life", "EnergyShield", "Mana",
                         "Armour", "Evasion", "EffectiveBlockChance",
-                        "FireResist", "ColdResist", "LightningResist", "ChaosResist", "TotalEHP",
+                        *resistance.FIELDS, "TotalEHP",
                     ):
                         v_s = st_sync.get(k_s)
-                        if v_s is not None and v_s != 0:
+                        if v_s is not None and (v_s != 0 or k_s in resistance.FIELDS):
                             synced_top[k_s] = round(v_s, 2) if isinstance(v_s, float) else v_s
                     if synced_top:
                         parsed_pob["stats"] = synced_top
@@ -1650,10 +1764,13 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 pass
 
         _LAST_PARSED_BUILD = parsed_pob
+        from p2f_ninja_samples import register
+        if snapshot_xml:
+            register(snapshot_xml,url)
         unified_md = format_build_as_markdown(parsed_pob)
         # 注入已解码的 1.0 升华多选分支与武器组 1/2/3 专精分配明细（让专家精准知道每组武器套分配与子分支真实词条）
         _pt_ids_for_md = list((parsed_pob.get("passive_tree") or {}).get("node_ids") or [])
-        _asc_ch_md = _extract_asc_choices(_pt_ids_for_md, page_text=page_text) if _pt_ids_for_md else []
+        _asc_ch_md = _extract_asc_choices(_pt_ids_for_md, xml_text=snapshot_xml or xml_text, page_text=page_text) if _pt_ids_for_md else []
         if _asc_ch_md:
             unified_md += "\n\n#### 3.5 升华多选分支与武器组 1/2/3 专精分配（官方 PoB/前端精确解码）\n" + "\n".join(
                 f"- **{c['parent_name']}** → 已选 **{c['choice']}**：{' ; '.join(c.get('stats') or [])}"
@@ -1801,9 +1918,21 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 "class_name": str(_ov_t.get("class") or ""),
                 "ascendancy": str(_ov_t.get("ascendancy") or ""),
                 "node_ids": _pt_ids,
-                "asc_choices": _extract_asc_choices(_pt_ids, page_text=page_text),
+                "weapon_set_nodes": parsed_pob["passive_tree"].get("weapon_set_nodes", {}),
+                "asc_choices": _extract_asc_choices(_pt_ids, xml_text=snapshot_xml or xml_text, page_text=page_text),
                 "label": f"导入BD: {_ov_t.get('ascendancy') or _ov_t.get('class') or '?'} Lv.{_ov_t.get('level','?')}",
             }
+
+    ninja_key = None
+    try:
+        ninja_key = character_data.ninja.save(
+            payload, xml_text if parsed_pob is not None else "", snapshot_xml, patch_notes
+        )
+        if ninja_key:
+            final_prompt += f"\n<!--P2F-Ninja:{ninja_key}-->"
+    except (OSError, ValueError) as exc:
+        print(f"[扩展导入] 忍者网原始文档保存失败 {exc}", flush=True)
+        final_prompt += "\n忍者网原始文档保存失败，无法核对补全前数据。"
 
     # 落盘方便调试检查
     try:
@@ -1823,6 +1952,7 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
     return {
         "prompt": final_prompt,
         "summary": short_summary,
+        "ninja_snapshot": ninja_key,
         "has_pob": parsed_pob is not None,
         "matched_uniques": matched_u_cnt,
         "matched_skills": matched_s_cnt,
@@ -1863,7 +1993,8 @@ def _load_pob2_class_switchable_nodes() -> dict[str, dict[str, dict[str, Any]]]:
     if _POB2_CLASS_SWITCHABLE_CACHE is not None:
         return _POB2_CLASS_SWITCHABLE_CACHE
     by_class: dict[str, dict[str, dict[str, Any]]] = {}
-    pob_tree_lua = Path(r"C:\Users\11969\.gemini\antigravity\scratch\pob2\TreeData\1_0\tree.lua")
+    from p2f_pob_calc import POB2_DIR
+    pob_tree_lua = POB2_DIR / "TreeData" / "1_0" / "tree.lua"
     if not pob_tree_lua.exists():
         _POB2_CLASS_SWITCHABLE_CACHE = by_class
         return by_class
@@ -1907,6 +2038,53 @@ def get_class_switchable_overrides(class_or_asc: str) -> dict[str, dict[str, Any
         if any(k in s for k in kws):
             return all_sw.get(canon, {})
     return {}
+
+
+def passive_nodes_for_class(nodes, hint):
+    """Keep the shared graph immutable. Both planner and tool fields use the same variant."""
+    overrides = get_class_switchable_overrides(hint)
+    if not overrides:
+        return nodes
+    view = nodes.copy()
+    for nid, variant in overrides.items():
+        if nid not in nodes:
+            continue
+        row = nodes[nid]
+        name = variant["name"]
+        original = row.get("name", "")
+        if original.split("(")[0].strip() == variant["name_en"]:
+            name = original
+        stats = list(variant["stats"])
+        view[nid] = dict(row, name=name, n=name, stats=stats, s=stats)
+    return view
+
+
+def _passive_tool_view(db, args):
+    hint = args.pop("class_name", "") or args.get("ascendancy")
+    start = args.get("start")
+    if not hint and start in db.passive_class_starts:
+        hint = start
+    base = Path(__file__).resolve().parent
+    if not hint:
+        try:
+            build = ET.parse(base / "last_pob_debug.xml").find("Build")
+            hint = build.get("className") or build.get("ascendClassName")
+        except (OSError, ET.ParseError, AttributeError):
+            pass
+    if not hint:
+        try:
+            char = character_data.current_or_file(base / "my_cn_character.json")
+            hint = char["overview"]["class"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    view = copy.copy(db)
+    view.passive_nodes = passive_nodes_for_class(db.passive_nodes, hint)
+    view.passive_valid_list = [view.passive_nodes[str(n["id"])] for n in db.passive_valid_list]
+    kws = args.get("keywords")
+    if isinstance(kws, list) and len(kws) == 1 and str(kws[0]).isdecimal():
+        view.passive_valid_list = [n for n in view.passive_valid_list if str(n["id"]) == str(kws[0])]
+        args["keywords"] = []
+    return view
 
 
 def _clean_ggg_markup(s: str) -> str:
@@ -1968,7 +2146,9 @@ def _load_raw_variant_choices_index() -> dict[str, Any]:
 
 
 _ASC_CHOICE_CN_HINTS: dict[str, str] = {
-    "pit fighter": "角斗士 (赋予: 竞技场之血)",
+    "pit fighter": "角斗士 (赋予: 斗场之血)",
+    "blackguard training": "乌旗守卫训练 (赋予: 乌旗守卫之刃)",
+    "slumborn cunning": "陋巷机谋 (赋予: 大漠之沙)",
     "abundance": "丰盈 (生命偷取可溢出最大生命)",
     "life leech can overflow maximum life": "生命偷取可以溢出最大生命",
     "80% less amount of life leeched while on full life": "满血时生命偷取量总降 80%",
@@ -2008,12 +2188,27 @@ def _extract_asc_choices(
         i_a = page_text.lower().find("ascendancy")
         asc_block_low = page_text[max(0, i_a) : i_a + 1800].lower() if i_a >= 0 else page_text[:2000].lower()
 
+    import xml.etree.ElementTree as ET
+    effects = {}
+    if xml_text:
+        try:
+            tree = ET.fromstring(xml_text).find("Tree")
+            if tree is not None:
+                spec = tree.findall("Spec")[int(tree.get("activeSpec", "1")) - 1]
+                effects = {x.get("nodeId"): x.get("effectId") for x in spec.findall("Overrides/VariantOverride")}
+        except (ET.ParseError, ValueError, IndexError):
+            pass
     for pid, choices_arr in (vidx.get("by_parent_id") or {}).items():
         if pid not in alloc_set or pid in seen_pid:
             continue
         matched_rec = None
         for rec in choices_arr:
             cnm = rec["choice_name"].lower()
+            if pid in effects:
+                if str(rec["effect_id"]) == effects[pid]:
+                    matched_rec = rec
+                    break
+                continue
             if asc_block_low and re.search(rf"\b{re.escape(cnm)}\b", asc_block_low):
                 matched_rec = rec
                 break
@@ -2058,7 +2253,7 @@ def _extract_asc_choices(
         if xml_text and "<PathOfBuilding" in xml_text:
             try:
                 root = ET.fromstring(xml_text)
-                spec = root.find(".//Tree/Spec")
+                spec = ws.spec(root)
                 if spec is not None:
                     for ws_no in (1, 2, 3):
                         ws_el = spec.find(f"WeaponSet{ws_no}")
@@ -2142,6 +2337,7 @@ def run_plan_passive_tree_for_budget(
     ascendancy: str = "",
     fill_from_target_pob: bool = True,
     plan_title: str = "",
+    publish: bool = True,
 ) -> dict[str, Any]:
     """
     基于本地 5,157 节点真实天赋图，严格按 budget_points 规划现阶段可执行天赋树：
@@ -2168,7 +2364,7 @@ def run_plan_passive_tree_for_budget(
     my_file = base_dir / "my_cn_character.json"
     if my_file.exists():
         try:
-            mc = json.loads(my_file.read_text(encoding="utf-8"))
+            mc = character_data.current_or_file(my_file)
             my_ov = mc.get("overview") or {}
             my_lvl = int(my_ov.get("level") or 0)
             my_cls_hint = str(my_ov.get("class") or "")
@@ -2218,8 +2414,12 @@ def run_plan_passive_tree_for_budget(
     for cg in g.get("class_groups") or []:
         for a in cg.get("ascendancies") or []:
             if want_asc and _m(a.get("name", ""), want_asc):
+                parent = re.sub(r"[0-9]+$", "", str(a.get("id") or ""))
+                parent_name = next((nm for nm in cg["names"] if nm.split("(")[0] == parent), cg["names"][0])
+                if class_name and not ascendancy and not _m(parent_name, class_name):
+                    continue
                 start_main = str(cg.get("start") or "")
-                chosen_cls = str((cg.get("names") or [""])[0])
+                chosen_cls = parent_name
                 chosen_asc = str(a.get("name") or "")
                 start_asc = str(a.get("start") or "")
                 break
@@ -2229,12 +2429,14 @@ def run_plan_passive_tree_for_budget(
         for cg in g.get("class_groups") or []:
             if any(_m(nm, want_cls) for nm in (cg.get("names") or [])):
                 start_main = str(cg.get("start") or "")
-                chosen_cls = str((cg.get("names") or [""])[0])
+                chosen_cls = next(nm for nm in cg["names"] if _m(nm, want_cls))
                 break
     if not start_main:
         cg0 = (g.get("class_groups") or [{}])[0]
         start_main = str(cg0.get("start") or "")
         chosen_cls = str((cg0.get("names") or ["?"])[0])
+
+    nodes = passive_nodes_for_class(nodes, chosen_cls)
 
     # 3. 节点名称解析器（中/英文精准匹配，优先大点/基石）
     def _resolve_node(q: str, want_asc_pool: bool) -> str | None:
@@ -2338,6 +2540,7 @@ def run_plan_passive_tree_for_budget(
     deferred: list[dict[str, Any]] = []
     unresolved: list[str] = []
 
+    priority_node_ids = set()
     for raw_t in (priority_targets or []):
         tid = _resolve_node(raw_t, want_asc_pool=False)
         if not tid:
@@ -2356,6 +2559,7 @@ def run_plan_passive_tree_for_budget(
         cost = len(path)
         if spent + cost <= budget_points:
             alloc_main.update(path)
+            priority_node_ids.add(tid)
             included.append({"name": nd.get("n"), "added_points": cost, "cum_points": len(alloc_main) - 1, "source": "专家核心指定"})
         else:
             deferred.append({
@@ -2542,7 +2746,7 @@ def run_plan_passive_tree_for_budget(
     _mc_p = base_dir / "my_cn_character.json"
     if _mc_p.exists():
         try:
-            _mc_j = json.loads(_mc_p.read_text(encoding="utf-8"))
+            _mc_j = character_data.current_or_file(_mc_p)
             _mine_am = dict(((_mc_j.get("passive_tree") or {}).get("attr_choices")) or {})
         except Exception:
             pass
@@ -2556,6 +2760,7 @@ def run_plan_passive_tree_for_budget(
         "class_name": chosen_cls,
         "ascendancy": chosen_asc,
         "node_ids": all_plan_ids,
+        "priority_node_ids": sorted(priority_node_ids),
         "asc_choices": _extract_asc_choices(all_plan_ids),
         "attr_choices": plan_attr_choices,
         "budget_points": budget_points,
@@ -2566,6 +2771,8 @@ def run_plan_passive_tree_for_budget(
         "add_count": len(to_add),
         "label": label,
     }
+    if not publish:
+        return plan_payload
     try:
         (base_dir / "last_ai_tree_plan.json").write_text(json.dumps(plan_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -2701,7 +2908,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
             try:
                 root = ET.fromstring(dbg_xml.read_text(encoding="utf-8"))
                 b_el = root.find("Build")
-                spec = root.find(".//Tree/Spec")
+                spec = ws.spec(root)
                 ids = [x.strip() for x in (spec.attrib.get("nodes") or "").split(",") if x.strip()] if spec is not None else []
                 if ids:
                     cls_n = (b_el.attrib.get("className") or "") if b_el is not None else ""
@@ -2720,7 +2927,7 @@ def get_saved_tree_sync_payload() -> dict[str, Any]:
     my_file = base_dir / "my_cn_character.json"
     if my_file.exists():
         try:
-            mc = json.loads(my_file.read_text(encoding="utf-8"))
+            mc = character_data.current_or_file(my_file)
             ov = mc.get("overview") or {}
             pt = mc.get("passive_tree") or {}
             m_ids = [str(x) for x in (pt.get("node_ids") or []) if str(x).strip()]
@@ -2814,7 +3021,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     if (!el) {
       el = document.createElement("div");
       el.id = "p2f-ext-toast";
-      el.style.cssText = "position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99999;"
+      el.style.cssText = "pointer-events:none;position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99999;"
         + "background:#1b2822;color:#7ee787;border:1px solid #2ea043;padding:10px 18px;border-radius:8px;"
         + "font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,0.45);transition:opacity .25s;";
       document.body.appendChild(el);
@@ -3001,6 +3208,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       if (typeof ensureTreeLoaded !== "function" || typeof TREE === "undefined") return false;
       if (openTreeTab && typeof switchLeftTab === "function") switchLeftTab("tree");
       await ensureTreeLoaded();
+      if (!TREE.loaded) { showExtToast("天赋树加载失败，请重试"); return false; }
 
       // 保存本次同步的多选分支 / +5 能力小点覆盖，供职业切换覆盖重置后重新叠加。
       const ascChoices = Array.isArray(ts.asc_choices) ? ts.asc_choices : [];
@@ -3112,7 +3320,8 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
           }
         }
       }
-      if (anointCandidates.length === 1) {
+      if (ts.anoint && TREE.nodes[ts.anoint]) TREE.anointId = String(ts.anoint);
+      else if (anointCandidates.length === 1) {
         TREE.anointId = anointCandidates[0];
       }
 
@@ -3136,6 +3345,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     }
   }
 
+  window.p2fShowPurchaseTree = plan => syncImportedPassiveTree(plan, true);
   function renderAscChoicesCard(ascChoices) {
     try {
       window.__P2F_LAST_ASC_CHOICES = Array.isArray(ascChoices) ? ascChoices : [];
@@ -3214,6 +3424,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
   }
 
   function applyExtItem(item) {
+    window.dispatchEvent(new Event("p2f-import"));
     const inp = document.getElementById("chat-input");
     if (!inp) return;
     try {
@@ -3223,11 +3434,12 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       }
     } catch (e) {}
     inp.value = item.prompt || "";
+    if (item.has_pob || item.tree_sync) window.bdPanel?.imported(inp.value);
     inp.dispatchEvent(new Event("input", { bubbles: true }));
     inp.focus();
     const extra = (item.has_pob ? "（前端数据+PoB天赋已融合）" : "（前端实时数据）");
     showExtToast("已从浏览器扩展导入：" + (item.summary || "构筑") + " " + extra);
-    if (item.tree_sync && item.tree_sync.node_ids && item.tree_sync.node_ids.length) {
+    if (!item.purchase_pending && item.tree_sync && item.tree_sync.node_ids && item.tree_sync.node_ids.length) {
       syncImportedPassiveTree(item.tree_sync, false);
     }
     if (item.auto_send && typeof sendChat === "function") {
@@ -3392,6 +3604,9 @@ def run_calc_pob_dps(
                 try:
                     ext_pl = json.loads(ext_json_p.read_text(encoding="utf-8"))
                     fe_sgs = _parse_poeninja_skills_text(str(ext_pl.get("skills_text") or ""), str(ext_pl.get("page_text") or ""), db)
+                    original = _parse_pob_xml(xml_text, db).get("skill_groups", [])
+                    if len(fe_sgs) > len(original):
+                        fe_sgs = _merge_frontend_skills(original, fe_sgs)
                     fe_uni = _match_unique_by_hints(db, ext_pl)
                     new_xml, patch_notes = p2f_pob_calc.patch_pob_xml_with_frontend(xml_text, fe_skill_groups=fe_sgs, fe_uniques=fe_uni)
                     if patch_notes:
@@ -3436,19 +3651,28 @@ def run_check_pob2_update(apply: bool = False) -> dict[str, Any]:
         return {"ok": False, "error": f"PoB2 更新检查失败: {e}"}
 
 
-def run_get_my_cn_character(db: Any, share_url: str = "", refresh: bool = True) -> dict[str, Any]:
+def run_get_my_cn_character(db: Any, share_url: str = "", refresh: bool = True, section=None, index=None) -> dict[str, Any]:
     try:
         import p2f_wegame_importer as _wgi
         su = (share_url or "").strip()
-        if su:
+        if section in character_data.SECTIONS and section.startswith("target_"):
+            return character_data.target_section(section,index)
+        pinned = character_data.ACTIVE.get()
+        if pinned is not None and not su:
+            res = pinned
+        elif su:
             res = _wgi.fetch_and_parse_wegame_character(su, db=db, save_as_mine=True)
         else:
             res = _wgi.load_saved_my_character(db=db, refresh=bool(refresh))
-        # 返回精简结构 + 完整中文 Markdown（省 token 且信息 100% 完整）
+        if section:
+            frame = res if pinned is res else (character_data.read(res.get("character_snapshot")) or res)
+            return character_data.section(frame,section,index)
         if res.get("ok"):
             return {
                 "ok": True,
-                "overview": res.get("overview"),
+                "overview": character_data.clean(res.get("overview")),
+                "character_snapshot": res.get("character_snapshot"),
+                "skill_groups": res.get("skill_groups"),
                 "stats": res.get("stats"),
                 "ingame_dps": res.get("ingame_dps"),
                 "markdown": res.get("markdown") or _wgi.format_wegame_character_markdown(res),
@@ -3540,6 +3764,13 @@ def install_into_p2f() -> None:
         if not any(t.get("function", {}).get("name") == t_name for t in agent_demo.TOOLS):
             agent_demo.TOOLS.append(t_schema)
 
+    for tool in agent_demo.TOOLS:
+        fn = tool.get("function", {})
+        if fn.get("name") in ("search_passives", "shortest_passive_path"):
+            fn["parameters"]["properties"]["class_name"] = {
+                "type": "string", "description": "当前职业或升华，用于区分共享位置的不同天赋。默认使用目标 PoB 职业。"
+            }
+
     # 2. 注入 multi_agent.TOOLS_BY_NAME 和所有专家工具集
     for t_name, t_schema in (
         (TOOL_NAME, TOOL_SCHEMA),
@@ -3561,8 +3792,15 @@ def install_into_p2f() -> None:
 
         def wrapped_dispatch(db: Any, name: str, args: dict) -> str:
             a = args or {}
+            if name in ("search_passives", "shortest_passive_path"):
+                params = dict(a)
+                return orig_dispatch(_passive_tool_view(db, params), name, params)
             if name == TOOL_NAME:
                 res = run_import_build_code(db, str(a.get("source", "")))
+                from p2f_build_profiles import from_build, hint
+                reference = hint(from_build(res))
+                if reference:
+                    res = dict(res, build_reference=reference)
                 return json.dumps(res, ensure_ascii=False)
             if name == CALC_TOOL_NAME:
                 res = run_calc_pob_dps(
@@ -3581,6 +3819,7 @@ def install_into_p2f() -> None:
                     db,
                     share_url=str(a.get("share_url", "")),
                     refresh=bool(a.get("refresh", True)),
+                    section=a.get("section"), index=a.get("index"),
                 )
                 return json.dumps(res, ensure_ascii=False)
             if name == PLAN_TREE_TOOL_NAME:
@@ -3609,7 +3848,8 @@ def install_into_p2f() -> None:
 
         def wrapped_run_chat(user_messages: Any, *args: Any, **kwargs: Any):
             processed = preprocess_user_messages(web_ui.DB, user_messages)
-            return orig_run_chat(processed, *args, **kwargs)
+            from p2f_bd import attach_import
+            return attach_import(orig_run_chat(processed, *args, **kwargs), processed)
 
         wrapped_run_chat._p2f_pob_wrapped = True  # type: ignore[attr-defined]
         web_ui.run_chat = wrapped_run_chat
@@ -3620,7 +3860,8 @@ def install_into_p2f() -> None:
         def wrapped_run_multi(db: Any, user_messages: Any, *args: Any, **kwargs: Any):
             cb = kwargs.get("on_progress")
             processed = preprocess_user_messages(db, user_messages, on_progress=cb)
-            return orig_run_multi(db, processed, *args, **kwargs)
+            from p2f_bd import attach_import
+            return attach_import(orig_run_multi(db, processed, *args, **kwargs), processed)
 
         wrapped_run_multi._p2f_pob_wrapped = True  # type: ignore[attr-defined]
         multi_agent.run_multi_agent = wrapped_run_multi
@@ -3758,7 +3999,21 @@ def install_into_p2f() -> None:
             if path_only == "/api/ext_import":
                 try:
                     payload = handler_self._read_json()
+                    slots = payload.get("buy_slots") if payload.get("budget") else None
+                    goal = payload.get("optimization_goal") if payload.get("budget") else None
+                    if slots is not None or goal is not None:
+                        import p2f_purchase_panel as panel
+                        if slots is not None:
+                            slots = panel.validate_scope(slots)
+                        if goal is not None:
+                            panel.goals.validate_goal(goal)
                     res = build_prompt_from_ext_payload(web_ui.DB, payload or {})
+                    if payload.get("budget"):
+                        res["purchase_pending"] = True
+                    if slots is not None or goal is not None:
+                        with panel.LOCK:
+                            panel.save({**panel.read("scope"),"slots": slots if slots is not None else panel.scope(),
+                                        "goal": goal or panel.preference()}, "scope")
                     with _EXT_LOCK:
                         _EXT_SEQ += 1
                         item = {"id": _EXT_SEQ, "ts": time.time(), **res}
@@ -3775,6 +4030,7 @@ def install_into_p2f() -> None:
                         "id": item["id"],
                         "summary": item["summary"],
                         "has_pob": item["has_pob"],
+                        "ninja_snapshot": item.get("ninja_snapshot"),
                         "matched_uniques": item["matched_uniques"],
                         "matched_skills": item["matched_skills"],
                     })

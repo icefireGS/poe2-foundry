@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+import p2f_character_snapshot as snapshots
 
 WEGAME_API_BASE = "https://www.wegame.com.cn/api/v1/wegame.pallas.poe2.Profile"
 WEGAME_SHARE_RE = re.compile(
@@ -111,7 +112,7 @@ def _merge_missing_rings_from_cache(
         sl = str(it.get("slot") or "")
         nm = str(it.get("name") or "")
         if sl in ring_slots and sl not in new_slots and nm and nm not in new_names:
-            equipped_list.append(dict(it))
+            equipped_list.append(dict(it, raw_index=None, from_cache=True))
             new_names.add(nm)
             added = True
     if added:
@@ -172,6 +173,16 @@ def extract_wegame_share_code(text: str) -> tuple[str | None, str | None]:
 
 
 def _post_wegame(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return _read_wegame(endpoint, payload)
+    except ValueError as exc:
+        if "WG_COMM_ERR_SEND" not in str(exc):
+            raise
+        time.sleep(0.25)
+        return _read_wegame(endpoint, payload)
+
+
+def _read_wegame(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
     url = f"{WEGAME_API_BASE}/{endpoint}"
     req = urllib.request.Request(
         url,
@@ -206,8 +217,14 @@ def _extract_mod_list(raw_mods: Any, prefix: str = "") -> list[str]:
     return out
 
 
+def skill_level(value):
+    value = str(value or "").strip()
+    capped = re.fullmatch(r"(\d+)\s*[(（]最高等级[)）]", value)
+    return capped[1] if capped else value
+
+
 def _format_item_props(props: Any) -> list[str]:
-    keep_kw = ("伤害", "暴击", "每秒攻击", "护甲", "闪避", "能量护盾", "格挡", "精魂", "品质")
+    keep_kw = ("Quality", "催化剂", "Catalyst", "伤害", "暴击", "每秒攻击", "护甲", "闪避", "能量护盾", "格挡", "精魂", "品质")
     out: list[str] = []
     if not isinstance(props, list):
         return out
@@ -300,7 +317,7 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
     equip_sorted = sorted(equip_raw, key=_slot_rank)
     equipped_list: list[dict[str, Any]] = []
     flask_idx = 0
-    for it in equip_sorted:
+    for raw_index, it in enumerate(equip_sorted, 1):
         if not isinstance(it, dict):
             continue
         inv = str(it.get("inventoryId") or "Other")
@@ -328,13 +345,24 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         for si in it.get("socketedItems") or []:
             if isinstance(si, dict):
                 rn = strip_poe_markup(si.get("baseType") or si.get("typeLine") or "")
-                if rn:
-                    sock_runes.append(rn)
+                if si.get("socket") is None and (si.get("frameType") == 4 or si.get("gemTabs")):
+                    continue
+                sock_runes.append(rn or "未知镶嵌物")
+        from p2f_augments import jewel_only
+        jewel = jewel_only(dict(name=display_name, mods=mods))
         if sock_runes:
-            props.append("符文:" + "/".join(sock_runes))
+            props.append(("宝石:" if jewel else "符文:") + "/".join(sock_runes))
 
         equipped_list.append({
             "slot": slot_label,
+            "raw_index": raw_index,
+            # WeGame omits sockets on undrilled gear. A legacy cache omits this normalized field.
+            "sockets": len(it["sockets"]) if isinstance(it.get("sockets"), list) else int(it.get("sockets") or 0),
+            "corrupted": bool(it.get("corrupted")),
+            "mirrored": bool(it.get("duplicated") or it.get("mirrored")),
+            "socketed_items": sock_runes,
+            "sanctified": bool(it.get("sanctified")),
+            "socket_kind": "jewel" if jewel else "augment",
             "rarity": rar,
             "name": display_name,
             "ilvl": it.get("ilvl", ""),
@@ -351,6 +379,7 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         if not main_name:
             continue
         lv = ""
+        quality = None
         cost = ""
         for p in sk.get("properties") or []:
             if not isinstance(p, dict):
@@ -359,7 +388,9 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
             vals = p.get("values") or []
             val0 = strip_poe_markup(str(vals[0][0])) if vals and isinstance(vals[0], list) and vals[0] else ""
             if pn == "等级" and val0:
-                lv = val0
+                lv = skill_level(val0)
+            elif "品质" in pn and (match := re.search(r"(\d+)%", val0)):
+                quality = int(match[1])
             elif pn in ("消耗", "保留") and val0:
                 cost = f"{pn}:{val0}"
         supports = []
@@ -370,7 +401,10 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
                     supports.append(sn)
         skill_groups.append({
             "main": main_name,
+            "group": len(skill_groups)+1,
+            **snapshots.sockets(sk),
             "level": lv,
+            "quality": quality,
             "cost": cost,
             "supports": supports,
         })
@@ -553,6 +587,15 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         },
     }
 
+    if save_as_mine:
+        snapshots.carry_confirmations(old_saved, parsed)
+        parsed["character_snapshot"] = snapshots.save(parsed, {
+            "skills": [sk for sk in skills_raw if isinstance(sk, dict) and strip_poe_markup(sk.get("baseType") or sk.get("typeLine") or "")],
+            "equipment": equip_sorted, "passives": talent_raw, "jewels": jewels_raw, "stats": key_data,
+        })
+    if not save_as_mine:
+        # Keep original nested jewel rolls available to the read-only PoB reconstruction.
+        parsed["raw"] = {"equipment": equip_sorted, "jewels": jewels_raw, "passives": talent_raw}
     md = format_wegame_character_markdown(parsed)
     parsed["markdown"] = md
 
@@ -571,13 +614,21 @@ def format_wegame_character_markdown(parsed: dict[str, Any]) -> str:
     st = parsed.get("stats") or {}
     dps_list = parsed.get("ingame_dps") or []
     lines: list[str] = []
+    if parsed.get("character_snapshot"):
+        lines.append(f"<!--P2F-Character:{parsed['character_snapshot']}-->")
     lines.append("### 【我的国服当前角色档案（来自 WeGame 官方实时分享）】")
     lines.append(
-        f"- **角色 / 账号**：{ov.get('name', '?')}（{ov.get('account', '')}）| **职业**：{ov.get('class', '?')} Lv.{ov.get('level', '?')} | **赛季**：{ov.get('league', '')} | **同步时间**：{ov.get('fetched_at', '')}"
+        f"- **角色**：{ov.get('name', '?')} | **职业**：{ov.get('class', '?')} Lv.{ov.get('level', '?')} | **赛季**：{ov.get('league', '')} | **同步时间**：{ov.get('fetched_at', '')}"
     )
     stat_str = " | ".join(f"{k}:{v}" for k, v in st.items() if str(v).strip())
     if stat_str:
         lines.append(f"- **生存与基础面板**：{stat_str}")
+        lines.append("- WeGame 抗性为生效值，未返回未封顶总抗。达到上限时不可直接据此推算换装损失。")
+    from p2f_quest_panel import reservation
+    costs = reservation(parsed.get("skill_groups") or [])
+    if costs:
+        detail = "、".join(f"{name} {cost}" for name, cost in costs)
+        lines.append(f"- WeGame 精魂总量 {st.get('精魂') or '未知'}。技能基础保留 {detail}，合计 {sum(v for _, v in costs)}。未确认实际启用、辅助倍率及武器组，不能直接推断剩余精魂。")
     if dps_list:
         dps_str = " | ".join(f"{d['skill']}: {d['dps']} DPS" for d in dps_list)
         lines.append(f"- **游戏内实时技能 DPS**：{dps_str}")
@@ -612,6 +663,22 @@ def format_wegame_character_markdown(parsed: dict[str, Any]) -> str:
             cost_s = f" [{sg['cost']}]" if sg.get("cost") else ""
             sups = sg.get("supports") or []
             sup_s = (" + " + " + ".join(sups)) if sups else ""
+            count = sg.get("socket_count")
+            if count is not None:
+                sup_s += f"（共 {count} 个辅助孔，接口返回 {sg.get('reported_count', len(sups))} 颗"
+                missing = sg.get("unreported_slots", sg.get("empty_slots"))
+                confirmed = sg.get("user_confirmed_slots") or []
+                for i in confirmed:
+                    sup_s += f"，第 {i} 孔用户确认：{sg['support_slots'][i-1]}"
+                if missing:
+                    unknown = [i for i in missing if i not in confirmed]
+                    if unknown:
+                        sup_s += "，第 " + "、".join(map(str, unknown)) + " 孔未识别"
+                elif missing is None:
+                    sup_s += "，孔位对应关系未知"
+                sup_s += "）"
+            else:
+                sup_s += "（总孔数未知）"
             lines.append(f"- **技能组{idx}**：{sg.get('main','')}{lv_s}{cost_s}{sup_s}")
 
     pt = parsed.get("passive_tree") or {}
@@ -651,7 +718,9 @@ def load_saved_my_character(db: Any = None, refresh: bool = False) -> dict[str, 
             "error": "尚未绑定你的国服角色。请从 WeGame → 流放之路2 → 数据 → 角色 → 点「一键分享」，把链接发过来即可自动绑定！",
         }
     try:
-        saved = json.loads(MY_CHAR_FILE.read_text(encoding="utf-8"))
+        saved = snapshots.upgrade_slots(json.loads(MY_CHAR_FILE.read_text(encoding="utf-8")))
+        if saved.get("ok") and not saved.get("markdown"):
+            saved["markdown"] = format_wegame_character_markdown(saved)
     except Exception as e:
         return {"ok": False, "error": f"读取本地角色档案失败: {e}"}
 

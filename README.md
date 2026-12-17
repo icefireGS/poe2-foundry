@@ -1,3 +1,5 @@
+> **插件版** 请先阅读 [独立安装和自检指南](PORTABLE.md)。Windows 使用 `start_full.bat` 加载交互采购、BD 和专家扩展。基础版启动方式见下文。
+
 <p align="center">
   <img src="assets/poe2-foundry-readme-banner.jpg" alt="PoE2 Foundry (P2F) Banner" width="100%" />
 </p>
@@ -12,7 +14,7 @@
 
 <p align="center">
   <strong>P2F（PoE2 Foundry）</strong> 是一个面向《流放之路 2》的 <strong>本地优先（Local-First）领域 Agent Harness 与全量离线图鉴工作台</strong>。<br/>
-  零第三方依赖，纯 Python 标准库驱动；将全量装备词缀、暗金、技能等级表、天赋树图算法与多专家 AI 协作融为一体。
+  基础版由 Python 标准库驱动，插件版采购使用 PuLP；将全量装备词缀、暗金、技能等级表、天赋树图算法与多专家 AI 协作融为一体。
 </p>
 
 ---
@@ -132,10 +134,10 @@ flowchart LR
 
 > 📖 第一次使用？先看 **[图文教程 TUTORIAL.md](TUTORIAL.md)**（也可直接打开自包含网页版 `TUTORIAL.html`）：安装、接入模型、九大图鉴、天赋算点全流程，均配界面截图。
 
-### 1. 环境要求
+### 1. 基础版环境要求
 - **Python 3.9+**（零第三方依赖，不需要 `pip install` 任何包）
 
-### 2. 克隆并一键启动
+### 2. 上游基础版启动
 ```bash
 git clone https://github.com/11wonder/poe2-foundry.git
 cd poe2-foundry
@@ -163,10 +165,11 @@ python3 shortcut.py
 
 ## 运行测试
 
-测试同样零第三方依赖（只用标准库 `unittest`；装了 pytest 也能直接跑）：
+插件版测试需要安装 `requirements-purchase.txt`。依赖 P2V 或 PoB 真实文件的集成测试需要对应环境。
 
 ```bash
-# 标准库（任意 Python 3.9+ 可用）
+# 插件版使用 Python 3.10+
+python3 -m pip install -r requirements-purchase.txt
 python3 -m unittest discover -s tests -t .
 
 # 或使用 pytest
@@ -182,7 +185,7 @@ python3 -m pytest tests -q
 欢迎通过 Fork + Pull Request 参与共建：
 
 - **按功能切分分支**：开发新功能或修复建议单独开分支，保持 `main` 随时可运行。
-- **提交前跑通测试**：`python3 -m unittest discover -s tests -t .`（零第三方依赖）。
+- **提交前跑通测试**：`python3 -m unittest discover -s tests -t .`。
 - **离线数据校验**：若通过 `scrape_poe2db_*.py` 刷新了 `output/` 数据，请运行 `python3 data_health.py` 完成结构自检。
 
 ---
@@ -255,7 +258,7 @@ poe2-foundry/
 ├── DESIGN.md                 # Obsidian Foundry 前端设计系统规范
 ├── CHANGELOG.md              # 版本更新日志
 ├── scrape_poe2db_*.py        # 面向 poe2db.tw/cn 的离线数据抓取脚本集
-├── tests/                    # 回归测试（零依赖 unittest，pytest 兼容）
+├── tests/                    # 回归测试（unittest，pytest 兼容）
 ├── assets/                   # 品牌横幅、P2F 浮雕图标与界面截图
 └── output/                   # 结构化本地离线数据库、自定义逻辑与运行时参数
 ```

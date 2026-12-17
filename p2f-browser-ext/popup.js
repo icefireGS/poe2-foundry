@@ -17,6 +17,35 @@ const elBtnCookie = document.getElementById("btn-sync-cookie");
 const elMsg = document.getElementById("msg-box");
 
 let activeTab = null;
+const slotNames = ["主手武器","副手","头盔","胸甲","手套","鞋子","项链","左戒","右戒","腰带","珠宝","武器组2主手","武器组2副手","武器组3主手","武器组3副手"];
+const purchaseGoal = document.getElementById("purchase-goal");
+purchaseGoal.value = localStorage.getItem("p2f_purchase_goal") || "";
+purchaseGoal.onchange = () => localStorage.setItem("p2f_purchase_goal", purchaseGoal.value);
+let buySlots = null;
+try {
+  const stored = JSON.parse(localStorage.getItem("p2f_buy_slots") || "null");
+  if (Array.isArray(stored)) buySlots = slotNames.filter(s => stored.includes(s));
+} catch {}
+const scopeGrid = document.getElementById("scope-slots");
+for (const name of slotNames) {
+  const label = document.createElement("label");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.value = name;
+  label.append(box, name);
+  scopeGrid.append(label);
+}
+function updateScope(slots) {
+  buySlots = slots;
+  for (const box of scopeGrid.querySelectorAll("input")) box.checked = !!slots?.includes(box.value);
+  document.getElementById("scope-title").textContent = "采购范围 · " +
+    (slots === null ? "跟随 P2F" : slots.join(" / ") || "按构筑全部");
+  localStorage.setItem("p2f_buy_slots",JSON.stringify(slots));
+}
+scopeGrid.onchange = () => updateScope(Array.from(scopeGrid.querySelectorAll("input:checked"),x=>x.value));
+document.getElementById("scope-all").onclick = () => updateScope([]);
+document.getElementById("scope-follow").onclick = () => updateScope(null);
+updateScope(buySlots);
 
 function showMsg(kind, text) {
   elMsg.className = "msg " + kind;
@@ -270,14 +299,14 @@ function extractPageBuildData() {
     url,
     title,
     pob_code: pobCode,
-    trade_items: tradeItems.slice(0, 30),
+    trade_items: tradeItems,
     img_src_hints: Array.from(new Set(imgSrcHints)).slice(0, 40),
     equip_img_urls: Array.from(new Set(equipImgUrls)).slice(0, 40),
-    items: items.slice(0, 30),
-    skills_text: skillsText.slice(0, 4000),
+    items: items,
+    skills_text: skillsText,
     skills: [],
-    candidates: Array.from(candSet).slice(0, 150),
-    page_text: pageText.slice(0, 14000),
+    candidates: Array.from(candSet),
+    page_text: pageText,
   };
 }
 
@@ -329,12 +358,21 @@ elBtn.addEventListener("click", async () => {
     const manualPob = (elPobOpt.value || "").trim();
     if (manualPob) {
       extracted.pob_code = manualPob;
+      extracted.manual_pob = true;
     }
     const rawQuestion = (elQuestion.value || "").trim();
     const budgetVal = elBudgetOpt ? (elBudgetOpt.value || "").trim() : "";
     if (budgetVal) {
       const baseQ = rawQuestion || "请深度拆解这套 BD 的核心机制、主输出技能与辅助连线逻辑、关键暗金/装备协同、升华与天赋路线，并给出成型优先级与避坑建议";
-      extracted.question = `${baseQ}；并在拆解完成后直接按总预算【${budgetVal}】执行权重拆解与国服实盘比价，生成预算内最优采购清单与可点击市集链接！`;
+      extracted.question = `${baseQ}；并在拆解完成后直接按总预算【${budgetVal}】执行权重拆解与国服实盘比价，在交互面板展示采购结果，聊天不要列清单。`;
+      if (purchaseGoal.value) {
+        extracted.optimization_goal = purchaseGoal.value;
+        extracted.question += " 采购方向采用"+purchaseGoal.selectedOptions[0].text+"。";
+      }
+      if (buySlots !== null) {
+        extracted.buy_slots = buySlots;
+        if (buySlots.length) extracted.question += " 允许按需采购"+buySlots.join("、")+"，范围内可保留现穿或空位，其他保留现穿。";
+      }
     } else {
       extracted.question = rawQuestion;
     }
@@ -358,6 +396,7 @@ elBtn.addEventListener("click", async () => {
       "ok",
       `✅ 导入成功！识别到 ${data.matched_uniques} 件暗金、${data.matched_skills} 颗技能` +
         (data.has_pob ? "（含 PoB 完整天赋树）" : "") +
+        (data.ninja_snapshot ? "，已保存原始文档" : "") +
         "，正在切到 P2F…"
     );
     setTimeout(() => {

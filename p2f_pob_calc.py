@@ -10,12 +10,18 @@ PoB2 本地无头计算引擎 & 增量更新器（零第三方依赖）
 from __future__ import annotations
 
 import argparse
+import contextvars
+import functools
+import queue
+import threading
 import base64
 import ctypes
 import hashlib
 import json
 import os
 import re
+import p2f_resistance as resistance
+import p2f_affixes as affixes
 import subprocess
 import sys
 import tempfile
@@ -26,7 +32,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-POB2_DIR = Path(r"C:\Users\11969\.gemini\antigravity\scratch\pob2")
+from p2f_paths import POB2_DIR
 P2F_DIR = Path(__file__).resolve().parent
 GITHUB_REPO = "PathOfBuildingCommunity/PathOfBuilding-PoE2"
 
@@ -35,12 +41,13 @@ _BASE_CN_TO_EN_CACHE: dict[str, str] | None = None
 _SKILL_CN_TO_EN_CACHE: dict[str, str] | None = None
 
 STAT_KEYS = [
+    "Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt",
     "TotalDPS", "CombinedDPS", "FullDPS", "TotalDotDPS", "IgniteDPS", "BleedDPS", "PoisonDPS",
     "AverageDamage", "Speed", "CritChance", "CritMultiplier", "HitChance",
-    "ManaCost", "LifeCost", "ManaRegenRecovery",
+    "ManaCost", "LifeCost", "ManaRegenRecovery", "LifeRegenRecovery", "Accuracy",
     "Life", "EnergyShield", "Mana", "Spirit", "SpiritUnreserved",
     "Armour", "Evasion", "PhysicalDamageReduction", "EffectiveBlockChance",
-    "FireResist", "ColdResist", "LightningResist", "ChaosResist",
+    *resistance.FIELDS,
     "TotalEHP", "PhysicalMaximumHitTaken", "FireMaximumHitTaken",
     "ColdMaximumHitTaken", "LightningMaximumHitTaken", "ChaosMaximumHitTaken",
     "EffectiveMovementSpeedMod",
@@ -291,6 +298,9 @@ def _load_skill_cn_to_en() -> dict[str, str]:
         "闪现打击": "Flicker Strike",
         "熔炉之铸": "Forge of the Molten One",
         "竞技场之血": "Blood of the Arena",
+        "斗场之血": "Blood of the Arena",
+        "乌旗守卫之刃": "Blades of the Blackguard",
+        "大漠之沙": "Sand of the Dunes",
     }
     sp = P2F_DIR / "output" / "skills" / "poe2_skills.jsonl"
     if sp.exists():
@@ -327,8 +337,12 @@ def _cn_mod_to_pob_en(mod_text: str) -> str | None:
         )
 
     s = _mid(s)
-    if "没有物理伤害" in s:
-        return "Deals no Physical Damage"
+    if affixes.indirect(s) or not resistance.personal_line(s):
+        return None
+    if stats := affixes.flat(s):
+        return "\n".join(affixes.stat_lines(stats))
+    if s == "没有物理伤害":
+        return "No Physical Damage"
     if "总是点燃满生命" in s:
         return "Always Ignite Full Life Enemies on Hit"
 
@@ -362,15 +376,6 @@ def _cn_mod_to_pob_en(mod_text: str) -> str | None:
     if m:
         v = m.group(1) or m.group(2)
         return f"+{v} to maximum Life"
-
-    m = re.search(r"(火焰|冰霜|闪电|混沌)抗性\s*\+(\d+)%", s)
-    if m:
-        em = {"火焰": "Fire", "冰霜": "Cold", "闪电": "Lightning", "混沌": "Chaos"}[m.group(1)]
-        return f"+{m.group(2)}% to {em} Resistance"
-
-    m = re.search(r"(?:所有|全)元素抗性\s*\+(\d+)%", s)
-    if m:
-        return f"+{m.group(1)}% to all Elemental Resistances"
 
     m = re.search(r"获得技能[:：]\s*等级\s*(\d+)\s*(.+)", s)
     if m:
@@ -473,8 +478,7 @@ def patch_pob_xml_with_frontend(
     # 2. 用前端完整技能组同步补全 PoB2 <Skills>/<SkillSet>（保持组序号 1-to-1 对齐）
     skills_el = root.find("Skills")
     if skills_el is not None and fe_skill_groups:
-        sset = skills_el.find("SkillSet")
-        container = sset if sset is not None else skills_el
+        container = next((e for e in skills_el.findall("SkillSet") if e.get("id") == skills_el.get("activeSkillSet","1")), skills_el)
         old_skills = list(container.findall("Skill"))
         if len(fe_skill_groups) > len(old_skills):
             # 备份旧组用于保留找不到 Gems.lua 条目的特殊宝石
@@ -489,6 +493,12 @@ def patch_pob_xml_with_frontend(
 
             patched_cnt = 0
             for fsg in fe_skill_groups:
+                original = fsg.get("pob_group_idx")
+                if isinstance(original, int) and 1 <= original <= len(old_skills):
+                    # Preserve the full XML group, including source, disabled gems and weapon flags.
+                    container.append(old_skills[original-1])
+                    patched_cnt += 1
+                    continue
                 gems_in = fsg.get("gems") or []
                 first_raw = str((gems_in[0].get("raw_name") if gems_in else "") or "").strip().lower()
                 sg_el = ET.SubElement(
@@ -613,6 +623,8 @@ def _run_lua_calc_in_process(
     xml_mod_path: str | None = None,
     pin_group: bool = False,
     batch_items: list[tuple[str, str]] | None = None,
+    session=None,
+    probe=False,
 ) -> dict[str, Any]:
     """在当前子进程中加载 PoB2 的 x64 lua51.dll 执行无头计算（隔离在独立子进程中，绝不影响 P2F 主服务）。"""
     t0 = time.time()
@@ -622,7 +634,8 @@ def _run_lua_calc_in_process(
     os.chdir(str(POB2_DIR))
     if hasattr(os, "add_dll_directory"):
         os.add_dll_directory(str(POB2_DIR))
-    os.environ["PATH"] = str(POB2_DIR) + os.pathsep + os.environ.get("PATH", "")
+    if not session:
+        os.environ["PATH"] = str(POB2_DIR) + os.pathsep + os.environ.get("PATH", "")
 
     lua = ctypes.CDLL(str(POB2_DIR / "lua51.dll"))
     lua.luaL_newstate.restype = ctypes.c_void_p
@@ -635,8 +648,14 @@ def _run_lua_calc_in_process(
     lua.lua_tolstring.restype = ctypes.c_char_p
     lua.lua_close.argtypes = [ctypes.c_void_p]
 
-    L = lua.luaL_newstate()
-    lua.luaL_openlibs(L)
+    warm = bool(session)
+    if warm:
+        lua, L = session
+        lua.lua_settop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lua.lua_settop(L, 0)
+    else:
+        L = lua.luaL_newstate()
+        lua.luaL_openlibs(L)
 
     keys_lua = ", ".join(f'"{k}"' for k in STAT_KEYS)
     mod_path_lua = json.dumps(xml_mod_path) if xml_mod_path else "nil"
@@ -694,9 +713,32 @@ local function extract_snapshot(build)
             table.insert(parts, string.format('"%s": %.6g', k, v))
         end
     end
+    local env = build and build.calcsTab and build.calcsTab.mainEnv
+    if env and env.weaponSet then
+        table.insert(parts, string.format('"P2FWeaponSet": %d', env.weaponSet))
+    end
+    -- Keep hand-specific non-critical hit components separate from total DPS.
+    for _, hand in ipairs({{"MainHand", "OffHand", "Spell"}}) do
+        local source = hand == "Spell" and out or out[hand]
+        if type(source) == "table" and (hand ~= "Spell" or not out.MainHand) then
+            for _, element in ipairs({{"Physical","Fire","Cold","Lightning","Chaos"}}) do
+                local v = source[element.."HitAverage"]
+                if type(v)=="number" and v==v and math.abs(v)<math.huge then
+                    table.insert(parts, string.format('"%s%sHitAverage": %.6g', hand, element, v))
+                end
+            end
+        end
+    end
+    local supports = {{}}
     local mainName = ""
     if build and build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player and build.calcsTab.mainEnv.player.mainSkill then
         local ms = build.calcsTab.mainEnv.player.mainSkill
+        for _, eff in ipairs(ms.effectList or {{}}) do
+            local ge = eff.grantedEffect
+            if ge and ge.support then
+                table.insert(supports,json_escape(ge.id or ge.name))
+            end
+        end
         if ms.activeEffect and ms.activeEffect.grantedEffect then
             mainName = ms.activeEffect.grantedEffect.name or ""
         end
@@ -708,7 +750,7 @@ local function extract_snapshot(build)
     local avg = (type(out.AverageDamage) == "number" and out.AverageDamage == out.AverageDamage) and out.AverageDamage or 0
     local spd = (type(out.Speed) == "number" and out.Speed == out.Speed) and out.Speed or 0
     local mcost = (type(out.ManaCost) == "number" and out.ManaCost == out.ManaCost) and out.ManaCost or 0
-    return mainName, '{{' .. table.concat(parts, ", ") .. '}}', tdps, cdps, idps, ddps, avg, spd, mcost
+    return mainName, '{{' .. table.concat(parts, ", ") .. '}}', tdps, cdps, idps, ddps, avg, spd, mcost, '['..table.concat(supports,',')..']'
 end
 
 local function calc_file(p, sweep_all)
@@ -783,8 +825,21 @@ if #batch_list > 0 then
             b.buildFlag = true
         end
         runCallback("OnFrame")
-        local mn, sj = extract_snapshot(b)
-        table.insert(b_parts, '{{"id": ' .. json_escape(item.id) .. ', "main_skill": ' .. json_escape(mn) .. ', "stats": ' .. sj .. '}}')
+        local mn, sj, _, _, _, _, _, _, _, linked = extract_snapshot(b)
+        local arena = {{}}
+        for _, active in ipairs(b.calcsTab.mainEnv.player.activeSkillList or {{}}) do
+            local ge = active.activeEffect and active.activeEffect.grantedEffect
+            if ge and ge.id == "WeaponmasterBloodLossReservationPlayer" then
+                local effects = {{}}
+                for _, eff in ipairs(active.effectList or {{}}) do
+                    if eff.grantedEffect and eff.grantedEffect.support then
+                        table.insert(effects, json_escape(eff.grantedEffect.id))
+                    end
+                end
+                table.insert(arena, '['..table.concat(effects,',')..']')
+            end
+        end
+        table.insert(b_parts, '{{"id": ' .. json_escape(item.id) .. ', "main_skill": ' .. json_escape(mn) .. ', "supports": ' .. linked .. ', "arena": [' .. table.concat(arena,",") .. '], "stats": ' .. sj .. '}}')
     end
     return '{{"base": ' .. base_json .. ', "batch": [' .. table.concat(b_parts, ", ") .. ']}}'
 elseif mod_path then
@@ -795,6 +850,19 @@ else
 end
 """.encode("utf-8")
 
+    if probe:
+        # Stream plain data to PoB. Never interpolate item text into Lua source.
+        lua_code = lua_code[:lua_code.index(b"local STAT_KEYS =")] + b"""
+local results = {}
+for line in io.lines() do
+    local ok, mods, extra = pcall(modLib.parseMod, (line:gsub("%s+$","")))
+    local state = not ok and "error" or not mods and "unsupported" or extra and string.find(extra,"%S") and "partial" or "parsed"
+    table.insert(results, '"' .. state .. '"')
+end
+return '{"probe":[' .. table.concat(results, ",") .. ']}'
+"""
+    if warm:
+        lua_code = lua_code[lua_code.index(b"local STAT_KEYS ="):]
     rc = lua.luaL_loadstring(L, lua_code)
     if rc != 0:
         err = lua.lua_tolstring(L, -1, None)
@@ -804,7 +872,10 @@ end
     rc = lua.lua_pcall(L, 0, 1, 0)
     res = lua.lua_tolstring(L, -1, None)
     txt = res.decode("utf-8", errors="replace") if res else ""
-    lua.lua_close(L)
+    if session is None or rc:
+        lua.lua_close(L)
+    elif not warm:
+        session.extend([lua,L])
 
     if rc != 0:
         return {"ok": False, "error": f"PoB2 Lua 执行报错: {txt}"}
@@ -814,6 +885,8 @@ end
     except Exception as e:
         return {"ok": False, "error": f"PoB2 输出解析失败: {e}", "raw": txt[:500]}
 
+    if probe:
+        return parsed
     out: dict[str, Any] = {
         "ok": True,
         "pob_version": get_local_pob2_version(),
@@ -853,6 +926,9 @@ end
             dps_pct = round(((m_dps - b_dps) / b_dps) * 100.0, 2) if b_dps > 1.0 else 0.0
             ehp_pct = round(((m_ehp - b_ehp) / b_ehp) * 100.0, 2) if b_ehp > 1.0 else 0.0
             batch_out[rid] = {
+                "main_skill": row.get("main_skill", ""),
+                "supports": row.get("supports", []),
+                "arena": row.get("arena", []),
                 "stats": mst,
                 "dps_before": round(b_dps, 1),
                 "dps_after": round(m_dps, 1),
@@ -864,6 +940,63 @@ end
             }
         out["batch"] = batch_out
     return out
+
+
+_session = contextvars.ContextVar("pob_session", default=None)
+
+
+class _Worker:
+    proc = None
+
+    def request(self, path, manifest, pin, timeout):
+        if self.proc is None:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-u", str(Path(__file__).resolve()), "--resident"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.responses = queue.Queue()
+            self.reader = threading.Thread(target=self.read, daemon=True)
+            self.reader.start()
+        self.proc.stdin.write((json.dumps([path,manifest,pin]) + "\n").encode())
+        self.proc.stdin.flush()
+        try:
+            return self.responses.get(timeout=timeout)
+        except queue.Empty:
+            self.close()
+            return {"ok":False,"error":"PoB 批次超时"}
+
+    def read(self):
+        try:
+            for line in self.proc.stdout:
+                if line.startswith(b"P2F_RESULT "):
+                    self.responses.put(json.loads(line[11:]))
+
+        finally:
+            self.responses.put({"ok":False,"error":"PoB 计算进程已退出"})
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.reader.join(timeout=1)
+            self.proc.stdout.close()
+            self.proc = None
+
+
+def warm_search(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if _session.get() is not None:
+            return fn(*args,**kwargs)
+        worker = _Worker()
+        token = _session.set(worker)
+        try:
+            return fn(*args,**kwargs)
+        finally:
+            _session.reset(token)
+            worker.close()
+    return wrapper
 
 
 def batch_what_if_pob_xml(
@@ -897,11 +1030,14 @@ def batch_what_if_pob_xml(
         for idx, sc in enumerate(scenarios):
             sid = str(sc.get("id") or f"s{idx}")
             cmods = str(sc.get("custom_mods") or "").strip()
-            s_xml = _inject_xml_tweaks(xml_text, custom_mods=cmods, main_skill_group=resolved_group)
+            s_xml = _inject_xml_tweaks(sc.get("xml") or xml_text, custom_mods=cmods, main_skill_group=resolved_group)
             s_file = td_p / f"sc_{idx}.xml"
             s_file.write_text(s_xml, encoding="utf-8")
             manifest.append([sid, str(s_file)])
 
+        worker = _session.get()
+        if worker:
+            return worker.request(str(base_file), manifest, pin_group, timeout_sec)
         mf_file = td_p / "batch_manifest.json"
         mf_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
@@ -1008,6 +1144,8 @@ def calculate_pob_xml_isolated(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="P2F PoB2 Headless Calculator & Updater")
+    parser.add_argument("--probe-affixes", action="store_true")
+    parser.add_argument("--resident", action="store_true")
     parser.add_argument("--worker", action="store_true", help="Internal worker mode")
     parser.add_argument("--xml", help="Path to base PoB XML")
     parser.add_argument("--mod-xml", help="Optional path to modified What-If PoB XML")
@@ -1020,6 +1158,19 @@ def main() -> None:
     if args.check_update or args.update:
         res = check_pob2_update(apply=bool(args.update))
         print(json.dumps(res, ensure_ascii=False))
+        return
+
+    if args.probe_affixes:
+        print("\nP2F_PROBE " + json.dumps(_run_lua_calc_in_process("", probe=True)), flush=True)
+        return
+    if args.resident:
+        session = []
+        for line in sys.stdin:
+            path, batch, pin = json.loads(line)
+            res = _run_lua_calc_in_process(path, pin_group=pin, batch_items=batch, session=session)
+            print("\nP2F_RESULT " + json.dumps(res), flush=True)
+            if not res.get("ok"):
+                break
         return
 
     if args.worker and args.xml:

@@ -1,0 +1,1373 @@
+"""Local single-active-plan store and UI adapter for the plugin launcher."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import p2f_procurement_expert as pe
+import p2f_purchase_goals as goals
+import p2f_global_needs as needs
+import p2f_resistance as resistance
+import p2f_affixes as affixes
+import p2f_anoint as oils
+import p2f_augments as augments
+import p2f_pob_calc as pob_engine
+import p2f_quest_panel as quests
+import p2f_shopping_list as sl
+import p2f_weapon_sets as ws
+from p2f_purchase_solver import ATTR, RES, RUNE, jewel_slot, solve, spent, units
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / ".purchase_data"
+LOCK = threading.RLock()
+SLOTS = dict(
+    zip(
+        ("主手武器", "副手", "头盔", "胸甲", "手套", "鞋子", "项链", "左戒", "右戒", "腰带"),
+        (
+            "Weapon 1",
+            "Weapon 2",
+            "Helmet",
+            "Body Armour",
+            "Gloves",
+            "Boots",
+            "Amulet",
+            "Ring 1",
+            "Ring 2",
+            "Belt",
+        ),
+    )
+)
+if sl.P2V_ROOT.is_dir() and str(sl.P2V_ROOT) not in sys.path:
+    sys.path.append(str(sl.P2V_ROOT))
+ENABLED = False
+
+
+def read(name="active"):
+    path = DATA / (name + ".json")
+    return json.loads(path.read_text(encoding="utf8")) if path.is_file() else {}
+
+
+def save(s, name="active"):
+    DATA.mkdir(exist_ok=True)
+    s["rev"] = uuid.uuid4().hex
+    tmp = DATA / (name + ".tmp")
+    tmp.write_text(json.dumps(s, ensure_ascii=False, default=list, allow_nan=False), encoding="utf8")
+    tmp.replace(DATA / (name + ".json"))
+
+
+SCOPE_SLOTS = [*SLOTS, "珠宝", *ws.SWAPS]
+
+
+def validate_scope(slots):
+    if not isinstance(slots, list) or any(k not in SCOPE_SLOTS for k in slots):
+        raise ValueError("采购部位无效。")
+    return list(dict.fromkeys(slots))
+
+
+def scope():
+    return read("scope").get("slots", [])
+
+
+def preference():
+    return read("scope").get("goal", "auto")
+
+
+def set_goal(s, request):
+    s["goal"], s["goal_source"] = goals.resolve_goal(request, s["profile"].get("expert_goal"))
+    s["profile"].update(goal=s["goal"], goal_request=request)
+
+
+def slot_of(entry):
+    name = ws.canonical(str(entry.get("slot") or ""))
+    if "珠宝" in name or "jewel" in name.lower():
+        return name
+    if entry.get("is_weapon_swap") or re.search("武器组[23]|Swap|Set 3", name):
+        return name
+    return {v.lower(): k for k, v in SLOTS.items()}.get(name.lower(), sl._resolve_slot_info(name)[2])
+
+
+def target(slot, item):
+    name = item.get("name") or slot
+    base = re.search(r"[（(]([^()（）]+)[)）]$", name)
+    return {
+        "slot": slot,
+        "name": name.split(" (")[0],
+        "base_type": base[1] if base else "",
+        "rarity": str(item.get("rarity") or "rare").lower(),
+        "mods": item.get("mods", []),
+    }
+
+
+def restrict(items, char, slots):
+    items = [dict(e, slot=slot_of(e), is_weapon_swap=True) if slot_of(e) in ws.SWAPS else e for e in items]
+    if not slots:
+        return items
+    by_slot = {slot_of(e): e for e in items}
+    parts = [
+        dict(
+            by_slot.get(k) or target(k, char.get("slots", {}).get(k, {})),
+            slot=k,
+            **({"is_weapon_swap": True} if k in ws.SWAPS else {}),
+        )
+        for k in slots
+        if k != "珠宝"
+    ]
+    if "珠宝" in slots:
+        parts.extend(e for e in items if jewel_slot(slot_of(e)))
+    return parts
+
+
+def add_option(s, b, o, idx, keep=False):
+    key = "" if keep else o.get("listing_id")
+    if key is None or (
+        not keep
+        and (not key or o.get("is_keep") or (o.get("price_ex", 0) <= 0 and not o.get("owned_location")))
+    ):
+        return
+    if key in b["options"] and not keep:
+        return
+    slot = b["slot"]
+    name = o.get("live_display_name") or o.get("name") or slot
+    entry = dict(b["entry"], name=name, mods=o.get("mods", []))
+    if keep:
+        entry = target(slot, o)
+    else:
+        entry.update(live_reqs=o.get("live_reqs"), base_type=o.get("live_base_type") or "")
+    raw = sl._lookup_item_reqs(entry, entry["name"], idx)
+    req = (
+        {}
+        if keep and name == "空位"
+        else sl._apply_item_req_modifiers(entry, entry["name"], raw, s["modifiers"])
+    )
+    own = sl._parse_mods_res_and_attrs(entry["mods"], o.get("mod_ids"))
+    swap = slot in ws.SWAPS or entry.get("is_weapon_swap") or "副套::" in b["key"]
+    delta = {k: 0 if keep or swap else own[k] - b["options"][""]["own"][k] for k in ATTR + RES}
+    free = holes = 0
+    replaceable = None
+    unknown = False
+    if (
+        not swap
+        and not augments.jewel_only(o)
+        and name != "空位"
+        and slot in ("头盔", "胸甲", "手套", "鞋子", "副手")
+        and "箭袋" not in name
+        and (slot != "副手" or any(t in name for t in ("盾", "轻圆盾", "Shield", "Buckler")))
+    ):
+        actual = o.get("sockets")
+        if isinstance(actual, list):
+            actual = len(actual)
+        cap = o.get("max_sockets")
+        missing = o.get("missing_sockets", o.get("corrupted_missing_sockets"))
+        unknown = actual is None and (cap is None or (o.get("corrupted") and missing is None))
+        if not unknown:
+            normal = 2 if slot == "胸甲" else 1
+            cap = normal if cap is None else min(cap, normal)
+            if actual is None:
+                actual = max(0, cap - missing) if missing is not None else 0
+            occupied = o.get("socketed_items") or []
+            mods = o.get("rune_mods") or [m for m in entry["mods"] if m.startswith("[符文]")]
+            # An aggregate rune mod without item names cannot establish the number of free sockets.
+            used = len(occupied) if occupied or not mods else actual
+            free = max(0, actual - used)
+            holes = (
+                free if o.get("corrupted") or o.get("corrupted_missing_sockets") else max(free, cap - used)
+            )
+            if len(occupied) == len(mods) == 1 and actual and mods[0] in entry["mods"]:
+                for stat, code, rune, amount, en in RUNE:
+                    line = f"+{amount}% to {en} Resistance"
+                    if occupied[0] == rune and pe._cn_mods_to_pob_lines(mods) == [line]:
+                        replaceable = dict(
+                            old=rune, stat=stat, amount=amount, en=en, loss=units(s["rates"][code])
+                        )
+    b["options"][key] = dict(
+        o,
+        name=name,
+        own=own,
+        req=req,
+        delta=delta,
+        holes=holes,
+        free=free,
+        replaceable=replaceable,
+        unknown_sockets=unknown,
+        quality=float(o.get("quality") or 0),
+    )
+
+
+def refill_query(s, b):
+    """For rares, use the missing contribution as a search filter, never as a synthetic mod."""
+    query = b["query"]
+    if str(b["entry"].get("rarity", "")).lower() == "unique" or b["slot"] not in SLOTS:
+        return query
+    stats = dict(s["base"])
+    needs = {k: int(s["extra"].get(k) or 0) for k in ATTR}
+    for other in s["bundles"]:
+        k = other["lock"]
+        if k is None:
+            candidates = {key: o for key, o in other["options"].items() if key and key not in s["excluded"]}
+            k = max(candidates, key=lambda x: goals.utility(candidates[x], s.get("goal")), default="")
+        o = other["options"][k]
+        if other is b:
+            for a in stats:
+                stats[a] -= other["options"][""]["own"][a]
+        else:
+            for a in stats:
+                stats[a] += o["delta"][a]
+            for a in ATTR:
+                need = o["req"].get("req_" + a, 0)
+                if need:
+                    needs[a] = max(needs[a], need + o["own"][a])
+    gaps = [(needs[a] - stats[a], name) for a, name in zip(ATTR, ("力量", "敏捷", "智慧"))]
+    gaps += [(75 - stats[a], "% " + name + "抗性") for a, name in zip(RES, ("火焰", "冰霜", "闪电"))]
+    filters = []
+    smap = sl._load_cn_stats_map()
+    for gap, label in sorted(gaps, reverse=True):
+        if gap <= 0 or len(filters) >= 2:
+            break
+        amount = min(35, max(5, round(gap)))
+        sid, _ = sl._match_stat_id_and_val(f"+{amount} {label}".replace(" %", "%"), smap, 1)
+        if sid:
+            filters.append({"id": sid, "value": {"min": amount}})
+    if not filters:
+        return query
+    q = dict(query["query"], stats=[{"type": "and", "filters": filters}])
+    return dict(query, query=q)
+
+
+def refill(s, indices, payload=None):
+    """Only query requested slots. Credentials stay in the vault config."""
+    config = sl._load_vault_config().get("poe_cn") or {}
+    cookie = str(config.get("cookie") or "").strip()
+    if not indices:
+        return
+    if not cookie or str(config.get("league") or s["league"]) != s["league"]:
+        s["notice"] = "市集未连接或赛季已变化，仅使用缓存。"
+        return False
+    idx = sl._load_requirements_index()
+    for i in indices:
+        b = s["bundles"][i]
+        if not b.get("query"):
+            continue
+        result = pe._fetch_and_pareto_prune(
+            payload or refill_query(s, b),
+            b["entry"],
+            str(config.get("base_url") or "https://poe.game.qq.com").rstrip("/"),
+            s["league"],
+            cookie,
+            s["div"],
+            rates=s["currency"],
+            offense_profile=s["profile"],
+            req_mods=s["modifiers"],
+            char_lvl=s["level"],
+        )
+        if result.get("total") is None or "预估" in result.get("price_source", ""):
+            s["notice"] = "部分市集查询未成功，仅按已取得的挂单计算。"
+            if payload is not None:
+                return False
+        for opt in result.get("listings") or []:
+            add_option(s, b, opt, idx)
+            key = opt.get("listing_id")
+            if s.get("floors") and key in b["options"] and b["slot"] in SLOTS:
+                o = b["options"][key]
+                o["global_stats"] = needs.contributions(translated(o))
+
+
+def expand_market(s):
+    if not s.get("matrix") or s.get("jewels_only"):
+        return
+    smap = sl._load_cn_stats_map()
+    deadline = time.monotonic() + 22
+    seen = set()
+    for feedback, cap in ((False, 6), (True, 10)):
+        incumbent = solve(s) if feedback and seen else None
+        for i, q in needs.directions(s, smap, sl._match_stat_id_and_val, feedback, incumbent):
+            token = (i, json.dumps(q, sort_keys=True))
+            if token in seen or q == s["bundles"][i]["query"]:
+                continue
+            seen.add(token)
+            if time.monotonic() >= deadline:
+                s["notice"] += "扩展比价达到时间上限，已停止发起新查询。"
+                return
+            if refill(s, [i], q) is False:
+                return
+            if len(seen) >= cap:
+                break
+
+
+def translated(o):
+    records = affixes.records(o["mods"], o.get("mod_ids"))
+    lines = [line for r in records for line in r.lines]
+    lines.extend(r.item for r in records if r.item)
+    props = o.get("def_props") or {}
+    for key, cn, en in (
+        ("armour", "护甲", "Armour"),
+        ("evasion", "闪避", "Evasion Rating"),
+        ("es", "能量护盾", "Energy Shield"),
+    ):
+        amount = props.get(key, 0)
+        for prop in o.get("props") or []:
+            match = re.match(cn + r"(?:值)?[:：]\s*(\d+)", str(prop))
+            if match:
+                amount = int(match[1])
+        if amount:
+            lines = [
+                line
+                for line in lines
+                if not line.endswith(" to maximum " + en) and not line.endswith(" to " + en)
+            ]
+            lines.append(f"+{int(amount)} to {'maximum ' if key == 'es' else ''}{en}")
+    return lines
+
+
+def simulate(s, plan, alternatives=()):
+    """Remove target gear before applying actual translated stats, including fixed gear."""
+    if not s.get("xml"):
+        return {}
+    import p2f_pob_calc as pc
+
+    try:
+        root = ET.fromstring(s["xml"])
+        quests.apply(root, s.get("questFlags"))
+        items = root.find("Items")
+        active = next(
+            (
+                item_set
+                for item_set in items.findall("ItemSet")
+                if item_set.get("id") == items.get("activeItemSet", "1")
+            ),
+            None,
+        )
+        if active is None:
+            return {}
+        active.set("weaponSet", "1")
+        items.set("weaponSet", "1")
+        for node in active.findall("Slot"):
+            if node.get("name") in SLOTS.values() or ws.canonical(node.get("name", "")) in ws.SWAPS:
+                node.set("itemId", "0")
+        before, after = list(s.get("resCorrection", [])), list(s.get("resCorrection", []))
+        if any(jewel_slot(b["slot"]) for b in s["bundles"]):
+            # Never simulate an unfilled hole with the target build's jewel.
+            if (s.get("tree_context") or {}).get("jewels") and not s.get("_augments"):
+                return {}
+            for socket in root.findall("Tree/Spec/Sockets/Socket"):
+                socket.set("itemId", "0")
+        for b, key in zip(s["bundles"], plan["ids"]):
+            if jewel_slot(b["slot"]):
+                if key:
+                    lines = translated(b["options"][key])
+                    if not lines:
+                        return {}
+                    after.extend(lines)
+                continue
+            if b["slot"] not in SLOTS:
+                continue
+            before.extend(translated(b["options"][""]))
+            after.extend(translated(b["options"][key]))
+            if b["slot"] == "项链":
+                original = oils.existing(b["options"][""])
+                selected = plan.get("anoint") or oils.existing(b["options"][key])
+                if original:
+                    before.append(oils.line(original))
+                if selected:
+                    after.append(oils.line(selected))
+        after.extend(plan.get("removed_rune_lines", []))
+        after.extend(g["pob_line"] for g in plan["runes"])
+        for k, name in zip(ATTR, ("Strength", "Dexterity", "Intelligence")):
+            if plan["points"][k]:
+                after.append(f"+{5 * plan['points'][k]} to {name}")
+        if (
+            alternatives
+            or (s.get("floors") and (s.get("tree_context") or {}).get("seed"))
+            or plan.get("finishes")
+            or s.get("_augments")
+            or any(g.get("augment") for g in plan["runes"])
+        ):
+            import p2f_tree_optimizer as tree
+
+            seed = s["tree_context"]["seed"]
+
+            def native(p):
+                xml = tree.locked_xml(dict(s, current=p))
+                return tree.variant(
+                    xml, set(map(str, seed["node_ids"])), set(), seed.get("attr_choices") or {}
+                )
+
+            baseline = native({"ids": [""] * len(s["bundles"]), "runes": []})
+            result = pc.batch_what_if_pob_xml(
+                baseline,
+                [{"id": "before", "xml": baseline}, {"id": "after", "xml": native(plan)}]
+                + [{"id": f"alt{i}", "xml": native(alt)} for i, alt in enumerate(alternatives)],
+                timeout_sec=35,
+            )
+        else:
+            result = pc.batch_what_if_pob_xml(
+                ET.tostring(root, encoding="unicode"),
+                [
+                    {"id": "before", "custom_mods": "\n".join(before)},
+                    {"id": "after", "custom_mods": "\n".join(after)},
+                ],
+                timeout_sec=35,
+            )
+        if not result.get("ok"):
+            return {}
+        return {
+            key: {
+                **{k: result["batch"][key].get(k) for k in ("dps_after", "ehp_after")},
+                "metrics": {
+                    k: result["batch"][key].get("stats", {}).get(k)
+                    for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield")
+                },
+                "resTotal": resistance.totals(result["batch"][key].get("stats", {})),
+                "res": [
+                    result["batch"][key].get("stats", {}).get(e + "Resist") for e in resistance.ELEMENTS
+                ],
+            }
+            for key in ("before", "after", *(f"alt{i}" for i in range(len(alternatives))))
+        }
+    except (OSError, ValueError, KeyError, AttributeError, ET.ParseError):
+        return {}
+
+
+def accept_plan(s, p):
+    s["current"] = p
+    s["proposal"] = None
+    s["blocked"] = False
+
+
+def refresh_legacy_ratings(s):
+    profile = s["profile"]
+    if (
+        profile.get("source") == "rule_engine"
+        and not profile.get("user_customized")
+        and not profile.get("goal_scoring_version")
+        and s.get("xml")
+    ):
+        import p2f_build_importer as bi
+
+        snapshot = bi._parse_pob_xml(s["xml"], None)
+        updated = pe.wa.build_rule_weight_profile(s["build"], [b["entry"] for b in s["bundles"]], snapshot)
+        profile.update(updated)
+        for b in s["bundles"]:
+            for key, o in b["options"].items():
+                if key:
+                    o["offense_score"] = pe._parse_offense_mods(o.get("mods", []), profile)[0]
+    for b in s["bundles"]:
+        keep = b["options"][""]
+        # Old order snapshots retain parsed totals. Rebuild them without changing purchases or exclusions.
+        swap = b["slot"] in ws.SWAPS or b["entry"].get("is_weapon_swap") or "副套::" in b["key"]
+        for o in b["options"].values():
+            if "mods" in o:
+                o["own"] = sl._parse_mods_res_and_attrs(o["mods"], o.get("mod_ids"))
+        for key, o in b["options"].items():
+            if "own" in o and "own" in keep:
+                o["delta"] = {
+                    a: o["own"][a] - keep["own"][a] if key and not swap else 0 for a in ATTR + RES
+                }
+        if "defense_score" not in keep:
+            ratings = pe._score_worn_item(keep, b["slot"], offense_profile=profile)
+            for field in ("defense_score", "offense_score"):
+                keep[field] = ratings[field]
+
+
+def check_protection(s, p):
+    goal = s.get("goal")
+    if goal not in ("offense", "defense"):
+        return
+    field, label = ("ehp_after", "EHP") if goal == "offense" else ("dps_after", "DPS")
+    before = (p["pob"].get("before") or {}).get(field)
+    after = (p["pob"].get("after") or {}).get(field)
+    if not before or before <= 0 or after is None:
+        p["goal_notice"] = (
+            f"未取得可比较的 PoB {label}，本轮按装备评分保护{'生存' if goal == 'offense' else '输出'}。"
+        )
+    elif after < before:
+        p["goal_risk"] = True
+        p["goal_notice"] = (
+            f"PoB 预计 {label} 从 {before:g} 降至 {after:g}（下降 {(1 - after / before) * 100:.1f}%）。"
+        )
+
+
+def place_bonus(s, plan, bonus, weapon):
+    """Only charge and simulate bonuses that fit a real remaining socket."""
+    slots = []
+    for b, key in zip(s["bundles"], plan["ids"]):
+        if not key:
+            continue
+        o = b["options"][key]
+        slot = b["slot"]
+        if slot == "主手武器":
+            count = weapon
+            actual = o.get("sockets")
+            if isinstance(actual, list):
+                actual = len(actual)
+            free = (
+                max(0, actual - len(o.get("socketed_items") or []))
+                if actual is not None
+                else max(0, count - (o.get("missing_sockets") or 0))
+            )
+        else:
+            count, free = o["holes"], o["free"]
+        used = sum(p["slot"] == slot and not p.get("old") for p in plan["placements"])
+        slots.extend((slot, "空孔" if n < free else "打孔") for n in range(used, count))
+    specific = {"a2e_cold": "头盔", "a2e_lightning": "鞋子", "chest_life_pct": "胸甲"}
+    for gem in bonus:
+        needed = "主手武器" if gem.get("slot_type") == "weapon" else specific.get(gem.get("rk"))
+        matches = [x for x in slots if (x[0] == needed if needed else x[0] != "主手武器")]
+        count = gem["cnt"]
+        price = units(gem["cost_ex"])
+        if count < 1 or len(matches) < count or plan["total"] + price > s["budget"]:
+            continue
+        for slot, action in matches[:count]:
+            slots.remove((slot, action))
+            plan["placements"].append({"slot": slot, "name": gem["name"], "action": action})
+        plan["runes"].append(gem)
+        plan["total"] += price
+
+
+def add_bonus(s, p):
+    if s.get("_augments") or s.get("goal") in ("cost", "value"):
+        return
+    if not p["res_gaps"] and not p["deferred"] and s["budget"] is not None and p["total"] < s["budget"]:
+        armour = weapon = 0
+        for b, key in zip(s["bundles"], p["ids"]):
+            if not key:
+                continue
+            o = b["options"][key]
+            armour += o["holes"]
+            if b["slot"] == "主手武器" and not augments.jewel_only(o):
+                weapon = max(
+                    0,
+                    o.get("max_sockets", 0)
+                    - o.get("corrupted_missing_sockets", 0)
+                    - len(o.get("socketed_items") or []),
+                )
+        capacities = {
+            "armour_capacity": armour,
+            "weapon_capacity": weapon,
+            "rune_sockets_needed": sum(g["cnt"] for g in p["runes"]),
+        }
+        bonus, _, _ = pe._plan_bonus_socketables(
+            [], [], capacities, s["profile"], (s["budget"] - p["total"]) / 10, s["tier"]
+        )
+        place_bonus(s, p, bonus, weapon)
+
+
+@getattr(pob_engine, "warm_search", lambda fn: fn)
+def replan(s, failed=None, retry=False):
+    refresh_legacy_ratings(s)
+    if "required_slots" not in s and "scope" in s:
+        # Older orders promoted every suggested listing to mandatory, even before purchase.
+        for b in s["bundles"]:
+            if not jewel_slot(b["slot"]):
+                b["required"] = False
+        s["required_slots"] = []
+    # Only keep the market snapshot in the order, never persist transient LP inputs.
+    s.update(notice="", proposal=None, blocked=True)
+    s.pop("augment_info", None)
+    check = s.get("panelCheck") or {}
+    if (
+        not s.get("jewels_only")
+        and check.get("total") is not None
+        and check.get("remaining") is not None
+        and str(check.get("observed")) == str(int(check["total"]))
+        and check["total"] > 0
+        and (s.get("floors") or s.get("goal") in ("cost", "value"))
+    ):
+        reserved = round(check["total"] - check["remaining"])
+        if reserved > 0:
+            s.setdefault("floors", {})
+            s["floors"]["spirit"] = max(s["floors"].get("spirit", 0), reserved)
+    if s.get("floors"):
+        if "matrix" not in s:
+            s["matrix"] = needs.matrix(getattr(sys.modules.get("web_ui"), "DB", None))
+        needs.configure(s, {"panelStats": s.get("observedStats")}, translated, SLOTS)
+        if retry or s.get("searchedFloors") != s["floors"] or (failed is not None and not solve(s)):
+            expand_market(s)
+            s["searchedFloors"] = dict(s["floors"])
+    local = dict(s)
+    if (s.get("tree_context") or {}).get("seed") and not s.get("jewels_only"):
+        control = solve(s) or {"ids": [""] * len(s["bundles"]), "runes": []}
+        try:
+            local["_augments"] = augments.prepare(s, control)
+            if local["_augments"]:
+                local["augment_info"] = {
+                    "tested": local["_augments"]["tested"],
+                    "time": s["augment_market"]["time"],
+                }
+                local["augment_market"] = s["augment_market"]
+                if local["_augments"]["attempted"] and not local["_augments"]["tested"]:
+                    local["notice"] += "PoB 增幅器试算无可比结果，本轮仅比较属性和抗性。"
+            else:
+                local["notice"] += "增幅器缺少价格或有效档案，使用基础孔位方案。"
+        except (ValueError, KeyError, OSError, TypeError, RuntimeError, ET.ParseError) as exc:
+            print(f"[采购] 增幅器评估跳过 {exc}", flush=True)
+            local["notice"] = "增幅器评估未完成，回退基础孔位方案。"
+            local.pop("augment_info", None)
+        try:
+            import p2f_finishing
+
+            if s.get("allow_finishing", True):
+                local["_finishes"] = p2f_finishing.prepare(s, control)
+        except (ValueError, KeyError, OSError, TypeError, RuntimeError, ET.ParseError) as exc:
+            print(f"[采购] 确定性加工跳过 {exc}", flush=True)
+            local["notice"] += "加工报价或实算不可用，已跳过。"
+    _plan_order(local, failed, retry)
+    local.pop("_finishes", None)
+    local.pop("_augments", None)
+    s.update(local)
+    p = s.get("proposal") or s.get("current")
+    if p and not s.get("final_tree"):
+        actual = ((p.get("pob") or {}).get("after") or {}).get("resTotal") or []
+        gaps = [
+            label + f"{actual[i]:g}%"
+            for i, (label, key) in enumerate(zip(("火抗", "冰抗", "电抗"), RES))
+            if i < len(actual) and actual[i] is not None and actual[i] < 75 <= p["stats"][key]
+        ]
+        if gaps:
+            p["verification_warning"] = (
+                "PoB 复算" + "、".join(gaps) + "，低于采购估算。请核对角色快照与未封顶总抗后再购买。"
+            )
+            s["notice"] += p["verification_warning"]
+
+
+def verified_plan(s, p):
+    # Enumerate only a small local shortlist. Never unlock a purchase on a failed PoB check.
+    plans = [p]
+    seed = (s.get("tree_context") or {}).get("seed")
+    if seed and s.get("xml") and not (p["changes"] or p["extra"] or p["deferred"]):
+        for _ in range(3):
+            alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
+            if not alt or alt["deferred"]:
+                break
+            add_bonus(s, alt)
+            plans.append(alt)
+    batch = simulate(s, p, plans[1:]) if len(plans) > 1 else simulate(s, p)
+    if not batch and len(plans) > 1:
+        plans = [p]
+        batch = simulate(s, p)
+    for i, plan in enumerate(plans):
+        key = f"alt{i - 1}" if i else "after"
+        plan["pob"] = (
+            {"before": batch["before"], "after": batch[key]} if key in batch and "before" in batch else {}
+        )
+        errors = needs.verify(s, plan)
+        if errors:
+            continue
+        if any(row["source"] == "估算" for row in plan["checks"]):
+            s["notice"] += "部分门槛缺少 PoB 核验，仅按装备差值估算，请在购买前确认。"
+            plan["unverified"] = True
+        if i:
+            s["notice"] += f"PoB 已排除 {i} 套未达标组合。"
+        return plan
+    s["notice"] += "PoB 复核未通过，已暂停采购。" + "、".join(errors)
+    return None
+
+
+def _plan_order(s, failed, retry):
+    retried = set()
+    if retry:
+        retried.update((s.get("current") or {}).get("deferred", []))
+        retried.update(
+            i
+            for i, key in enumerate((s.get("current") or {}).get("ids", []))
+            if not key and s["bundles"][i]["lock"] is None
+        )
+    p = solve(s)
+    if failed is not None and (not p or p.get("deferred") or not p["ids"][failed]):
+        retried.add(failed)
+    if retried:
+        refill(s, sorted(i for i in retried if s["bundles"][i]["lock"] is None))
+        p = solve(s)
+    if not p:
+        eligible = [i for i, b in enumerate(s["bundles"]) if b["lock"] is None]
+        remaining = [i for i in eligible if i not in retried]
+        if remaining:
+            refill(s, remaining)
+            p = solve(s)
+    if not p:
+        # An explicitly requested slot without any offer cannot be fixed by selling other gear.
+        missing = [
+            b["slot"]
+            for b in s["bundles"]
+            if b["required"]
+            and not jewel_slot(b["slot"])
+            and b["lock"] is None
+            and not any(key and key not in s["excluded"] for key in b["options"])
+        ]
+        if (
+            not missing
+            and eligible
+            and all(jewel_slot(s["bundles"][i]["slot"]) for i in eligible)
+            and not any(
+                key and key not in s["excluded"] and key not in s["paid"]
+                for i in eligible
+                for key in s["bundles"][i]["options"]
+            )
+        ):
+            s["notice"] += "暂无可用珠宝挂单，已保留原装备，可稍后重算。"
+            return
+        if missing:
+            s["notice"] += "暂无可用挂单：" + "、".join(missing) + "。已保留现有装备，可稍后重算。"
+            return
+        p = None if s.get("floors") else solve(s, allow_shortfall=True)
+    if not p:
+        # Only now may the solver consider replacing owned equipment.
+        refill(s, [i for i, b in enumerate(s["bundles"]) if b["lock"] is not None])
+        p = solve(s, rescue=True)
+        if not p and not s.get("floors"):
+            p = solve(s, rescue=True, allow_shortfall=True)
+    if not p:
+        demands = "、".join(f"{needs.LABELS[k]}≥{v}" for k, v in s.get("floors", {}).items())
+        s["notice"] += (
+            "已取得的挂单中未找到同时满足穿戴、孔位、三元素抗性和整套需求的组合。已保留全部锁定。" + demands
+        )
+        return
+    add_bonus(s, p)
+    try:
+        p = oils.compete(s, p, add_bonus)
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError, ET.ParseError) as exc:
+        print(f"[采购] 涂油比较跳过 {exc}", flush=True)
+        p["oil_note"] = "涂油计算未完成，未追加材料费用。"
+    if s.get("floors"):
+        p = verified_plan(s, p)
+        if p is None:
+            return
+    else:
+        p["pob"] = simulate(s, p)
+    check_protection(s, p)
+    if p.get("goal_risk") and not (p["changes"] or p["extra"] or p.get("unverified")):
+        # One local retry, no market fetch or relaxation of purchase locks.
+        alt = solve(dict(s, goal="balanced"), allow_shortfall=bool(p["res_gaps"]))
+        if (
+            alt
+            and alt["ids"] != p["ids"]
+            and len(alt["deferred"]) <= len(p["deferred"])
+            and not alt["removed_rune_lines"]
+            and sum(alt["res_gaps"].values()) <= sum(p["res_gaps"].values())
+        ):
+            alt["pob"] = simulate(s, alt)
+            check_protection(s, alt)
+            if (
+                not alt.get("goal_notice")
+                and not needs.verify(s, alt)
+                and not any(row["source"] == "估算" for row in alt["checks"])
+            ):
+                p = alt
+                p["goal_notice"] = "优先方案会降低受保护指标，已改用通过 PoB 对比的均衡方案。"
+    if p["changes"] or p["extra"] or p["removed_rune_lines"] or p.get("goal_risk") or p.get("unverified"):
+        s["proposal"] = p
+    else:
+        accept_plan(s, p)
+
+
+def create(
+    bundles,
+    char,
+    targets,
+    tier,
+    budget,
+    prior,
+    extra,
+    modifiers,
+    profile,
+    league,
+    currency,
+    div,
+    chaos,
+    db,
+    build,
+    selected,
+    start_rev,
+    required_slots=(),
+    floors=None,
+):
+    idx = sl._load_requirements_index()
+    tree = sl._compute_ai_tree_attr_adjustment() if char.get("ok") else {}
+    base = {**dict.fromkeys(ATTR + RES, 0), **char.get("attrs", {}), **char.get("res", {})}
+    overrides = resistance.validate(read("scope").get("uncapped", {}))
+    for k, v in overrides.items():
+        if v < base[k]:
+            raise ValueError("未封顶总抗不能低于角色生效抗性，请核对采购范围中的输入。")
+    base.update(overrides)
+    for k in ATTR:
+        base[k] += tree.get("fixed_delta", {}).get(k, 0)
+    xml = ROOT / "last_pob_debug.xml"
+    s = {
+        "bundles": [],
+        "floors": needs.validate(floors if floors is not None else read("scope").get("floors", {})),
+        "matrix": needs.matrix(db),
+        "observedStats": char.get("panelStats") or {},
+        "tier": tier,
+        "character": char.get("name", ""),
+        "build": build,
+        "paid": {},
+        "retired": [],
+        "excluded": [],
+        "base": base,
+        "reportedRes": dict(char.get("res") or {}),
+        "manualRes": overrides,
+        "prior": units(prior),
+        "budget": None if budget is None else units(budget),
+        "rates": sl._load_live_rune_and_socket_prices(),
+        "level": char.get("level", 0),
+        "flex": max(0, tree.get("delta_flex_pts", 0) // 5),
+        "adaptive": modifiers.get("adaptive_capability", False),
+        "modifiers": modifiers,
+        "profile": profile,
+        "league": league,
+        "currency": currency,
+        "div": div,
+        "chaos": chaos,
+        "extra": extra or {},
+        "xml": xml.read_text(encoding="utf8") if xml.exists() else "",
+        "scope": selected,
+        "required_slots": list(required_slots),
+        "allow_owned": read("scope").get("allow_owned", True),
+        "allow_finishing": read("scope").get("allow_finishing", True),
+        "allow_anoint": read("scope").get("allow_anoint", True),
+        "current": None,
+        "timestamp": time.time(),
+    }
+    set_goal(s, profile.get("goal_request", preference()))
+    worn = {ws.canonical(k): v for k, v in char.get("slots", {}).items()}
+    known = {slot_of(e): e for e in targets}
+    for slot in [*SLOTS, *ws.SWAPS]:
+        if slot in worn and not any(slot_of(b["entry"]) == slot for b in bundles):
+            e = known.get(slot) or target(slot, worn[slot])
+            query = sl._build_trade2_query(
+                e, tier, db, sl._load_cn_stats_map(), sl._load_cn_items_index(), max_req_level=s["level"]
+            )[0]
+            bundles.append(
+                {"entry": e, "slot": slot, "slot_key": slot, "query": query, "fixed": True, "options": []}
+            )
+    jewels_only = any(not b.get("fixed") for b in bundles) and all(
+        b.get("fixed") or jewel_slot(slot_of(b["entry"])) for b in bundles
+    )
+    s["jewels_only"] = jewels_only
+    for bundle in bundles:
+        e = bundle["entry"]
+        slot = slot_of(e)
+        fixed = bundle.get("fixed") or bundle.get("purchased")
+        core = str(e.get("rarity", "")).lower() == "unique" and not bundle.get("already_owned")
+        b = {
+            "slot": slot,
+            "key": bundle["slot_key"],
+            "entry": e,
+            "query": bundle.get("query"),
+            "lock": "" if fixed else None,
+            "required": not fixed
+            and (
+                slot in required_slots
+                or (jewel_slot(slot) and (jewels_only or "珠宝" in required_slots or slot in selected))
+            ),
+            "options": {},
+            "core": core,
+        }
+        keep = dict(worn.get(slot) or {"name": "空位", "mods": []})
+        ratings = pe._score_worn_item(worn.get(slot), slot, offense_profile=profile)
+        for field in ("quality", "offense_score", "defense_score"):
+            keep[field] = ratings[field]
+        add_option(s, b, keep, idx, True)
+        for o in list(bundle["options"][1:]) + list(bundle.get("pool", [])):
+            if core and o.get("is_transitional"):
+                continue
+            add_option(s, b, o, idx)
+        s["bundles"].append(b)
+    import p2f_owned
+
+    p2f_owned.include(s, idx)
+    import p2f_tree_optimizer as optimizer
+
+    try:
+        s["tree_context"] = optimizer.snapshot(s, char)
+    except (ValueError, KeyError, AttributeError, OSError, ET.ParseError) as exc:
+        s["tree_context"] = {"error": str(exc)}
+    if overrides or char.get("panelStats"):
+        s["panelCheck"] = {"observed": (char.get("panelStats") or {}).get("精魂")}
+        try:
+            optimizer.calibrate_worn(s, char)
+        except (ValueError, KeyError, AttributeError, OSError, ET.ParseError):
+            pass  # The panel explicitly reports the missing calibration.
+    replan(s)
+    with LOCK:
+        if read().get("rev") != start_rev:
+            raise ValueError("采购进度已变化，保留最新操作。")
+        save(s)
+        settings = read("scope")
+        if settings.get("floors") and all(
+            s["floors"].get(k, 0) >= v for k, v in settings["floors"].items()
+        ):
+            settings.pop("floors")
+            save(settings, "scope")
+        if overrides and settings.get("uncapped") == overrides:
+            settings.pop("uncapped")
+            save(settings, "scope")
+    return summary(s)
+
+
+def summary(s):
+    msg = "采购面板已更新。"
+    if s["proposal"]:
+        msg = "采购面板有待确认的调整方案。"
+    elif s["blocked"]:
+        msg = s["notice"]
+    elif s.get("current") and not any(s["current"]["ids"]):
+        msg = "无需购买装备，保留现穿与空位。请核对加工、增幅器和涂油。"
+    elif (s.get("current") or {}).get("deferred"):
+        msg = f"采购面板已更新，{len(s['current']['deferred'])} 个珠宝孔待补，其余可继续购买。"
+    return {
+        "ok": True,
+        "purchase_panel": True,
+        "status": msg,
+        "optimization_goal": goals.GOALS[s.get("goal", "balanced")],
+        "goal_source": s.get("goal_source", "默认"),
+        "goal_notice": (s.get("proposal") or s.get("current") or {}).get("goal_notice", ""),
+        "instruction": "仅简述采购策略，不输出清单、表格、装备明细或市集链接。",
+    }
+
+
+def order_key(s, p, i):
+    # Count only direct substitutes keeping other choices, sockets and points unchanged.
+    b = s["bundles"][i]
+    key = p["ids"][i]
+    if key in s["paid"]:
+        return (-1, i)
+    old = b["options"][key]
+    count = 0
+    for k, o in b["options"].items():
+        if not k or o.get("stale_reserved") or k in p["ids"] or k in s["excluded"] or k in s["paid"]:
+            continue
+        if o["holes"] < old["holes"] or (s["level"] and o["req"].get("req_level", 0) > s["level"]):
+            continue
+        if s["budget"] is not None and p["total"] + units(o["price_ex"] - old["price_ex"]) > s["budget"]:
+            continue
+        stats = {a: p["stats"][a] + o["delta"][a] - old["delta"][a] for a in ATTR + RES}
+        if min(stats[a] for a in RES[:3]) < 75:
+            continue
+        if any(
+            (
+                stats[a]
+                if a in RES
+                else p.get("achieved", {}).get(a, 0)
+                + o.get("global_stats", {}).get(a, 0)
+                - old.get("global_stats", {}).get(a, 0)
+            )
+            < v
+            for a, v in s.get("floors", {}).items()
+        ):
+            continue
+        gear = [
+            v["options"][k if j == i else vkey] for j, (v, vkey) in enumerate(zip(s["bundles"], p["ids"]))
+        ]
+        gear.append({"own": {}, "req": {"req_" + a: s["extra"].get(a, 0) for a in ATTR}})
+        if all(
+            max(stats[t] - item["own"].get(t, 0) for t in (ATTR if s["adaptive"] else (a,)))
+            >= item["req"].get("req_" + a, 0)
+            for item in gear
+            for a in ATTR
+            if item["req"].get("req_" + a)
+        ):
+            count += 1
+    return (count, i)
+
+
+def view(s):
+    result = {
+        "slots": SCOPE_SLOTS,
+        "allowOwned": read("scope").get("allow_owned", True),
+        "allowFinishing": read("scope").get("allow_finishing", True),
+        "ownedNote": s.get("owned_note", ""),
+        "allowAnoint": read("scope").get("allow_anoint", True),
+        "scope": scope(),
+        "rev": s.get("rev"),
+        "goals": goals.GOALS,
+        "floorLabels": needs.LABELS,
+        "nextFloors": read("scope").get("floors", {}),
+        "floors": s.get("floors", {}),
+        "preference": preference(),
+        "uncapped": read("scope").get("uncapped", {}),
+        "goal": s.get("goal", "balanced"),
+        "goalSource": s.get("goal_source", "默认"),
+        "goalRequest": s.get("profile", {}).get("goal_request", "auto"),
+    }
+    if not s:
+        return result
+    result["finalTree"] = s.get("final_tree")
+    result["treeStatus"] = JOBS.get(s["rev"], "")
+    result["treeError"] = s.get("tree_error", "")
+    result["lockedJewels"] = (s.get("tree_context") or {}).get("jewels", [])
+    p = s.get("proposal") or s.get("current")
+    result.update(
+        chaos=s["chaos"],
+        character=s["character"],
+        build=s["build"],
+        div=s["div"],
+        budget=s["budget"],
+        spent=spent(s),
+        notice=s["notice"],
+        pending=bool(s["proposal"]),
+        blocked=s["blocked"],
+        rows=[],
+        deferred=[],
+        fixed=[],
+        empty=[],
+        retired=s["retired"],
+        changes=[],
+        planScope=s["scope"],
+        requiredSlots=s.get("required_slots", []),
+        manualRes=s.get("manualRes", {}),
+        panelCheck=s.get("panelCheck"),
+        affixIssues=[],
+        rawWornRes=s.get("rawWornRes", {}),
+        limitedRes=[
+            k
+            for k in RES
+            if k not in s.get("manualRes", {})
+            and (s.get("reportedRes") or s.get("base", {})).get(k, 0) >= 75
+        ],
+    )
+    if not p:
+        result["fixed"] = [
+            b["slot"] + " · " + b["options"][""]["name"]
+            for b in s["bundles"]
+            if b["lock"] == "" and b["options"][""]["name"] != "空位"
+        ]
+        return result
+    if augments.invalid_placements(s, p):
+        result.update(
+            blocked=True,
+            pending=False,
+            finalTree=None,
+            notice="旧方案把武器宝石孔当作增幅器孔，请重算剩余装备。",
+        )
+        return result
+    result["checks"] = p.get("checks", [])
+    result["augmentInfo"] = s.get("augment_info")
+    result["finishes"] = p.get("finishes", [])
+    result["anoint"] = p.get("anoint")
+    result["oilNote"] = p.get("oil_note", "")
+    result["placements"] = p.get("placements", [])
+    result["notice"] += p.get("goal_notice", "")
+    if p.get("res_gaps"):
+        labels = {"fire": "火", "cold": "冰", "light": "电"}
+        gap = "、".join(f"{labels[k]}抗差 {v:g}%" for k, v in p["res_gaps"].items())
+        result["notice"] += f"补抗后仍未满 75%，{gap}。"
+        if any(b["options"][key].get("unknown_sockets") for b, key in zip(s["bundles"], p["ids"])):
+            result["notice"] += "部分装备孔位未知，请重新同步角色后生成清单。"
+    result["deferred"] = [s["bundles"][i]["slot"] for i in p.get("deferred", [])]
+    result.update({k: p[k] for k in ("stats", "points", "sockets", "runes", "total", "extra", "pob")})
+    for change in p["changes"] if s["proposal"] else []:
+        i = change["i"]
+        b = s["bundles"][i]
+        old = change["old"]
+        result["changes"].append(
+            {
+                "slot": b["slot"],
+                "name": b["options"][old]["name"],
+                "paid": s["paid"].get(old),
+                "resale": change["resale"],
+                "loss": change["loss"],
+                "new": b["options"][p["ids"][i]]["name"],
+            }
+        )
+    for i in sorted(range(len(p["ids"])), key=lambda j: order_key(s, p, j) if p["ids"][j] else (9999, j)):
+        b = s["bundles"][i]
+        key = p["ids"][i]
+        o = b["options"][key]
+        result["affixIssues"].extend(dict(issue, slot=b["slot"]) for issue in affixes.audit(o))
+        if not key:
+            if o["name"] != "空位":
+                result["fixed"].append(b["slot"] + " · " + o["name"])
+            elif i not in p.get("deferred", []):
+                result["empty"].append(b["slot"])
+            continue
+        result["rows"].append(
+            {
+                "i": i,
+                "slot": b["slot"],
+                "name": o["name"],
+                "mods": o["mods"],
+                "contribution": " · ".join(
+                    f"{needs.LABELS[a]} {amount:+g}"
+                    for a in s.get("floors", {})
+                    if (amount := (o["own"] if a in RES else o.get("global_stats", {})).get(a, 0))
+                    and b["slot"] in SLOTS
+                ),
+                "owned": o.get("owned_location"),
+                "price": s["paid"].get(key, units(o["price_ex"])),
+                "paid": key in s["paid"],
+                "dead": key in s["excluded"],
+                "url": o.get("exact_trade_url") or o.get("trade_url") or "",
+                "tag": o.get("req_tag", ""),
+            }
+        )
+    return result
+
+
+def money(body):
+    v = units(body.get("amount"))
+    if v <= 0:
+        raise ValueError("请输入大于零的 E 金额。")
+    return v
+
+
+JOBS = {}
+
+
+def start_tree(s):
+    import p2f_tree_optimizer as optimizer
+
+    if s.get("blocked") or s.get("proposal") or not s.get("current"):
+        raise ValueError("请先处理未完成的换装方案。")
+    ids = s["current"]["ids"]
+    if (
+        len(ids) != len(s["bundles"])
+        or not ids
+        or any(
+            key and (key not in s["paid"] or b["lock"] != key or key in s["excluded"])
+            for b, key in zip(s["bundles"], ids)
+        )
+    ):
+        raise ValueError("还有未确认购买的装备或珠宝。")
+    if s.get("tree_context", {}).get("error"):
+        raise ValueError(s["tree_context"]["error"])
+    if not s.get("tree_context", {}).get("seed"):
+        raise ValueError("缺少角色天赋或目标 PoB 快照，请导入角色和目标 PoB 后生成新计划。")
+    rev = s["rev"]
+    JOBS[rev] = "正在锁定装备、珠宝与符文"
+
+    def progress(text):
+        with LOCK:
+            JOBS[rev] = text
+
+    def worker():
+        try:
+            result = optimizer.optimize(s, progress)
+            with LOCK:
+                if read().get("rev") != rev:
+                    return
+                s["final_tree"] = result
+                s.pop("tree_error", None)
+                save(s)
+                optimizer.publish(s, result)
+        except Exception as exc:
+            with LOCK:
+                if read().get("rev") == rev:
+                    s["tree_error"] = str(exc)[:220]
+                    save(s)
+        finally:
+            with LOCK:
+                JOBS.pop(rev, None)
+
+    threading.Thread(target=worker, name="P2F-PoB-tree", daemon=True).start()
+
+
+def action(body):
+    with LOCK:
+        s = read()
+        if body.get("rev") != s.get("rev"):
+            raise ValueError("采购进度已更新，请按最新面板操作。")
+        cmd = body["action"]
+        if cmd == "scope":
+            save(
+                {
+                    "slots": validate_scope(body["slots"]),
+                    "allow_owned": body.get("allowOwned", read("scope").get("allow_owned", True)) is True,
+                    "allow_finishing": body.get(
+                        "allowFinishing", read("scope").get("allow_finishing", True)
+                    )
+                    is True,
+                    "allow_anoint": body.get("allowAnoint", read("scope").get("allow_anoint", True))
+                    is True,
+                    "uncapped": resistance.validate(
+                        body.get("uncapped", read("scope").get("uncapped", {}))
+                    ),
+                    "floors": needs.validate(body.get("floors", read("scope").get("floors", {}))),
+                    "goal": goals.validate_goal(body.get("goal", preference())),
+                },
+                "scope",
+            )
+            return view(s)
+        if not s:
+            raise ValueError("暂无采购计划。")
+        if s["rev"] in JOBS:
+            raise ValueError("PoB 正在计算，请等待本轮完成。")
+        if cmd in ("finish", "accept", "buy") and augments.invalid_placements(
+            s, s.get("proposal") or s.get("current")
+        ):
+            raise ValueError("旧方案误用宝石孔，请先重算剩余装备。")
+        if cmd == "finish":
+            if (s.get("current") or {}).get("deferred") and body.get("allow_partial") is not True:
+                raise ValueError("仍有待补珠宝，请先确认是否按当前已购方案计算。")
+            if not s.get("final_tree"):
+                start_tree(s)
+            return view(s)
+        if cmd == "reopen":
+            s.pop("final_tree", None)
+            s.pop("tree_error", None)
+            save(s)
+            return view(s)
+        if cmd == "replan" and augments.invalid_placements(s, s.get("current")):
+            s.pop("final_tree", None)
+        if s.get("final_tree") and cmd != "archive":
+            raise ValueError("已锁定最终方案。需要修改时请先返回采购。")
+        s.pop("tree_error", None)
+        if cmd == "archive":
+            save(s, "history-" + s["rev"])
+            (DATA / "active.json").unlink()
+            return view({})
+        if cmd == "accept" and s["proposal"]:
+            p = s["proposal"]
+            if p["extra"]:
+                s["budget"] += p["extra"]
+            for item in p["changes"]:
+                b = s["bundles"][item["i"]]
+                old = item["old"]
+                if old and b["options"][old].get("owned_location"):
+                    s["paid"].pop(old, None)
+                    s["excluded"].append(old)
+                elif old:
+                    s["retired"].append(
+                        {
+                            "name": b["options"][old]["name"],
+                            "slot": b["slot"],
+                            "cost": s["paid"].pop(old),
+                            "listing": old,
+                        }
+                    )
+                    s["excluded"].append(old)
+                b["lock"] = None
+            accept_plan(s, p)
+        elif cmd == "cancel" and s["proposal"]:
+            s["proposal"] = None
+            s["notice"] = "已保留原锁定。失效挂单仍排除，请调整预算或重算。"
+        elif cmd == "goal":
+            set_goal(s, body["goal"])
+            if "floors" in body:
+                s["floors"] = needs.validate(body["floors"])
+            replan(s)
+        elif cmd == "replan":
+            if s.get("league") and s.get("allow_owned", True):
+                import p2f_owned
+
+                p2f_owned.include(s, sl._load_requirements_index())
+            replan(s, retry=True)
+        elif cmd == "increase" and s["budget"] is not None:
+            s["budget"] += money(body)
+            replan(s)
+        elif cmd in ("buy", "undo", "miss") and not s["proposal"] and s["current"]:
+            p = s["current"]
+            i = int(body["i"])
+            if not 0 <= i < len(s["bundles"]):
+                raise ValueError("部位不存在。")
+            key = p["ids"][i]
+            b = s["bundles"][i]
+            if not key or key in s["excluded"]:
+                raise ValueError("挂单已失效。")
+            if cmd == "undo" and b["lock"] == key:
+                original = units(b["options"][key]["price_ex"])
+                p["total"] += original - s["paid"].pop(key)
+                b["lock"] = None
+                if s["blocked"] or (s["budget"] is not None and p["total"] > s["budget"]):
+                    replan(s)
+            elif cmd == "buy" and b["lock"] is None and not s["blocked"]:
+                actual = 0 if b["options"][key].get("owned_location") else money(body)
+                s["paid"][key] = actual
+                b["lock"] = key
+                p["total"] += actual - units(b["options"][key]["price_ex"])
+                if s["budget"] is not None and p["total"] > s["budget"]:
+                    s["blocked"] = True
+                    save(s)
+                    replan(s)
+            elif cmd == "miss" and b["lock"] is None and not s["blocked"]:
+                s["excluded"].append(key)
+                s["blocked"] = True
+                save(s)
+                replan(s, i)
+            else:
+                raise ValueError("当前操作不可用。")
+        else:
+            raise ValueError("当前操作不可用。")
+        save(s)
+        return view(s)
+
+
+def clean_reply(text):
+    """Remove purchase detail that may have been copied from an older chat turn."""
+    lines = []
+    skip = False
+    for line in str(text or "").splitlines():
+        if re.match(r"^#{1,6}\s", line):
+            skip = bool(re.search("购物清单|采购清单|采购明细|购买顺序|装备采购表|购物列表", line))
+        if skip or re.search(r"/trade2/|精准直达|前往采购|主选 #|[|｜].*[|｜]", line):
+            continue
+        if re.search(r"(?:^[-*+]|^\d+[.、]|^\*\*).*(?:备选|[0-9]\s*[ED]\b)", line, re.IGNORECASE):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip() or "请在采购面板查看当前方案。"
+
+
+def install():
+    global ENABLED
+    if ENABLED:
+        return
+    from functools import wraps
+
+    import p2f_build_importer as importer
+    import web_ui
+
+    def chat_adapter(fn):
+        @wraps(fn)
+        def run(*args, **kwargs):
+            result = fn(*args, **kwargs)
+            if isinstance(result, dict) and not result.get("cancelled"):
+                trace = result.get("tool_trace") or []
+                if any(
+                    any(
+                        name in str(t.get("name", ""))
+                        for name in (pe.BUDGET_OPT_TOOL_NAME, sl.SHOPPING_TOOL_NAME)
+                    )
+                    for t in trace
+                    if isinstance(t, dict)
+                ):
+                    result = dict(result, reply=clean_reply(result.get("reply")))
+            return result
+
+        return run
+
+    web_ui.run_chat = chat_adapter(web_ui.run_chat)
+    web_ui.run_multi_agent = chat_adapter(web_ui.run_multi_agent)
+    handler = web_ui.Handler
+    old_get, old_post = handler.do_GET, handler.do_POST
+
+    def get(h):
+        if h.path == "/api/purchase":
+            with LOCK:
+                return h._send_json(view(read()))
+        return old_get(h)
+
+    def post(h):
+        if h.path != "/api/purchase":
+            return old_post(h)
+        if h.headers.get("X-P2F-Panel") != "1":
+            return h._send_json({"error": "请从采购面板操作。"}, 403)
+        try:
+            out = action(h._read_json())
+        except (ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
+            return h._send_json({"error": str(exc)}, 409)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            return h._send_json({"error": "重算未完成，请检查本地服务日志。"}, 500)
+        return h._send_json(out)
+
+    importer._P2F_EXT_BRIDGE_SCRIPT += (ROOT / "p2f_purchase_panel.html").read_text(encoding="utf8")
+    handler.do_GET, handler.do_POST = get, post
+    ENABLED = True

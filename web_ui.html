@@ -634,6 +634,8 @@
     .btn { min-height: 38px; }
   }
 </style>
+<link rel="stylesheet" href="/p2f_bd.css">
+<script defer src="/p2f_bd.js"></script>
 </head>
 <body>
 
@@ -721,6 +723,7 @@
           <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
         </button>
         <div class="nav-tabs" id="atlas-nav-tabs">
+          <button class="nav-tab" id="tab-bd" onclick="switchLeftTab('bd')">BD 方案</button>
           <button class="nav-tab active" id="tab-uniques" onclick="switchLeftTab('uniques')">暗金</button>
           <button class="nav-tab" id="tab-mods" onclick="switchLeftTab('mods')">词缀</button>
           <button class="nav-tab" id="tab-bases" onclick="switchLeftTab('bases')">底材</button>
@@ -739,6 +742,10 @@
     </header>
 
     <!-- 1. 暗金图鉴（列表 + 游戏内详情页） -->
+    <section class="left-view" id="view-bd">
+      <div class="bd-bar"><div id="bd-sources"></div><button class="btn" id="bd-reload">刷新</button></div>
+      <div id="bd-body" aria-live="polite"></div>
+    </section>
     <div class="left-view active" id="view-uniques">
       <!-- 列表模式 -->
       <div class="search-wrap" id="uniques-list-mode">
@@ -1979,7 +1986,8 @@ function updateNavScrollBtns() {
 })();
 
 function switchLeftTab(tab) {
-  ["uniques", "mods", "bases", "craft", "skills", "tree", "asc", "anoint", "logic"].forEach(t => {
+  if (tab === "bd") window.bdPanel?.load();
+  ["bd", "uniques", "mods", "bases", "craft", "skills", "tree", "asc", "anoint", "logic"].forEach(t => {
     document.getElementById("tab-" + t).classList.toggle("active", tab === t);
     document.getElementById("view-" + t).classList.toggle("active", tab === t);
   });
@@ -2514,7 +2522,11 @@ function renderConvBar() {
   `).join("");
 }
 
+function bdHistoryContent(text, plan) {
+  return plan ? text + "\n已展示的专家建议（未实算）\n" + JSON.stringify(plan) : text;
+}
 function renderActiveConvMessages() {
+  window.bdPanel?.reset();
   const conv = getActiveConv();
   elScroll.innerHTML = "";
   chatHistory = [];
@@ -2524,7 +2536,7 @@ function renderActiveConvMessages() {
   }
   for (const m of conv.messages) {
     if (m.role === "user" || m.role === "assistant") {
-      chatHistory.push({ role: m.role, content: m.content });
+      chatHistory.push({ role: m.role, content: bdHistoryContent(m.content, m.bdPlan) });
     }
     appendMessage(m.role, m.content, m.toolTrace, m.toolSkills, m.routeInfo, m.expertTrace, m.passivePath, false, m.elapsedSec);
   }
@@ -3361,6 +3373,19 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   const bubble = document.createElement("div");
   bubble.className = "bubble" + (role === "assistant" ? " md" : "");
   bubble.innerHTML = role === "assistant" ? renderMarkdown(content, mentioned, mentionedSkills, mentionedBases, mentionedPassives) : escHtml(content).replace(/\n/g, "<br/>");
+  if (role === "user" && /<!--P2F-(PoB|Character|Ninja):/.test(content)) {
+    const pos = content.search(/### 【已由 P2F|<!--P2F-Character:|### 【我的国服/);
+    if (pos >= 0) {
+      const detail = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "已导入构筑 · 展开原始档案";
+      summary.style.cursor = "pointer";
+      detail.append(summary, document.createTextNode(content.slice(pos).replace(/<!--P2F-[^>]+-->/g,"")));
+      detail.style.whiteSpace = "pre-wrap";
+      bubble.innerHTML = escHtml(content.slice(0,pos).trim()).replace(/\n/g,"<br/>");
+      bubble.appendChild(detail);
+    }
+  }
   wrap.appendChild(bubble);
 
   elScroll.appendChild(wrap);
@@ -3511,11 +3536,13 @@ async function sendChat() {
       if (conv) { conv.messages.pop(); saveConversations(); }
     } else {
       const elapsedSec = data.elapsed_sec ?? Number(((Date.now() - startMs) / 1000).toFixed(1));
-      chatHistory.push({ role: "assistant", content: data.reply });
+      chatHistory.push({ role: "assistant", content: bdHistoryContent(data.reply, data.bd_plan) });
       if (conv) {
         conv.messages.push({
           role: "assistant",
           content: data.reply,
+          bdPlan: data.bd_plan,
+          bdRefs: data.bd_refs,
           toolTrace: data.tool_trace,
           toolSkills: data.tool_skills,
           routeInfo: data.route_info,
@@ -3525,7 +3552,8 @@ async function sendChat() {
         });
         saveConversations();
       }
-      appendMessage("assistant", data.reply, data.tool_trace, data.tool_skills, data.route_info, data.expert_trace, data.passive_path, true, elapsedSec);
+      if (conv === getActiveConv()) window.bdPanel?.afterReply(data, text);
+      appendMessage("assistant", data.reply, data.tool_trace, data.tool_skills, data.route_info, data.expert_trace, data.passive_path, !data.bd_plan && !data.bd_refs && !document.getElementById("view-bd").classList.contains("active"), elapsedSec);
     }
   } catch (err) {
     stopTimers();
@@ -3608,7 +3636,12 @@ function treeEl(id) { return document.getElementById(id); }
 function treeEdgeKey(a, b) { return a < b ? a + "|" + b : b + "|" + a; }
 
 /* ---------- 数据加载 ---------- */
-async function ensureTreeLoaded() {
+let treeLoadTask;
+function ensureTreeLoaded() {
+  if (!treeLoadTask) treeLoadTask = loadTreeGraph().finally(() => { treeLoadTask = null; });
+  return treeLoadTask;
+}
+async function loadTreeGraph() {
   if (TREE.loaded) { resizeTreeCanvas(); requestTreeRender(); return; }
   if (TREE.loading) return;
   TREE.loading = true;

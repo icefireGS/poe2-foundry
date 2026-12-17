@@ -24,6 +24,8 @@ import urllib.request
 from collections import defaultdict, deque
 from pathlib import Path
 
+import p2f_gem_links
+
 ROOT = Path(__file__).resolve().parent
 DATA_PATH = ROOT / "output" / "poe2_mods.jsonl"
 UNIQUES_PATH = ROOT / "output" / "uniques" / "poe2_uniques.jsonl"
@@ -1033,6 +1035,9 @@ class ModDatabase:
 
     def get_skill_detail(self, slug: str) -> dict | None:
         s = self.skills_by_slug.get(slug)
+        if not s and slug:
+            s = next((r for r in self.skills if r.get("ascendancy_grant") and
+                      slug in (r["name"], r["english_name"], *r.get("aliases", []))), None)
         if not s:
             return None
         item = dict(s)
@@ -1057,6 +1062,9 @@ class ModDatabase:
                     out.append({"slug": sl, "name": sl, "gem_color": "", "category": "", "description": "", "icon_web_path": ""})
             return out
 
+        if s.get("ascendancy_grant"):
+            from p2f_granted_skills import guidance
+            item["support_guidance"] = guidance(self, s)
         item["supported_by_items"] = resolve_list(s.get("supported_by") or [])
         item["supported_gems_items"] = resolve_list(s.get("supported_gems") or [])
         return item
@@ -1094,6 +1102,7 @@ class ModDatabase:
             blob = " ".join([
                 s.get("name", ""),
                 s.get("english_name", ""),
+                " ".join(s.get("aliases", [])),
                 s.get("category", ""),
                 s.get("gem_color", ""),
                 s.get("type_line", ""),
@@ -1545,8 +1554,23 @@ class ModDatabase:
         max_ilvl: int | None = None,
         min_number: float | None = None,
         limit: int = 80,
+        *,
+        min_ilvl: int | None = None,
     ) -> dict:
         """按条件精确检索词缀，并按「来源/前后缀/词条文本」合并装备分类，避免刷屏。"""
+        def bound(value, name):
+            if value is None or value == "":
+                return None
+            if isinstance(value, str) and value.strip().isdecimal():
+                value = int(value)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} 必须为非负整数")
+            return value
+
+        min_ilvl = bound(min_ilvl, "min_ilvl")
+        max_ilvl = bound(max_ilvl, "max_ilvl")
+        if min_ilvl is not None and max_ilvl is not None and min_ilvl > max_ilvl:
+            raise ValueError("min_ilvl 不能大于 max_ilvl")
         norm_kws = normalize_keywords(keywords)
         results = []
         for m in self.mods:
@@ -1568,8 +1592,14 @@ class ModDatabase:
                 continue
             if mod_family and not any(mod_family.lower() in f.lower() for f in m["mod_family"]):
                 continue
-            if max_ilvl is not None and isinstance(m["level"], int) and m["level"] > max_ilvl:
-                continue
+            if min_ilvl is not None or max_ilvl is not None:
+                level = m.get("level")
+                if type(level) is not int:
+                    continue
+                if min_ilvl is not None and level < min_ilvl:
+                    continue
+                if max_ilvl is not None and level > max_ilvl:
+                    continue
             if min_number is not None and self._max_number(text) < min_number:
                 continue
             results.append(m)
@@ -1707,6 +1737,7 @@ class ModDatabase:
 # 3. Tool Definitions（OpenAI Function Calling 标准格式）
 # ---------------------------------------------------------------------------
 TOOLS = [
+    p2f_gem_links.TOOL,
     {
         "type": "function",
         "function": {
@@ -1751,7 +1782,8 @@ TOOLS = [
                     },
                     "tag": {"type": "string", "description": "词缀标签，如 '生命'、'暴击'、'施法'、'速度'"},
                     "mod_family": {"type": "string", "description": "词缀族名称（模糊匹配）"},
-                    "max_ilvl": {"type": "integer", "description": "装备物品等级上限（只返回需求等级 <= max_ilvl 的词缀）"},
+                    "min_ilvl": {"type": "integer", "minimum": 0, "description": "词缀需求物等下限（含）。仅筛高等级词缀时使用。"},
+                    "max_ilvl": {"type": "integer", "minimum": 0, "description": "词缀需求物等上限（含）。查某物等装备可出现的词缀时只传此值。"},
                     "min_number": {"type": "number", "description": "词条中出现的最大数值需 >= 此值，例如查 30% 暴击率时传 30"},
                     "limit": {"type": "integer", "description": "最多返回多少条聚合结果，默认 80"},
                 },
@@ -1832,7 +1864,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "search_skills",
-            "description": "在独立全量技能与宝石库（poe2_skills.jsonl，共 1119 个主动技能/辅助宝石/精神增益/装备自带技能）中查询技能与辅助宝石的详细数值、消耗、暴击率、标签、辅助效果、品质额外效果等。",
+            "description": "在独立全量技能与宝石库（poe2_skills.jsonl，含升华授予技能/主动技能/辅助宝石/精神增益/装备自带技能）中查询技能与辅助宝石的详细数值、消耗、暴击率、标签、辅助效果、品质额外效果等。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1873,7 +1905,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "rank_skills_by_level",
-            "description": "【全量排行必用】扫描全部 1119 个技能宝石的 Level Effect 等级表，按指定等级（如 20 级或 40 级）精确排行。用户问「什么技能 X 级伤害倍率最高」「法术基础点伤最高的是哪个技能」「蓝耗最高」时，必须调用此工具，严禁靠猜测几个技能来比较！",
+            "description": "【全量排行必用】扫描全部技能宝石的 Level Effect 等级表，按指定等级（如 20 级或 40 级）精确排行。用户问「什么技能 X 级伤害倍率最高」「法术基础点伤最高的是哪个技能」「蓝耗最高」时，必须调用此工具，严禁靠猜测几个技能来比较！",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2207,7 +2239,16 @@ def dispatch_tool(db: ModDatabase, name: str, args: dict) -> str:
         res = db.list_metadata()
     elif name == "search_mods":
         args.setdefault("limit", rs["limit_mods"])
-        res = db.search_mods(**args)
+        schema = next(t["function"]["parameters"] for t in TOOLS if t["function"]["name"] == name)
+        allowed = schema["properties"]
+        unknown = sorted(args.keys() - allowed.keys())
+        if unknown:
+            res = {"error": "search_mods 参数不支持，请修正后重试", "unknown": unknown, "allowed": list(allowed)}
+        else:
+            try:
+                res = db.search_mods(**args)
+            except ValueError as exc:
+                res = {"error": str(exc)}
     elif name == "search_bases":
         args.setdefault("limit", rs["limit_bases"])
         res = db.search_bases(**args)
@@ -2277,6 +2318,8 @@ def dispatch_tool(db: ModDatabase, name: str, args: dict) -> str:
             "truncated": res["truncated"],
             "items": compact_items,
         }
+    elif name == "check_support_compatibility":
+        res = p2f_gem_links.check(db, args.get("skill",""), args.get("support",""))
     elif name == "search_skills":
         args.setdefault("limit", rs["limit_skills"])
         res = db.search_skills(**args)
@@ -2319,6 +2362,7 @@ def dispatch_tool(db: ModDatabase, name: str, args: dict) -> str:
                 "from_sources": det.get("from_sources"),
                 "recommended_supports": det.get("recommended_supports"),
                 "level_effect": det.get("level_effect"),
+                **({"support_guidance": det["support_guidance"], "ascendancy_grant": det["ascendancy_grant"]} if det.get("ascendancy_grant") else {}),
                 "supported_by_names": [x["name"] for x in det.get("supported_by_items", [])],
                 "supported_gems_names": [x["name"] for x in det.get("supported_gems_items", [])],
             }

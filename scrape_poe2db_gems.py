@@ -48,7 +48,7 @@ COLOR_MAP = {
 
 # 增强字段由 scrape_poe2db_gem_details.py 回写；重建基础库时按 slug 保留，避免丢失
 ENRICH_KEYS = ("level_effect", "recommended_supports", "supported_by", "supported_gems",
-               "active_types", "from_sources", "alternate_qualities")
+               "active_types", "from_sources", "alternate_qualities", "support_index_verified")
 
 TARGET_TABS = [
     ("GemsSummary", "宝石总表"),
@@ -243,6 +243,8 @@ def parse_gem_hover(entry: dict, raw: str) -> dict:
 
 
 def cmd_fetch():
+    import p2f_granted_skills
+    p2f_granted_skills.fetch()
     CACHE_PAGE.parent.mkdir(parents=True, exist_ok=True)
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -340,7 +342,9 @@ def cmd_build():
     if kept:
         print(f"已继承 {len([1 for v in previous.values() if any(k in v for k in ENRICH_KEYS)])} 个条目的增强字段")
 
-    all_gems = list(merged.values())
+    import p2f_granted_skills
+    from p2f_gem_links import rebuild_reverse
+    all_gems = rebuild_reverse(p2f_granted_skills.merge(list(merged.values()), previous, icons=True))
     with open(SKILLS_JSONL, "w", encoding="utf-8") as f:
         for g in all_gems:
             f.write(json.dumps(g, ensure_ascii=False) + "\n")

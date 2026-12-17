@@ -1,0 +1,220 @@
+(() => {
+  const $ = id => document.getElementById('bd-'+id);
+  const body = $('body'), esc = escHtml;
+  const labels = {expert:'专家方案',target:'目标 BD',mine:'我的角色',purchase:'当前采购',compare:'对比报告'};
+  let kind, sheet, serial=0, pending='', filter=0;
+  const visible=()=>document.getElementById('view-bd').classList.contains('active');
+  const arr=v=>Array.isArray(v)?v:[];
+  const chip=v=>v?`<span class="bd-chip">${esc(v)}</span>`:'';
+  const number=v=>Number.isFinite(Number(v))?Math.round(Number(v)).toLocaleString('zh-CN'):esc(v);
+  const icon=(x,fallback)=>`<span class="bd-icon">${x.icon?`<img loading="lazy" alt="" src="${escAttr(x.icon)}">`:esc(fallback)}</span>`;
+  const list=items=>arr(items).map(x=>`<div>${esc(x)}</div>`).join('');
+  const simLabel=d=>d.simulation?['PoB '+d.simulation.version,d.simulation.skill,'武器组 1',d.simulation.inferred?'剧情奖励推断':'默认剧情配置'].filter(Boolean).join(' · '):'';
+  const empty=text=>`<div class="bd-empty">${esc(text)}</div>`;
+
+  let base='mine',reference='target',share='',cached=null;
+  function form(){
+    body.innerHTML='<div class="cmp-form"><div><small>比较基准</small>'+
+      ['mine','purchase'].map(x=>`<button data-base="${x}" aria-pressed="${base===x}">${labels[x]}</button>`).join('')+
+      '</div><div><small>参照来源</small>'+
+      [['target','忍者网 / PoB'],['share','国服分享']].map(([x,n])=>`<button data-ref="${x}" aria-pressed="${reference===x}">${n}</button>`).join('')+'</div>'+
+      (reference==='share'?'<form id="bd-share"><input required maxlength="2048" autocomplete="off" aria-label="国服分享链接或分享码" placeholder="粘贴 WeGame 分享链接或分享码"><button class="btn">对比</button></form><small>只读取公开角色，不覆盖自己的档案。</small>':
+      '<small>'+(context().marker?'使用当前对话的导入快照':'使用最近导入的目标 BD')+'</small>')+'</div><div id="bd-report"></div>';
+    if($('share')){
+      const input=$('share').querySelector('input');
+      input.value=share;
+      input.oninput=()=>{share=input.value.trim();cached=null;++serial;$('report').innerHTML=''};
+      $('share').onsubmit=e=>{e.preventDefault();compare(true)};
+    }
+    body.scrollTop=0;
+  }
+  async function compare(force=false){
+    const c=context(),token=++serial;
+    if(reference==='share'&&(!share||(!force&&!cached))){if(share)$('report').innerHTML=empty('点击对比，读取国服分享。');return;}
+    const args={kind:'compare',base,reference,character:c.character,marker:c.marker,share:reference==='share'?share:''};
+    const key=JSON.stringify(args);
+    if(reference==='share'&&!force&&cached?.key!==key){$('report').innerHTML=empty('基准已变更，请重新对比。');return;}
+    if(!force&&cached?.key===key){$('report').innerHTML=cached.html;return}
+    $('report').innerHTML=empty('正在用 PoB 计算现穿角色并对齐数据…');
+    try{
+      const res=await fetch('/api/bd',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:key});
+      const data=await res.json();
+      if(token!==serial)return;
+      if(!res.ok||!data.report)throw Error(data.error||'报告生成失败');
+      const html=report(data.report);
+      cached={key,html};
+      $('report').innerHTML=html;
+    }catch(e){if(token===serial)$('report').innerHTML=empty(e.message)}
+  }
+  function report(r){
+    const sides=[r.left,r.right],t=r.tree;
+    const pair=(a,b)=>`<div class="cmp-pair"><div>${a}</div><div>${b}</div></div>`;
+    const title=(x,i)=>`<small>${i?'参照':'基准'} · ${esc(x.source)}</small><h3>${esc(x.title||'角色')} ${chip(x.level?'Lv. '+x.level:'')}</h3>${esc(simLabel(x)||x.subtitle||'')}`;
+    const fmt=(x,name)=>x==null?'—':number(x)+(name.endsWith('抗')?'%':'');
+    const metric=m=>`<tr><td>${esc(m.name)}</td><td>${fmt(m.left,m.name)}</td><td>${fmt(m.right,m.name)}</td>
+      <td class="${m.delta>0?'plus':m.delta<0?'minus':''}">${m.delta==null?'—':(m.delta>0?'+':'')+number(m.delta)+(m.name.endsWith('抗')?' pp':'')}${m.percent==null?'':' ('+(m.percent>0?'+':'')+m.percent+'%)'}</td></tr>`;
+    const missing='<small>未提供</small>';
+    const details=x=>[...arr(x.notes),x.warning,...Object.entries(x.conditions||{}).map(([k,v])=>k+' · '+v),
+      ...arr(x.ingame_dps).map(v=>'游戏技能 '+v.skill+' · '+v.dps)].filter(Boolean);
+    const equipment=x=>x?gear(x):missing;
+    const skill=(g,i)=>g?`<small>${esc([sides[i].main&&String(g.number)===String(sides[i].main)?'主技能':'',g.enabled===false?'停用':'',g.count!=null?g.count+' 孔':'',arr(g.weapon_sets).length?'武器组 '+g.weapon_sets.join('/'):'武器组未提供'].filter(Boolean).join(' · '))}</small><div class="bd-gems">${arr(g.gems).map(gem).join('')||esc(g.label||g.source||'未提供')}</div>`:missing;
+    const tree=t?`<p>共同节点 ${t.common}　仅基准 ${t.left}　仅参照 ${t.right}</p>`+t.rows.map(([k,a,b])=>
+      `<h4>${esc(k)}${['基石','大点','升华'].includes(k)?' · 各自独有':''}</h4>`+pair(...[a,b].map(v=>v?list(v)||'—':missing))).join(''):missing;
+    return `<div class="bd-hero">${pair(...sides.map(title))}<div class="bd-muted">${list(r.notes)}</div></div>
+      <div class="bd-nav">${['面板','装备','技能','天赋'].map((x,i)=>'<button data-jump="cmp'+i+'">'+x+'</button>').join('')}</div>
+      <h3 id="bd-cmp0">面板差异</h3>
+      <table><thead><tr><th>指标</th><th>基准</th><th>参照</th><th>参照 − 基准</th></tr></thead><tbody>${r.metrics.map(metric).join('')}</tbody></table>
+      <small>抗性差值单位为百分点（pp）。— 表示缺少数据或不可比。两份国服快照按同版 PoB 默认条件比较 EHP，主技能相同时计算 DPS 差值。外部 PoB 导出只列原值。游戏技能伤害只对比同一技能。面板差异不等于换装收益。</small>
+      <details><summary>计算条件与游戏技能伤害</summary>${pair(...sides.map(x=>list(details(x))||missing))}</details>
+      <h3 id="bd-cmp1">装备与镶嵌</h3><small>左侧为基准，右侧为参照。展开查看词缀与加工。</small>
+      ${r.gear.map(row=>pair(...row.map(equipment))).join('')}
+      <h3 id="bd-cmp2">技能与辅助</h3><small>按主动技能配对。未识别的孔位不算空孔。</small>
+      ${r.skills.map(row=>pair(...row.map(skill))).join('')}
+      <h3 id="bd-cmp3">天赋与升华</h3>${tree}`;
+  }
+  function context(){
+    const messages=[...(getActiveConv()?.messages||[])];
+    if(pending) messages.push({role:'user',content:pending});
+    let marker='', character='', draft=null, latest='';
+    for(const m of messages){
+      if(m.role==='user'||m.bdRefs){
+        const tags=String(m.bdRefs||m.content).match(/<!--P2F-(?:PoB|Ninja):[0-9a-f]+-->/g);
+        const who=String(m.bdRefs||m.content).match(/<!--P2F-Character:([0-9a-f]{24})-->/);
+        if(tags||who){ draft=null; latest=tags?'target':'mine'; }
+        if(tags) marker=tags.join('');
+        if(who) character=who[1];
+      }
+      if(m.bdPlan){draft=m.bdPlan;latest='expert';}
+    }
+    return {marker,character,draft,latest};
+  }
+  async function load(next){
+    const c=context(), token=++serial;
+    kind=next||kind||c.latest||'mine';
+    filter=0;
+    $('sources').innerHTML=Object.entries(labels).filter(([k])=>k!=='expert'||c.draft).map(([k,v])=>
+      `<button data-kind="${k}" aria-pressed="${kind===k}">${k==='target'&&!c.marker?'最近目标':v}</button>`).join('');
+    if(kind==='compare'){form();return compare()}
+    body.innerHTML=empty(kind==='mine'?'正在用 PoB 计算现穿角色…':'正在读取构筑…');
+    try{
+      const res=await fetch('/api/bd',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},
+        body:JSON.stringify({kind,marker:c.marker,character:c.character,draft:kind==='expert'?c.draft:null})});
+      const data=await res.json();
+      if(token!==serial) return;
+      if(!res.ok) throw Error(data.error);
+      sheet=data.sheet;
+      if(!sheet){
+        body.innerHTML=empty(({target:c.marker?'该对话的目标快照缺失，请重新导入。':'从忍者网导入构筑，或在对话中发送 PoB 码。',mine:'请先导入国服角色分享链接。',purchase:'暂无可展示的采购方案，请先在采购面板生成或确认方案。'})[kind]||'暂无方案。');
+        return;
+      }
+      render();
+      body.scrollTop=0;
+    }catch(e){if(token===serial)body.innerHTML=empty(e.message||'读取失败，请刷新重试。');}
+  }
+  function header(d){
+    const s=d.stats;
+    const stats=[['DPS',s.CombinedDPS??s.TotalDPS],['EHP',s.TotalEHP],['生命',s.Life??s.生命],['护甲',s.Armour??s.护甲],['能量护盾',s.EnergyShield],['魔力',s.Mana??s.魔力],['精魂',s.Spirit??s.精魂],['剩余精魂',s.SpiritUnreserved]].filter(x=>x[1]!=null);
+    const res=['Fire','Cold','Lightning','Chaos'].map(k=>s[k+'Resist']);
+    const meta=[['火 / 冰 / 电 / 混',s['抗性(火/冰/电/混)']||(res.some(x=>x!=null)?res.map(x=>x==null?'—':number(x)+'%').join(' / '):'')],['力 / 敏 / 智',s['属性(力/敏/智)']||[s.Str,s.Dex,s.Int].filter(Boolean).join(' / ')]].filter(x=>x[1]);
+    const main=d.groups.find(g=>d.main&&String(g.number)===String(d.main));
+    return `<div class="bd-hero"><div class="bd-head"><small>${esc(d.source)}</small>${chip(d.level?'Lv. '+d.level:'')}</div>
+      <h2>${esc(d.title||'构筑方案')}</h2><div class="bd-muted">${esc([d.subtitle,main?.gems[0]?.name&&'主技能 · '+main.gems[0].name,d.summary,simLabel(d)].filter(Boolean).join('　'))}</div>
+      ${stats.length?`<div class="bd-stats">${stats.map(([k,v])=>`<div><small>${k}</small><b>${number(v)}</b></div>`).join('')}</div>`:''}
+      ${meta.length?`<div class="bd-meta">${meta.map(([k,v])=>`<span><small>${k}</small>　${esc(v)}</span>`).join('')}</div>`:''}</div>`;
+  }
+  function oilDetails(oil){
+    if(!oil)return '';
+    const cost=oil.existing?'已附魔':oil.suggested?'建议 · 未计价':(oil.cost/10)+' E · 已计入总预算';
+    const rows=oil.emotions_full.map((name,i)=>'<div>'+esc(name)+(oil.prices?'　'+esc(oil.prices[i])+' E':'')+'</div>').join('');
+    return '<div class="bd-oil"><em>项链涂油 · '+esc(oil.name)+'　'+esc(cost)+'</em>'+list(oil.stats)+rows+
+      (oil.prices?'<small>报价 '+esc(oil.board||'时间未知')+'<br>仅涂油变化　DPS '+esc(oil.direct_dps)+'%　EHP '+esc(oil.direct_ehp)+'%<br>相对无新增涂油整套方案　DPS '+esc(oil.dps)+'%　EHP '+esc(oil.ehp)+'%</small>':'')+'</div>';
+  }
+  function gear(x){
+    const existing=arr(x.socketed_items).map(v=>typeof v==='object'?v?.name:v).filter(Boolean);
+    const changes=arr(x.placements);
+    const kept=existing.slice();
+    for(const r of changes)if(r.old&&kept.includes(r.old))kept.splice(kept.indexOf(r.old),1);
+    const runes=[...kept,...arr(x.runes)];
+    const actions=changes.map(r=>[r.action,r.old?r.old+' → '+r.name:r.name,r.unit!=null?r.unit/10+' E':'',r.effect].filter(Boolean).join(' · '));
+    if(x.finish)actions.push(x.finish.material+' × '+x.finish.count+' · '+x.finish.cost/10+' E · '+(x.finish.gain?'生命上限 +'+x.finish.gain:'品质提升至 20%'));
+    const drilled=changes.filter(r=>r.action==='打孔').length;
+    const sockets=Array.isArray(x.sockets)?x.sockets.length:x.sockets;
+    const count=sockets==null?'':((x.socket_kind==='jewel'?'宝石孔 ':'孔位 ')+sockets+(drilled?' → '+(Number(sockets)+drilled):''));
+    const meta=[x.ilvl?'物等 '+x.ilvl:'',count,x.corrupted?'已腐化':''].filter(Boolean);
+    const title=x.name||x.base_type||'未识别装备';
+    if(changes.length)meta.push('按方案镶嵌');
+    if(existing.length&&changes.length)actions.unshift('原镶嵌 · '+existing.join(' / '));
+    return `<details><summary>${icon(x,(x.slot||'装')[0])}<div class="bd-item ${String(x.rarity).toLowerCase()==='unique'?'unique':''}">
+      <small>${esc(x.slot)} ${chip(x.status)}</small><strong>${esc(title.split(' (')[0])}</strong>
+      ${x.finish?chip(x.finish.material+' × '+x.finish.count):''}${x.anoint?chip('涂油 · '+x.anoint.name):''}${runes.length?chip(runes.join(' · ')):''}</div></summary>
+      <div class="bd-detail"><small>${esc([title,...meta].join(' · '))}</small>${list(x.props)}${list(x.mods)}
+      ${oilDetails(x.anoint)}<small>${esc(x.oil_note)}</small>${list(actions)}${runes.length?`<em>镶嵌 · ${esc(runes.join(' / '))}</em>`:''}</div></details>`;
+  }
+  function gem(x,i){
+    const tag=x.slug?'button':'span';
+    const desc=[x.level?'Lv.'+x.level:'',Number(x.quality)?'+'+x.quality+'%':'',x.confirmed?'用户确认':'',x.enabled===false?'停用':''].filter(Boolean).join(' ');
+    return `<${tag} class="${i?'':'bd-main'} ${x.enabled===false?'off':''}" ${x.slug?`data-gem="${escAttr(x.slug)}"`:''}>
+      ${icon(x,i||'主')}${esc(x.name)}${desc?`<small>${esc(desc)}</small>`:''}</${tag}>`;
+  }
+  function groups(){
+    const rows=sheet.groups.filter(g=>!filter||arr(g.weapon_sets).map(Number).includes(filter));
+    $('groups').innerHTML=rows.map(g=>{
+      const main=sheet.main&&String(sheet.main)===String(g.number);
+      const meta=[g.number?'技能组 '+g.number:'',arr(g.weapon_sets).length?'武器组 '+g.weapon_sets.join('/'):'',g.count!=null?g.count+' 孔':'',g.cost,g.enabled===false?'已停用':''].filter(Boolean);
+      return `<div class="bd-group ${main?'main':''}"><div class="bd-head"><small>${esc(meta.join(' · '))}</small>${chip(main?'主技能':'')}</div>
+        <div class="bd-gems">${g.gems.map(gem).join('')||esc(g.label||g.source||'未导出宝石')}</div></div>`;
+    }).join('')||empty('该武器组未导出技能。');
+    body.querySelectorAll('[data-set]').forEach(b=>b.setAttribute('aria-pressed',Number(b.dataset.set)===filter));
+  }
+  function render(){
+    const t=sheet.tree;
+    const gearSets=[['装备',[]],['珠宝',[]],['药剂与咒符',[]]];
+    for(const x of sheet.gear) gearSets[/Jewel|珠宝/.test(x.slot)?1:/药剂|咒符/.test(x.slot)?2:0][1].push(x);
+    const sets=[...new Set(sheet.groups.flatMap(g=>arr(g.weapon_sets)).map(Number))].filter(n=>[1,2,3].includes(n)).sort();
+    const conditions=Object.entries(sheet.conditions||{}).map(([k,v])=>k+' · '+v);
+    const notes=[...sheet.notes,...conditions];
+    const choices=arr(t.asc_choices).map(x=>[x.parent_name,x.choice].filter(Boolean).join(' → ')).filter(Boolean);
+    const info=sheet.augmentInfo;
+    const banner=(sheet.warning?'<div class="bd-warning">'+esc(sheet.warning)+'</div>':'')+(info?'<div class="bd-aug">装备增幅器 · '+esc(info.cost)+' E　<small>已计入总价 · 报价 '+esc(info.time||'时间未知')+'</small></div>':'');
+    body.innerHTML=header(sheet)+banner+`<nav class="bd-nav">${['装备','技能','天赋','说明'].map((x,i)=>`<button data-jump="${i}">${x}</button>`).join('')}</nav>
+      <div id="bd-0">${gearSets.filter(x=>x[1].length).map(([label,items])=>`<h3>${label} <small>· ${items.length}</small></h3><div class="bd-grid">${items.map(gear).join('')}</div>`).join('')||empty('未提供装备。')}</div>
+      <div id="bd-1"><h3>技能连线 <small>· ${sheet.groups.length} 组</small></h3>
+      ${sets.length?`<div class="bd-filter"><button data-set="0">全部</button>${sets.map(n=>`<button data-set="${n}">武器组 ${n}</button>`).join('')}</div>`:''}
+      <div id="bd-groups"></div></div>
+      <div id="bd-2"><div class="bd-head"><h3>天赋与升华 <small>${t.node_ids?.length?'· '+t.node_ids.length+' 个节点':''}</small></h3>
+      ${t.node_ids?.length&&window.p2fShowPurchaseTree?'<button class="btn" id="bd-tree">在天赋树中查看 ↗</button>':''}</div>
+      <div class="bd-muted">${list(choices)}</div>
+      ${[['升华',t.ascendancy_nodes],['基石',t.keystones],['大点',t.notables]].filter(x=>x[1]?.length).map(([label,items])=>`<small>${label}</small><div class="bd-passive">${items.map(x=>`<details><summary>${esc(x.name||x)}</summary><div class="bd-detail">${list(x.stats)||'无额外说明'}</div></details>`).join('')}</div>`).join('')}
+      ${!t.node_ids?.length&&!t.notables?.length?'<small>尚无可用的天赋配置</small>':''}</div>
+      <h3 id="bd-3">方案说明</h3><div class="bd-muted">${esc(sheet.source)} · ${kind==='target'?'技能只展示导出记录，未推断总孔数。':kind==='expert'?'建议需在 PoB 中复核。':'按该快照展示。'}${list(notes)}</div>`;
+    groups();
+  }
+  $('sources').onclick=e=>{if(e.target.dataset.kind)load(e.target.dataset.kind)};
+  $('reload').onclick=()=>{cached=null;if(kind==='compare'){form();compare(true)}else load()};
+  body.onclick=e=>{
+    const b=e.target.closest('button');if(!b)return;
+    if(b.dataset.base||b.dataset.ref){
+      base=b.dataset.base||base;reference=b.dataset.ref||reference;form();compare(!!b.dataset.base);return;
+    }
+    const {jump,set,gem}=b.dataset;
+    if(jump) $(jump).scrollIntoView({block:'start'});
+    if(set){filter=Number(set);groups();}
+    if(gem) openSkillDetail(gem);
+    if(b.id==='bd-tree') window.p2fShowPurchaseTree(sheet.tree);
+  };
+  window.bdPanel={
+    load,
+    purchaseChanged(){if(base==='purchase'){cached=null;if(visible()&&kind==='compare')load();}if(visible()&&kind==='purchase')load();},
+    reset(){share='';cached=null;base='mine';reference='target';pending='';kind=null;serial++;if(visible())load();},
+    imported(text){pending=text;kind=null;switchLeftTab('bd');},
+    afterReply(data,text){
+      pending='';
+      if(data.bd_plan||data.bd_refs||/<!--P2F-(PoB|Ninja|Character):/.test(text)){
+        kind=null;
+        switchLeftTab('bd');
+        if(window.innerWidth<=900) switchMobilePane('right');
+      }
+      else if(visible())load();
+    }
+  };
+})();

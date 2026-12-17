@@ -1,0 +1,849 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import p2f_purchase_panel as panel
+from p2f_purchase_solver import solve
+
+
+def gear(key, price, strength=0, quality=50, need=0, **kwargs):
+    return dict(
+        listing_id=key,
+        live_display_name=key,
+        price_ex=price,
+        quality=quality,
+        mods=[f"+{strength} 力量"] if strength else [],
+        live_reqs={"req_str": need},
+        **kwargs,
+    )
+
+
+def bundle(slot, *items):
+    return {
+        "slot_key": slot,
+        "entry": {"name": slot, "slot": slot},
+        "options": [{}, *items],
+        "query": {"query": {}},
+    }
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for obj, key, val in [
+            (panel, "DATA", Path(tmp.name)),
+            (panel, "simulate", lambda *_: {}),
+            (panel.sl, "_compute_ai_tree_attr_adjustment", lambda: {}),
+            (panel.sl, "_load_requirements_index", lambda: {}),
+            (panel.sl, "_load_cn_stats_map", lambda: {}),
+            (panel.sl, "_load_cn_items_index", lambda: {}),
+            (panel.sl, "_load_vault_config", lambda: {"poe_cn": {"cookie": "test"}}),
+        ]:
+            p = patch.object(obj, key, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.search = patch.object(panel.pe, "_fetch_and_pareto_prune", return_value={"total": 0})
+        self.fetch = self.search.start()
+        self.addCleanup(self.search.stop)
+        self.char = {
+            "ok": True,
+            "level": 90,
+            "slots": {},
+            "res": {"fire": 75, "cold": 75, "light": 75, "chaos": 75},
+            "attrs": {"str": 50, "dex": 50, "int": 50},
+        }
+
+    def start(self, *parts, budget=100, extra=None, required=()):
+        panel.create(
+            list(parts),
+            self.char,
+            [],
+            "mid",
+            budget,
+            0,
+            extra,
+            {},
+            {},
+            "league",
+            {},
+            100,
+            35,
+            None,
+            "test",
+            [b["slot_key"] for b in parts],
+            None,
+            required_slots=required,
+        )
+        return panel.read()
+
+    def do(self, op, i=0, amount=0):
+        return panel.action({"rev": panel.read()["rev"], "action": op, "i": i, "amount": amount})
+
+    def test_global_cost_allocates_spirit_and_skill_across_slots(self):
+        self.char["panelStats"] = {"精魂": "100", "生命": "1000"}
+        self.char["res"]["fire"] = 0
+        panel.action(
+            dict(
+                action="scope", slots=[], goal="cost", floors=dict(spirit=150, life=1250, melee=3, fire=100)
+            )
+        )
+
+        def offer(key, price, life, fire, spirit=0, skill=False):
+            row = gear(key, price, quality=price)
+            row["mods"] = [f"+{life} 生命上限", f"火焰抗性 +{fire}%"]
+            if spirit:
+                row["mods"].append(f"+{spirit} 精魂")
+            if skill:
+                row["mods"].append("所有近战技能等级 +3")
+            return row
+
+        with patch.object(
+            panel,
+            "simulate",
+            return_value={
+                "before": {},
+                "after": {"metrics": {"Life": 1250, "Spirit": 150}, "resTotal": [100, 75, 75, 75]},
+            },
+        ):
+            s = self.start(
+                bundle("项链", offer("A", 80, 80, 20, 50, True), offer("B", 20, 100, 60, 0, True)),
+                bundle("胸甲", offer("C", 10, 170, 80), offer("D", 20, 150, 40, 50)),
+            )
+            self.assertEqual(s["current"]["ids"], ["B", "D"])
+            self.assertEqual(s["current"]["total"], 400)
+            self.assertEqual(len(panel.view(s)["checks"]), 4)
+            self.assertFalse(panel.read("scope").get("floors"))
+            self.do("buy", 0, 20)
+            self.do("miss", 1)
+            s = panel.read()
+            self.assertEqual(s["bundles"][0]["lock"], "B")
+            self.assertEqual(s["proposal"]["ids"], ["A", "C"])
+
+    def test_global_deltas_exclude_swap_and_count_worn_once(self):
+        self.char["slots"] = {"项链": {"name": "现穿", "mods": ["+30 精魂", "所有技能等级 +1"]}}
+        self.char["panelStats"] = {"精魂": "130"}
+        panel.action(dict(action="scope", slots=[], goal="cost", floors={"spirit": 150, "melee": 1}))
+
+        def item(key, price, *mods):
+            return dict(gear(key, price), mods=list(mods))
+
+        s = self.start(
+            bundle("项链", item("low", 1, "+20 精魂", "所有技能等级 +1")),
+            bundle("胸甲", item("ok", 10, "+20 精魂")),
+            bundle("武器组2主手", item("swap", 1, "+100 精魂")),
+        )
+        self.assertEqual(s["proposal"]["ids"], ["", "ok", ""])
+        self.assertEqual(s["proposal"]["achieved"]["spirit"], 150)
+        self.assertTrue(s["blocked"])
+
+    def test_value_mode_and_validation(self):
+        for bad in ({"life": True}, {"es": -3}, {"wrong": 3}):
+            with self.assertRaises(ValueError):
+                panel.action(dict(action="scope", slots=[], floors=bad))
+        panel.action(dict(action="scope", slots=[], goal="value"))
+        s = self.start(bundle("项链", gear("cheap", 5, quality=50), gear("expensive", 90, quality=90)))
+        self.assertEqual(s["current"]["ids"], ["cheap"])
+
+    def test_market_second_pass_uses_exact_missing_spirit(self):
+        panel.action(dict(action="scope",slots=[],goal="cost",floors={"spirit":160}))
+        self.char["panelStats"]={"精魂":"100"}
+        neck=bundle("项链",dict(gear("35",40),mods=["+35 精魂"]))
+        chest=bundle("胸甲",dict(gear("43",20),mods=["+43 精魂"]))
+        def market(query,entry,*args,**kwargs):
+            minimum=query["query"]["stats"][0]["filters"][0]["value"]["min"]
+            offers=[]
+            if entry["slot"]=="项链" and minimum==17:
+                offers=[dict(gear("17",3),mods=["+17 精魂"])]
+            return dict(total=len(offers),listings=offers)
+        self.fetch.side_effect=market
+        with patch.object(panel.needs,"matrix",return_value={"项链":{"spirit":50},"胸甲":{"spirit":61}}), patch.object(
+                panel.sl,"_match_stat_id_and_val",side_effect=lambda m,*_:("spirit",int(m.split()[0]))):
+            s=self.start(neck,chest)
+        self.assertEqual(s["proposal"]["ids"],["17","43"])
+        self.assertEqual(s["proposal"]["total"],230)
+
+    def test_market_expansion_removes_slot_specific_spirit_and_preserves_filters(self):
+        panel.action(dict(action="scope", slots=[], goal="cost", floors={"spirit": 150, "melee": 3}))
+        self.char["panelStats"] = {"精魂": "100"}
+        neck = bundle("项链", dict(gear("both", 90), mods=["+50 精魂", "所有近战技能等级 +3"]))
+        chest = bundle("胸甲")
+        for part in [neck, chest]:
+            part["query"]["query"].update(
+                filters={"cap": 90}, stats=[{"type": "and", "filters": [{"id": "old"}]}]
+            )
+
+        def market(query, entry, *args, **kwargs):
+            q = query["query"]
+            self.assertEqual(q["filters"], {"cap": 90})
+            mods = [f["id"] for f in q["stats"][0]["filters"]]
+            offers = []
+            if entry["slot"] == "项链" and mods == ["skill"]:
+                offers = [dict(gear("bare", 20), mods=["所有近战技能等级 +3"])]
+            if entry["slot"] == "胸甲" and mods == ["spirit"]:
+                offers = [dict(gear("spirit", 20), mods=["+50 精魂"])]
+            return dict(total=len(offers), listings=offers)
+
+        self.fetch.side_effect = market
+        with (
+            patch.object(
+                panel.needs,
+                "matrix",
+                return_value={"项链": {"spirit": 50, "melee": 3}, "胸甲": {"spirit": 61}},
+            ),
+            patch.object(
+                panel.sl,
+                "_match_stat_id_and_val",
+                side_effect=lambda m, *_: ("skill", 3) if "近战" in m else ("spirit", 50),
+            ),
+        ):
+            s = self.start(neck, chest)
+        self.assertEqual(s["proposal"]["ids"], ["bare", "spirit"])
+        self.assertLessEqual(self.fetch.call_count, 10)
+
+    def test_pob_rejects_cheapest_combination_and_tests_next(self):
+        self.char["panelStats"] = {"生命": "1000"}
+        panel.action(dict(action="scope", slots=[], goal="cost", floors={"life": 1100}))
+        s = self.start(
+            bundle(
+                "项链",
+                dict(gear("a", 10), mods=["+100 生命上限"]),
+                dict(gear("b", 20), mods=["+110 生命上限"]),
+            )
+        )
+        s.update(tree_context={"seed": {"node_ids": [1]}}, xml="test")
+        batch = {"before": {}, "after": {"metrics": {"Life": 1099}}, "alt0": {"metrics": {"Life": 1110}}}
+        with patch.object(panel, "simulate", return_value=batch) as calc:
+            best = panel.verified_plan(s, panel.solve(s))
+            self.assertEqual(best["ids"], ["b"])
+            calc.assert_called_once()
+        batch["alt0"]["metrics"]["Life"] = 1050
+        with patch.object(panel, "simulate", return_value=batch):
+            self.assertIsNone(panel.verified_plan(s, panel.solve(s)))
+
+    def test_reserved_spirit_and_below_cap_resistances(self):
+        panel.action(dict(action="scope", slots=[], goal="cost"))
+        self.char["panelStats"] = {"精魂": "100"}
+        s = self.start(bundle("胸甲", dict(gear("a", 10), mods=["+35 精魂"])))
+        s["panelCheck"] = dict(observed=100, total=100, remaining=-30)
+        s["tree_context"] = {}
+        after = dict(metrics=dict(Spirit=135, SpiritUnreserved=5), resTotal=[74, 75, 75, 40])
+        with patch.object(panel, "simulate", return_value={"before": {}, "after": after}):
+            panel.replan(s)
+            self.assertEqual(s["floors"]["spirit"], 130)
+            self.assertTrue(s["blocked"])
+            after["resTotal"][0] = 75
+            panel.replan(s)
+            self.assertFalse(s["blocked"])
+            self.assertEqual(s["current"]["ids"], ["a"])
+
+    def test_global_no_solution_does_not_silently_relax(self):
+        panel.action(dict(action="scope", slots=[], goal="cost", floors={"melee": 3}))
+        s = self.start(bundle("项链", dict(gear("only", 1), mods=["所有法术技能等级 +3"])))
+        self.assertTrue(s["blocked"])
+        self.assertIsNone(s["proposal"])
+        self.assertIn("近战", s["notice"])
+
+    def test_scope_allows_empty_and_no_purchase(self):
+        s = self.start(
+            bundle("武器组2主手", gear("剑", 10)), bundle("武器组2副手", gear("盾", 20)), budget=10
+        )
+        self.assertEqual(s["current"]["ids"], ["剑", ""])
+        self.assertEqual(panel.view(s)["empty"], ["武器组2副手"])
+        v = self.do("miss")
+        self.assertFalse(v["blocked"])
+        self.assertFalse(v["pending"])
+        self.assertEqual(v["rows"], [])
+        self.assertEqual(v["total"], 0)
+
+    def test_no_listing_required_at_all(self):
+        s = self.start(bundle("武器组2副手"), bundle("武器组3副手"))
+        self.assertFalse(s["blocked"])
+        self.assertEqual(s["current"]["ids"], ["", ""])
+        self.assertEqual(s["current"]["total"], 0)
+        self.fetch.assert_not_called()
+
+    def test_paid_item_survives_optional_miss(self):
+        self.start(bundle("武器组2主手", gear("剑", 10)), bundle("武器组2副手", gear("盾", 12)))
+        self.do("buy", 0, 10)
+        v = self.do("miss", 1)
+        self.assertEqual(v["empty"], ["武器组2副手"])
+        self.assertEqual(panel.read()["current"]["ids"], ["剑", ""])
+        self.assertEqual(panel.read()["bundles"][0]["lock"], "剑")
+        self.assertFalse(v["pending"])
+
+    def test_bonus_requires_matching_slot_and_available_socket(self):
+        plan = {
+            "ids": ["a"],
+            "placements": [{"slot": "鞋子", "name": "冰川符文"}],
+            "runes": [],
+            "total": 10,
+        }
+        s = {"budget": 100, "bundles": [{"slot": "鞋子", "options": {"a": {"holes": 2, "free": 1}}}]}
+        bonus = [
+            dict(name=k, rk=k, cnt=1, cost_ex=2)
+            for k in ("chest_life_pct", "a2e_lightning", "armour_life_flat")
+        ]
+        panel.place_bonus(s, plan, bonus, 0)
+        self.assertEqual(
+            plan["placements"][-1], {"slot": "鞋子", "name": "a2e_lightning", "action": "打孔"}
+        )
+        self.assertEqual(plan["total"], 30)
+        self.assertEqual(len(plan["runes"]), 1)
+
+    def test_keep_worn_when_no_gain(self):
+        self.char["slots"]["头盔"] = {"name": "原头盔", "mods": []}
+        s = self.start(bundle("头盔", gear("弱", 10, quality=0)))
+        self.assertEqual(panel.view(s)["fixed"], ["头盔 · 原头盔"])
+        self.assertEqual(s["current"]["total"], 0)
+
+    def test_expert_focus_narrows_scope(self):
+        slots = ["武器组2主手", "武器组2副手", "武器组3主手", "武器组3副手"]
+        panel.action({"action": "scope", "slots": slots})
+        item = gear("剑", 10, price_display="10E", summary="实盘")
+        self.fetch.return_value = {
+            "total": 1,
+            "listings": [item],
+            "pareto": [item],
+            "price_source": "实时市集",
+        }
+        with (
+            patch.object(panel, "ENABLED", True),
+            patch.object(panel.sl, "_load_my_character_full", return_value=self.char),
+            patch.object(panel.sl, "_load_intel_economy", return_value={}),
+            patch.object(panel.pe.wa, "get_or_build_weight_profile", return_value={}),
+            patch.object(panel.pe, "_apply_pob2_batch_eval_to_bundles"),
+        ):
+            result = panel.pe.run_optimize_budget_purchase(
+                None,
+                "30E",
+                items=[{"slot": x, "name": "指定", "is_weapon_swap": True} for x in slots[:3]],
+                focus_slots=slots[:1],
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual({call.args[1]["slot"] for call in self.fetch.call_args_list}, {slots[0]})
+        v = panel.view(panel.read())
+        self.assertEqual(v["empty"], slots[1:])
+        self.assertEqual([row["slot"] for row in v["rows"]], slots[:1])
+
+    def test_locked_local_repair_and_undo(self):
+        s = self.start(
+            bundle("左戒", gear("a", 15, 20, 70), gear("b", 12)),
+            bundle("右戒", gear("c", 19, quality=80), gear("d", 21, need=65)),
+        )
+        self.assertEqual(self.do("buy", 0, 14)["spent"], 140)
+        with self.assertRaises(ValueError):
+            panel.action({"rev": s["rev"], "action": "buy", "i": 0, "amount": 14})
+        v = self.do("miss", 1)
+        self.assertEqual(panel.read()["current"]["ids"], ["a", "d"])
+        self.assertEqual(v["total"], 350)
+        self.assertEqual(v["stats"]["str"], 70)
+        self.fetch.assert_not_called()
+        self.assertEqual(self.do("undo")["spent"], 0)
+
+    def test_min_loss_and_no_sale_credit(self):
+        self.start(
+            bundle("左戒", gear("a", 35, quality=90), gear("b", 12, 20)),
+            bundle("右戒", gear("c", 10, quality=80), gear("d", 12, 20)),
+            bundle("项链", gear("e", 10, quality=90), gear("f", 20, need=65)),
+            required=["项链"],
+        )
+        self.do("buy", 0, 35)
+        self.do("buy", 1, 10)
+        v = self.do("miss", 2)
+        self.assertTrue(v["pending"])
+        self.assertEqual(v["changes"][0]["name"], "c")
+        self.assertEqual(v["total"], 770)
+        self.assertEqual(v["spent"], 450)
+        self.do("cancel")
+        self.assertEqual(panel.read()["paid"], {"a": 350, "c": 100})
+        self.do("replan")
+        v = self.do("accept")
+        self.assertEqual(v["spent"], 450)
+        self.assertEqual(v["retired"][0]["name"], "c")
+        self.assertEqual(panel.read()["paid"], {"a": 350})
+
+    def test_old_gear_only_considered_after_failure(self):
+        self.char["slots"]["腰带"] = {"name": "原腰带", "mods": ["+5 力量"]}
+        self.fetch.side_effect = lambda q, e, *a, **kw: {
+            "total": 1,
+            "listings": [gear("新腰带", 17, 25)] if e["slot"] == "腰带" else [],
+        }
+        self.start(
+            bundle("左戒", gear("旧挂单", 20, quality=90), gear("新挂单", 21, need=70)), required=["左戒"]
+        )
+        self.fetch.assert_not_called()
+        v = self.do("miss")
+        self.assertEqual(v["changes"][0]["name"], "原腰带")
+        self.assertIsNone(v["changes"][0]["paid"])
+        self.assertEqual(panel.read()["bundles"][1]["lock"], "")
+        self.assertEqual(v["stats"]["str"], 70)
+        self.assertEqual(self.do("accept")["spent"], 0)
+
+    def test_additional_cash_requires_confirmation(self):
+        self.start(bundle("项链", gear("a", 10, quality=99), gear("b", 31)), budget=20, required=["项链"])
+        v = self.do("miss")
+        self.assertEqual(v["extra"], 110)
+        self.assertEqual(v["budget"], 200)
+        self.assertEqual(self.do("accept")["budget"], 310)
+
+    def test_no_double_use_or_self_equipping(self):
+        s = self.start(
+            bundle("左戒", gear("a", 10, 20, need=70)),
+            bundle("右戒", gear("a", 10)),
+            required=["左戒", "右戒"],
+        )
+        self.assertTrue(s["blocked"])
+        s["bundles"].pop()
+        self.assertIsNone(solve(s))
+
+    def test_rune_capacity_and_cost(self):
+        self.char["res"]["fire"] = 62
+        s = self.start(
+            bundle(
+                "头盔",
+                gear("a", 10, quality=90, max_sockets=0),
+                gear("b", 11, max_sockets=1, socket_craft_ex=1),
+            )
+        )
+        self.assertEqual(s["current"]["ids"], ["b"])
+        self.assertEqual(s["current"]["stats"]["fire"], 76)
+        self.assertEqual(s["current"]["total"], 110 + round(10 * s["rates"]["fire_rune"]))
+
+    def test_jewels_fill_worn_free_then_drill(self):
+        self.char["res"].update(fire=62, light=62)
+        self.char["slots"]["胸甲"] = dict(name="甲", sockets=1, mods=[], corrupted=False)
+        s = self.start(bundle("珠宝1", gear("a", 10)), bundle("珠宝2"))
+        plan = s["current"]
+        self.assertEqual(plan["deferred"], [1])
+        self.assertEqual([x["action"] for x in plan["placements"]], ["空孔", "打孔"])
+        self.assertEqual(plan["sockets"], 0)
+        self.assertFalse(plan["res_gaps"])
+        self.fetch.assert_not_called()
+
+    def test_wegame_omits_zero_sockets(self):
+        import p2f_wegame_importer as importer
+
+        data = {
+            "GetRoleInfo": {"role": {"role_id": 1}},
+            "GetEquipments": {
+                "equipments": [
+                    {"inventoryId": "Helm", "baseType": "头盔"},
+                    {
+                        "inventoryId": "BodyArmour",
+                        "baseType": "胸甲",
+                        "corrupted": True,
+                        "sockets": [{"type": "rune"}],
+                        "socketedItems": [{"baseType": "冰川符文"}],
+                    },
+                ]
+            },
+        }
+        with (
+            patch.object(importer, "extract_wegame_share_code", return_value=("code", "")),
+            patch.object(importer, "_post_wegame", side_effect=lambda api, req: data.get(api, {})),
+        ):
+            char = importer.fetch_and_parse_wegame_character("code", save_as_mine=False)
+        self.char["slots"] = {item["slot"]: item for item in char["equipped_items"]}
+        self.char["res"].update(fire=62, light=62)
+        plan = self.start(bundle("珠宝1", gear("a", 10)))["current"]
+        self.assertEqual([(x["slot"], x["action"]) for x in plan["placements"]], [("头盔", "打孔")])
+
+    def test_socket_price_from_listing(self):
+        for count, corrupted, price in [(0, False, 10), (2, True, 25)]:
+            row = {
+                "item": {"sockets": [{}] * count, "corrupted": corrupted},
+                "listing": {"price": {"amount": price, "currency": "ex"}},
+            }
+            offer = panel.pe._score_live_listing(row, {"slot": "头盔"}, 100, {"ex": 1})
+            self.assertEqual(offer["max_sockets"], max(count, 1))
+            self.assertEqual(offer["socket_craft_ex"], 0)
+            self.assertEqual(offer["effective_price_ex"], price)
+
+    def test_worn_before_new_and_new_before_drill(self):
+        self.char["res"]["fire"] = 62
+        for actual, slot in [(1, "头盔"), (0, "手套")]:
+            self.char["slots"]["头盔"] = dict(name="盔", sockets=actual, mods=[])
+            s = self.start(bundle("手套", gear("a", 10, sockets=1)))
+            self.assertEqual(s["current"]["placements"][0]["slot"], slot)
+            self.do("archive")
+
+    def test_corrupt_extra_socket_only_when_present(self):
+        self.char["res"].update(fire=62, light=62)
+        for actual in [0, 1, 2]:
+            s = self.start(bundle("头盔", gear("a", 20, sockets=actual, corrupted=True)))
+            plan = s["current"]
+            self.assertEqual(len(plan["placements"]), actual)
+            self.assertEqual(len(plan["res_gaps"]), 2 - actual)
+            self.assertEqual(plan["total"], 200 + sum(round(g["cost_ex"] * 10) for g in plan["runes"]))
+            self.assertTrue(all(x["action"] == "空孔" for x in plan["placements"]))
+            self.do("archive")
+
+    def test_jewels_respect_budget_and_unknown_sockets(self):
+        self.char["res"]["fire"] = 39
+        self.char["slots"]["头盔"] = dict(name="盔", mods=[])
+        s = self.start(bundle("珠宝1", gear("a", 10)), budget=10)
+        self.assertEqual(s["current"]["res_gaps"], {"fire": 36})
+        self.assertIn("重新同步", panel.view(s)["notice"])
+        self.assertFalse(s["blocked"])
+        self.fetch.assert_not_called()
+
+    def test_replace_rune_only_with_confirmation_and_net_stats(self):
+        self.char["res"].update(fire=62, cold=90)
+        self.char["slots"]["头盔"] = dict(
+            name="盔", mods=["[符文]冰霜抗性 +14%"], sockets=1, socketed_items=["冰川符文"]
+        )
+        s = self.start(bundle("珠宝1", gear("a", 10)))
+        plan = s["proposal"]
+        self.assertEqual(plan["stats"]["cold"], 76)
+        self.assertEqual(plan["stats"]["fire"], 76)
+        self.assertEqual(plan["removed_rune_lines"], ["-14% to Cold Resistance"])
+        self.assertEqual(plan["placements"][0]["old"], "冰川符文")
+        self.assertFalse(self.do("accept")["blocked"])
+        self.do("archive")
+        self.char["res"]["cold"] = 74
+        s = self.start(bundle("珠宝1", gear("a", 10)))
+        self.assertFalse(s["proposal"])
+        self.assertFalse(s["current"]["placements"])
+        self.assertEqual(s["current"]["stats"]["cold"], 74)
+
+    def test_separate_swap_slots_and_no_main_bonus(self):
+        selected = ["武器组2副手", "武器组3主手"]
+        panel.action({"action": "scope", "slots": selected})
+        targets = panel.restrict(
+            [{"slot": "Weapon 2 Swap", "name": "盾"}, {"slot": "Weapon 1 Set 3", "name": "剑"}],
+            self.char,
+            panel.scope(),
+        )
+        self.assertEqual([e["name"] for e in targets], ["盾", "剑"])
+        self.assertTrue(all(e["is_weapon_swap"] for e in targets))
+        self.char["slots"]["主手武器"] = {"name": "武器", "mods": ["+20 力量"]}
+        s = self.start(
+            bundle(selected[0], gear("shield", 5, 10)),
+            bundle(selected[1], gear("ok", 10, 20, 50, 30), gear("bad", 10, 20, 90, 40)),
+        )
+        self.assertEqual(s["current"]["ids"][:2], ["shield", "ok"])
+        self.assertEqual(s["current"]["stats"]["str"], 50)
+
+    def change_goal(self, goal):
+        return panel.action({"action": "goal", "goal": goal, "rev": panel.read()["rev"]})
+
+    def test_change_goal_keeps_purchases_and_budget(self):
+        s = self.start(
+            bundle("左戒", gear("fixed", 10)),
+            bundle(
+                "右戒",
+                gear("tank", 20, quality=80, offense_score=10, defense_score=90),
+                gear("hit", 25, quality=65, offense_score=92, defense_score=15),
+                gear("costly", 50, quality=95, offense_score=100, defense_score=65),
+            ),
+            budget=35,
+        )
+        self.assertEqual(s["current"]["ids"], ["fixed", "tank"])
+        self.do("buy", 0, 10)
+        view = self.change_goal("offense")
+        self.assertEqual(view["goalSource"], "用户指定")
+        self.assertEqual(view["spent"], 100)
+        self.assertEqual(panel.read()["current"]["ids"], ["fixed", "hit"])
+        self.assertIn("装备评分", view["notice"])
+        self.change_goal("defense")
+        self.assertEqual(panel.read()["current"]["ids"], ["fixed", "tank"])
+        self.fetch.assert_not_called()
+
+    def test_swap_minion_weapon_does_not_override_melee(self):
+        data = {
+            "overview": {"main_socket_group": "7", "weapon_set": "1"},
+            "skill_groups": [
+                {"pob_group_idx": 7, "weapon_sets": [1, 2], "gems": [{"name": "Eviscerate"}]},
+                {"pob_group_idx": 9, "weapon_sets": [3], "gems": [{"name": "Summon Minions"}]},
+            ],
+        }
+        items = [
+            {"slot": "Weapon 1", "name": "Oro's Sacrifice"},
+            {"slot": "Weapon 1 Set 3", "mods": ["Minions deal 47% increased Damage"]},
+        ]
+        profile = panel.pe.wa.build_rule_weight_profile(target_items=items, pob_data=data)
+        for key in ("plus_melee_lv", "flat_fire", "attack_speed"):
+            self.assertGreater(profile["stat_weights"][key], 0)
+        self.assertGreater(
+            panel.pe._parse_offense_mods(["攻击附加 29 - 41 基础火焰伤害", "所有近战技能等级 +2"], profile)[
+                0
+            ],
+            0,
+        )
+        data["overview"]["main_socket_group"] = "9"
+        pet = panel.pe.wa.build_rule_weight_profile(target_items=items, pob_data=data)
+        self.assertGreater(pet["stat_weights"]["inc_minion"], 0)
+        self.assertEqual(pet["stat_weights"]["attack_speed"], 0)
+
+    def test_goal_source_and_preference(self):
+        self.assertEqual(panel.goals.resolve_goal("auto", "offense"), ("offense", "专家建议"))
+        self.assertEqual(panel.goals.resolve_goal("defense", "offense"), ("defense", "用户指定"))
+        self.assertEqual(panel.goals.resolve_goal("auto", None), ("balanced", "默认"))
+        panel.action({"action": "scope", "slots": [], "goal": "offense"})
+        s = self.start(bundle("左戒", gear("a", 10)))
+        self.assertEqual(s["goal"], "offense")
+        with self.assertRaises(ValueError):
+            self.change_goal("invalid")
+        self.assertEqual(panel.read()["rev"], s["rev"])
+
+    def test_attack_preserves_worn_survival(self):
+        self.char["slots"]["左戒"] = {"name": "旧戒", "mods": ["+100 最大生命", "火焰抗性 +30%"]}
+        self.char["res"]["fire"] = 105
+        self.start(
+            bundle(
+                "左戒",
+                gear("glass", 10, quality=99, offense_score=100, defense_score=0),
+                gear("safe", 10, quality=60, offense_score=50, defense_score=70),
+            )
+        )
+        self.change_goal("offense")
+        self.assertEqual(panel.read()["current"]["ids"], ["safe"])
+
+    def test_offense_does_not_buy_chaos_before_damage(self):
+        self.char["res"]["chaos"] = 0
+        resist = gear("chaos", 20, quality=50, offense_score=10, defense_score=40)
+        resist["mods"] = ["混沌抗性 +35%"]
+        s = self.start(
+            bundle("左戒", resist, gear("hit", 20, quality=60, offense_score=90, defense_score=20))
+        )
+        self.assertEqual(s["current"]["ids"], ["chaos"])
+        self.change_goal("offense")
+        self.assertEqual(panel.read()["current"]["ids"], ["hit"])
+
+    def test_goal_pob_guard_retries_then_requires_consent(self):
+        self.start(
+            bundle(
+                "左戒",
+                gear("guard", 10, quality=95, offense_score=5, defense_score=90),
+                gear("hit", 10, quality=60, offense_score=90, defense_score=5),
+            )
+        )
+
+        def simulated(s, p):
+            return {
+                "before": {"ehp_after": 100},
+                "after": {"ehp_after": 80 if p["ids"][0] == "hit" else 105},
+            }
+
+        with patch.object(panel, "simulate", side_effect=simulated):
+            view = self.change_goal("offense")
+            self.assertFalse(view["pending"])
+            self.assertEqual(panel.read()["current"]["ids"], ["guard"])
+            self.assertIn("均衡方案", view["notice"])
+            view = self.do("miss", 0)
+            self.assertTrue(view["pending"])
+            self.assertIn("EHP", view["notice"])
+            self.assertFalse(self.do("accept")["pending"])
+
+    def test_uncapped_order_preserves_overflow_without_extra_runes(self):
+        panel.action({"action": "scope", "slots": [], "uncapped": {"fire": "173%"}})
+        self.char["slots"]["项链"] = {
+            "name": "索伏之血",
+            "mods": ["火焰抗性 +95%", "在场范围内的敌人的火焰抗性 -25%"],
+        }
+        s = self.start(bundle("项链", gear("new", 10)))
+        self.assertEqual(s["base"]["fire"], 173)
+        self.assertEqual(s["current"]["stats"]["fire"], 78)
+        self.assertNotIn("fire", panel.view(s)["limitedRes"])
+        self.assertNotIn("uncapped", panel.read("scope"))
+        self.assertFalse(s["current"]["runes"])
+
+    def test_effective_and_total_are_separate(self):
+        from p2f_resistance import totals
+
+        self.assertEqual(
+            totals(
+                {
+                    "FireResist": 75,
+                    "FireResistOverCap": 98,
+                    "ColdResist": 75,
+                    "LightningResistTotal": 0,
+                    "ChaosResistTotal": -10,
+                }
+            ),
+            [173, None, 0, -10],
+        )
+        s = self.start(bundle("头盔", gear("a", 10)))
+        self.assertIn("fire", panel.view(s)["limitedRes"])
+        mods = [
+            "火焰抗性 +95%",
+            "在场范围内的敌人的火焰抗性 -25%",
+            "伤害穿透6%火焰抗性",
+            "最大火焰抗性 +2%",
+            "Minions have +15% to Fire Resistance",
+        ]
+        self.assertEqual(panel.sl._parse_mods_res_and_attrs(mods)["fire"], 95)
+        self.assertEqual(panel.pe._cn_mods_to_pob_lines(mods), ["+95% to Fire Resistance"])
+
+    def test_calibrate_once_with_worn_not_target(self):
+        import p2f_tree_optimizer as opt
+
+        sample = '<PathOfBuilding><Build mainSocketGroup="1"/><Tree><Spec nodes="2"><WeaponSet1 nodes="2"/></Spec></Tree></PathOfBuilding>'
+        s = {
+            "xml": sample,
+            "tree_context": {},
+            "manualRes": {"fire": 173},
+            "bundles": [{}],
+            "current": {"ids": ["target"]},
+        }
+        stats = {"FireResist": 75, "FireResistTotal": 143, "P2FWeaponSet": 1}
+        with (
+            patch.object(opt, "locked_xml", return_value=sample) as locked,
+            patch.object(
+                opt.pc, "calculate_pob_xml_isolated", return_value={"ok": True, "stats": stats}
+            ) as calc,
+        ):
+            opt.calibrate_worn(s, {"passive_tree": {"node_ids": ["4"]}})
+        self.assertEqual(locked.call_args.args[0]["current"]["ids"], [""])
+        self.assertIn('nodes="4"', calc.call_args.args[0])
+        self.assertEqual(s["current"]["ids"], ["target"])
+        self.assertEqual(s["resCorrection"], ["+30% to Fire Resistance"])
+        self.assertEqual(s["rawWornRes"]["fire"], 143)
+
+    def test_scope_and_archive(self):
+        panel.action({"action": "scope", "slots": ["右戒"]})
+        self.assertEqual(panel.scope(), ["右戒"])
+        self.assertEqual(panel.restrict([{"slot": "左戒"}], self.char, panel.scope())[0]["slot"], "右戒")
+        self.start(bundle("右戒", gear("x", 10)))
+        self.do("archive")
+        self.assertFalse(panel.read())
+        self.assertEqual(len(list(panel.DATA.glob("history-*"))), 1)
+
+    def test_chat_does_not_repeat_old_shopping_details(self):
+        self.assertEqual(
+            panel.clean_reply("优先保证敏捷。\n### 购物清单\n|左戒|25E|\n[精准直达](https://x/trade2/)"),
+            "优先保证敏捷。",
+        )
+
+    def test_partial_scope_dispatch_only_queries_selected(self):
+        item = gear("实盘", 10, price_display="10E", summary="实盘")
+        self.fetch.return_value = {
+            "total": 1,
+            "listings": [item],
+            "pareto": [item],
+            "price_source": "实时市集",
+        }
+        self.char["slots"]["右戒"] = {"name": "原装备", "mods": ["+15 力量"]}
+        panel.action({"action": "scope", "slots": ["左戒"]})
+        with (
+            patch.object(panel, "ENABLED", True),
+            patch.object(panel.sl, "_load_my_character_full", return_value=self.char),
+            patch.object(panel.sl, "_load_intel_economy", return_value={}),
+            patch.object(panel.pe.wa, "get_or_build_weight_profile", return_value={}),
+            patch.object(panel.pe, "_apply_pob2_batch_eval_to_bundles"),
+        ):
+            res = panel.pe.run_optimize_budget_purchase(
+                None, "30E", items=[{"slot": "左戒", "name": "左戒"}, {"slot": "右戒", "name": "右戒"}]
+            )
+        self.assertNotIn("markdown_table", res)
+        self.assertTrue(res["purchase_panel"])
+        self.assertEqual({call.args[1]["slot"] for call in self.fetch.call_args_list}, {"左戒"})
+        self.assertEqual(panel.view(panel.read())["fixed"], ["右戒 · 原装备"])
+
+    def test_resale_is_an_estimate_only(self):
+        items = [gear(str(i), i + 3, quality=75, live_base_type="戒指") for i in range(4)]
+        self.start(
+            bundle(
+                "左戒",
+                gear("a", 10, quality=80, live_base_type="戒指"),
+                *items,
+                gear("b", 11, 20, quality=60),
+            ),
+            bundle("右戒", gear("c", 15, quality=99), gear("d", 15, need=70)),
+            required=["右戒"],
+        )
+        self.do("buy", 0, 10)
+        v = self.do("miss", 1)
+        self.assertEqual(v["changes"][0]["resale"], 30)
+        self.assertEqual(v["changes"][0]["loss"], 70)
+        self.assertEqual(v["total"], 360)
+
+    def test_jewel_does_not_overwrite_weapon(self):
+        items = [{"slot": "主手武器", "name": "剑"}, {"slot": "珠宝(武器宝石孔)", "name": "珠宝"}]
+        self.assertEqual(panel.restrict(items, self.char, ["主手武器"])[0]["name"], "剑")
+
+    def test_three_of_four_jewels_and_refill(self):
+        s = self.start(*(bundle(f"珠宝(孔{i})", gear(str(i), 20)) for i in range(3)), bundle("珠宝(孔3)"))
+        self.assertFalse(s["blocked"])
+        self.assertEqual(s["current"]["ids"], ["0", "1", "2", ""])
+        self.assertEqual(s["current"]["total"], 600)
+        self.assertEqual(panel.view(s)["deferred"], ["珠宝(孔3)"])
+        self.fetch.assert_not_called()
+        for i in range(3):
+            v = self.do("buy", i, 20)
+        self.assertEqual(v["spent"], 600)
+        with self.assertRaisesRegex(ValueError, "待补"):
+            self.do("finish")
+        self.fetch.return_value = {"total": 1, "listings": [gear("d", 25)]}
+        v = self.do("replan")
+        self.fetch.assert_called_once()
+        self.assertEqual(self.fetch.call_args.args[1]["slot"], "珠宝(孔3)")
+        self.assertEqual(v["deferred"], [])
+        self.assertEqual(v["total"], 850)
+        self.assertEqual(sum(r["paid"] for r in v["rows"]), 3)
+
+    def test_jewel_miss_keeps_paid_and_excludes_duplicate(self):
+        self.start(bundle("珠宝(孔1)", gear("a", 15)), bundle("珠宝(孔2)", gear("b", 15), gear("a", 15)))
+        self.do("buy", 0, 15)
+        v = self.do("miss", 1)
+        self.assertFalse(v["blocked"])
+        self.assertFalse(v["pending"])
+        self.assertEqual(v["deferred"], ["珠宝(孔2)"])
+        self.assertEqual(v["total"], 150)
+        self.assertTrue(v["rows"][0]["paid"])
+        self.fetch.assert_called_once()
+
+    def test_jewel_count_precedes_score(self):
+        s = self.start(
+            bundle("珠宝1", gear("big", 90, quality=100), gear("small", 30, quality=1)),
+            bundle("珠宝2", gear("other", 30, quality=1)),
+            bundle("珠宝3", gear("third", 30, quality=1)),
+            bundle("珠宝4", gear("fourth", 30, quality=1)),
+        )
+        self.assertEqual(len(s["current"]["deferred"]), 1)
+        self.assertNotIn("big", s["current"]["ids"])
+        self.assertFalse(s["proposal"])
+
+    def test_jewel_fallback_never_skips_required_gear(self):
+        self.assertTrue(
+            self.start(bundle("头盔"), bundle("珠宝1", gear("a", 10)), bundle("珠宝2"), required=["头盔"])[
+                "blocked"
+            ]
+        )
+
+    def test_all_jewels_missing(self):
+        s = self.start(bundle("珠宝1"), bundle("珠宝2"))
+        self.assertTrue(s["blocked"])
+        self.assertIsNone(s["current"])
+        self.assertIn("珠宝挂单", s["notice"])
+
+    def test_jewel_scope_end_to_end_with_one_empty_market(self):
+        items = [{"slot": f"珠宝(孔{i})", "name": "红玉", "rarity": "Rare"} for i in range(4)]
+
+        def market(query, entry, *args, **kwargs):
+            slot = entry["slot"]
+            if slot == "珠宝(孔3)":
+                return {"total": 0, "listings": [], "pareto": [], "price_source": "实时市集"}
+            item = gear(slot, 10, price_display="10E", summary="实盘")
+            return {"total": 1, "listings": [item], "pareto": [item], "price_source": "实时市集"}
+
+        self.fetch.side_effect = market
+        panel.action({"action": "scope", "slots": ["珠宝"]})
+        with (
+            patch.object(panel, "ENABLED", True),
+            patch.object(panel.pe.time, "sleep"),
+            patch.object(panel.sl, "_load_my_character_full", return_value=self.char),
+            patch.object(panel.sl, "_load_intel_economy", return_value={}),
+            patch.object(panel.pe.wa, "get_or_build_weight_profile", return_value={}),
+            patch.object(panel.pe, "_apply_pob2_batch_eval_to_bundles"),
+        ):
+            out = panel.pe.run_optimize_budget_purchase(None, "1D", items=items)
+        view = panel.view(panel.read())
+        self.assertTrue(out["purchase_panel"])
+        self.assertIn("待补", out["status"])
+        self.assertFalse(view["blocked"])
+        self.assertEqual(view["deferred"], ["珠宝(孔3)"])
+        self.assertEqual(len(view["rows"]), 3)
+        self.assertEqual(self.fetch.call_count, 4)

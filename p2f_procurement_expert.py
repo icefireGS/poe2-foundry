@@ -10,11 +10,15 @@ P2F 第 5 位专职专家：🛒 采购与预算优化专家 + 帕累托实盘�
 - 零侵入挂载为 P2F 第 5 专家（`procurement`）并接入路由与防吞链保障。
 """
 from __future__ import annotations
+import p2f_weapon_sets as ws
+import p2f_purchase_goals as goals
+import p2f_global_needs as needs
 
 import concurrent.futures
 import json
 import math
 import re
+import p2f_affixes as affixes
 import sys
 import threading
 import time
@@ -28,16 +32,12 @@ import p2f_shopping_list as sl
 import p2f_weight_architect as wa
 
 P2F_ROOT = Path(__file__).resolve().parent
-P2V_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault")
+from p2f_paths import P2V_ROOT
 
 BUDGET_OPT_TOOL_NAME = "optimize_budget_purchase"
 PURCHASE_STATE_FILE = P2F_ROOT / "last_purchase_state.json"
 FULL_PLAN_MD_PATH = P2F_ROOT / "last_full_plan.md"
 
-# 最大生命/护盾/魔力词缀必须带「最大」或「上限」语义；绝不能把「击中/击杀回复 N 点生命/魔力」误算成最大池。
-_MAX_LIFE_MOD_RE = re.compile(r"(?:\+?(\d+)\s*(?:点)?\s*(?:最大生命|生命上限)|(?:最大生命|生命上限)\s*\+?(\d+))")
-_MAX_ES_MOD_RE = re.compile(r"(?:\+?(\d+)\s*(?:点)?\s*(?:最大能量护盾|能量护盾上限)|(?:最大能量护盾|能量护盾上限)\s*\+?(\d+))")
-_MAX_MANA_MOD_RE = re.compile(r"(?:\+?(\d+)\s*(?:点)?\s*(?:最大魔力|魔力上限)|(?:最大魔力|魔力上限)\s*\+?(\d+))")
 _LIFE_ON_HIT_MOD_RE = re.compile(
     r"(?:每)?(?:击中|命中)(?:一名|一个)?敌人(?:时)?(?:获得|回复)\s*(\d+)\s*点生命"
     r"|(?:击中|命中)(?:时)?(?:获得|回复)\s*(\d+)\s*点生命"
@@ -71,20 +71,19 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": BUDGET_OPT_TOOL_NAME,
         "description": (
-            "【预算内最优采购算法（帕累托比价 + 多选背包 MCKP 精确求解）】"
-            "在用户指定的总预算（如 '200E' / '3D' / '500E'）内，实盘拉取国服市集各部位前 10 件真实挂单，"
-            "逐件计算暗金精准 Roll% 或稀有装 P2V 品质分，用帕累托前沿踢掉溢价坑货，"
-            "再用多选背包动态规划求出严格 ≤ 总预算、综合战力与满抗/属性达标收益最大的最优购买组合，"
-            "并会对照当前角色穿戴与上一份清单，自动识别已购装备、累计抵扣预算并锁定已购部位（不重复购买），"
-            "每次生成/重算都重新全量查询市集（重算只更新预算与已购状态）；"
-            "报告会为每个部位给出 2–3 件按综合评分排序的推荐（主选 + 备选），主选被买走可直接改选；"
-            "并附买成品 vs 自己做装对比、ROI 购买顺序、超预算暗金过渡方案及全部可点击国服市集直达按钮！"
+            "根据当前角色与预算求解一套装备。指定范围外的现穿保留。结果由交互面板展示，聊天只简述策略。"
             "凡用户询问「我有 X 预算怎么买最值」「帮我比价/挑性价比最高的装备」「按我预算配一套购物清单」"
             "或「我买了一些装备，按现状重新算」时必须调用！"
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "optimization_goal": goals.GOAL_PARAM,
+                "expert_goal": goals.EXPERT_PARAM,
+                "global_requirements": needs.PARAM,
+                "focus_slots": {"type":"array","items":{"type":"string"},"description":"专家根据技能机制和预算推荐参与比价的部位子集，名称同 buy_slots。其余优先保留或留空，不得扩大用户范围。"},
+                "required_slots": {"type":"array","items":{"type":"string"},"description":"只有用户明确要求必须更换，或现穿无法实现关键机制且必须新买的部位才填。勾选、目标暗金和推荐都不等于必买。"},
+                "buy_slots": {"type":"array","items":{"type":"string"},"description":"仅在用户明确只购买指定部位时填写。可选主手武器、副手、武器组2主手、武器组2副手、武器组3主手、武器组3副手、头盔、胸甲、手套、鞋子、项链、左戒、右戒、腰带、珠宝。"},
                 "budget": {
                     "type": "string",
                     "description": "用户原总预算，如 '200E'、'3D'、'500E'、'1.5D'（留空默认 '300E'）。按现状重算时仍传原总预算，工具会自动扣除已购件；如果用户明确给的是“只剩/可用余额”，改用 budget_mode='remaining'",
@@ -162,8 +161,8 @@ def _get_p2v_scorer() -> Any:
         return _P2V_SCORER
     _P2V_SCORER_TRIED = True
     try:
-        if str(P2V_ROOT) not in sys.path:
-            sys.path.insert(0, str(P2V_ROOT))
+        if P2V_ROOT.is_dir() and str(P2V_ROOT) not in sys.path:
+            sys.path.append(str(P2V_ROOT))
         import scoring_engine as _se
         _P2V_SCORER = _se.ItemScoringEngine()
     except Exception:
@@ -241,7 +240,7 @@ def _extract_mod_texts_and_rolls(
     roll_pcts: list[float] = []
     mod_metas: list[dict[str, Any]] = []
 
-    for field in ("implicitMods", "fracturedMods", "desecratedMods", "explicitMods", "craftedMods", "runeMods"):
+    for field in ("enchantMods", "implicitMods", "fracturedMods", "desecratedMods", "explicitMods", "craftedMods", "runeMods"):
         arr = item_obj.get(field) or []
         for m in arr:
             if isinstance(m, str):
@@ -293,12 +292,28 @@ def _extract_mod_texts_and_rolls(
                         cur_pcts.append(pct)
                     if cur_pcts:
                         m_roll_pct = sum(cur_pcts) / len(cur_pcts)
+            ids = {mg.get("hash") for md in m.get("mods") or [] if isinstance(md, dict)
+                   for mg in md.get("magnitudes") or [] if isinstance(mg, dict) and mg.get("hash")}
             mod_metas.append({
+                "stat_id": m.get("id") or (next(iter(ids)) if len(ids) == 1 else None),
                 "tier_num": tier_num,
                 "tier_raw": tier_raw,
                 "roll_pct": m_roll_pct,
                 "field": field,
             })
+    # Extended hashes point at mod groups, not necessarily at display-line indices.
+    # Resolve by both field and exact template, preserving ambiguity instead of guessing.
+    extended = item_obj.get("extended")
+    hashes = extended.get("hashes") if isinstance(extended, dict) else None
+    if isinstance(hashes, dict):
+        for text, meta in zip(mod_texts, mod_metas):
+            if meta.get("stat_id"):
+                continue
+            choices = affixes.catalog().get(affixes.template(text), {})
+            field = meta["field"].removesuffix("Mods")
+            ids = {x[0] for x in hashes.get(field) or [] if isinstance(x, (list, tuple)) and x and isinstance(x[0], str) and x[0] in choices}
+            if len(ids) == 1:
+                meta["stat_id"] = ids.pop()
     return mod_texts, roll_pcts, mod_metas
 
 
@@ -790,24 +805,26 @@ def _parse_offense_mods(
 
     for idx_m, mt in enumerate(mod_texts):
         s = str(mt or "")
-        sl_low = s.lower()
         mm_meta = (mod_metas[idx_m] if (mod_metas and idx_m < len(mod_metas)) else {}) or {}
+        parsed = affixes.parse(s, mm_meta.get("stat_id") or "")
+        if parsed.status in ("conflict", "conditional", "item"):
+            continue
+        sl_low = s.lower()
         t_num = mm_meta.get("tier_num")
         r_pct = mm_meta.get("roll_pct")
         tr_mult = _tier_roll_multiplier(t_num, r_pct)
 
         # 1. 点伤：附加 X 到 Y / X - Y 火焰/冰霜/闪电/物理/混沌伤害（叠加真实 T 阶 + 区间 Roll 百分位！）
-        mf = re.search(r"附加\s*(\d+(?:\.\d+)?)\s*(?:到|-|—|~|至)\s*(\d+(?:\.\d+)?)\s*(?:点)?(?:基础)?(火焰|冰霜|闪电|物理|混沌)伤害", s)
-        if not mf:
-            mf = re.search(r"adds\s*(\d+(?:\.\d+)?)\s*to\s*(\d+(?:\.\d+)?)\s*(fire|cold|lightning|physical|chaos)\s*damage", sl_low)
+        mf = affixes.DAMAGE.fullmatch(parsed.lines[0]) if parsed.lines else None
         if mf:
             avg_d = (float(mf.group(1)) + float(mf.group(2))) / 2.0
-            el_key = {"火焰": "fire", "冰霜": "cold", "闪电": "light", "物理": "phys", "混沌": "chaos", "lightning": "light", "physical": "phys"}.get(mf.group(3), mf.group(3))
+            elem = mf[3].lower()
+            el_key = {"lightning": "light", "physical": "phys"}.get(elem, elem)
             w = float(sw.get(f"flat_{el_key}", 0.0))
-            # 法术流屏蔽「攻击附加点伤」，攻击流屏蔽「法术附加点伤」
-            if sw.get("inc_spell", 0.0) >= 0.8 and sw.get("attack_speed", 0.0) <= 0.1 and ("攻击" in s or "attacks" in sl_low) and ("法术" not in s):
+            scope = (mf[4] or "").lower()
+            if sw.get("inc_spell", 0.0) >= 0.8 and sw.get("attack_speed", 0.0) <= 0.1 and scope == "attacks":
                 w = 0.0
-            if sw.get("attack_speed", 0.0) >= 0.8 and sw.get("inc_spell", 0.0) <= 0.1 and ("法术" in s or "spells" in sl_low) and ("攻击" not in s):
+            if sw.get("attack_speed", 0.0) >= 0.8 and sw.get("inc_spell", 0.0) <= 0.1 and scope == "spells":
                 w = 0.0
             if w > 0:
                 cur_pts = avg_d * 0.90 * w * tr_mult
@@ -821,7 +838,7 @@ def _parse_offense_mods(
             continue
 
         # 2. +技能等级（按蓝图 plus_melee_lv / plus_spell_lv / plus_proj_lv / plus_minion_lv 赋权）
-        mp = re.search(r"(所有(?:近战|法术|投射物|召唤物)?技能(?:的)?等级)\s*\+?(\d+)|\+(\d+)\s*.*(?:近战|法术|投射物|召唤物|全部|所有).*技能等级", s)
+        mp = re.search(r"(所有(?:近战|法术|投射物|召唤生物|召唤物)?技能(?:的)?等级)\s*\+?(\d+)|\+(\d+)\s*.*(?:近战|法术|投射物|召唤生物|召唤物|全部|所有).*技能等级", s)
         if mp:
             lv_n = int(mp.group(2) or mp.group(3) or 0)
             if "近战" in s:
@@ -961,9 +978,7 @@ def _parse_offense_mods(
             acc_val += float(macc.group(1) or macc.group(2)) * tr_mult
             continue
         if float(sw.get("mana", 0.0)) >= 1.4:
-            mmn = _MAX_MANA_MOD_RE.search(s)
-            if mmn and "%" not in s:
-                mana_off += float(_first_capture(mmn) or 0) * tr_mult
+            mana_off += affixes.parse(s).value("Mana") * tr_mult
 
     # 多进攻词缀组合协同加分（双/三点伤、点伤+增伤/攻速/技能等级等叠加总 DPS 跃迁！）
     if best_lv > 0:
@@ -1030,6 +1045,7 @@ def _score_live_listing(
     offense_profile: dict[str, Any] | None = None,
     req_mods: dict[str, Any] | None = None,
     char_lvl: int = 0,
+    *, owned: bool = False,
 ) -> dict[str, Any] | None:
     """对单条国服实时挂单做完整解析：真实独立穿戴门槛 + BD自适应伤害分(offense) + 生存分(defense) + 综合品质分(0~100)。"""
     listing = row.get("listing") or {}
@@ -1037,8 +1053,8 @@ def _score_live_listing(
     p = listing.get("price") or {}
     amt = float(p.get("amount") or 0)
     cur = str(p.get("currency") or "")
-    price_ex = amt * rates.get(cur, 0.0)
-    if price_ex <= 0:
+    price_ex = 0 if owned else amt * rates.get(cur, 0.0)
+    if not owned and price_ex <= 0:
         return None
 
     acc = str((listing.get("account") or {}).get("name") or "")
@@ -1081,7 +1097,7 @@ def _score_live_listing(
     total_charm_slots = _total_charm_slots(charm_slots) if is_belt else 0
     live_reqs = _extract_live_item_requirements(item, entry, req_mods)
     req_tag = _format_req_tag(live_reqs, char_lvl=char_lvl)
-    parsed_st = sl._parse_mods_res_and_attrs(mod_texts)
+    parsed_st = sl._parse_mods_res_and_attrs(mod_texts, [m.get("stat_id") for m in mod_metas])
     attr_total = parsed_st["str"] + parsed_st["dex"] + parsed_st["int"]
 
     life_val = 0.0
@@ -1092,42 +1108,41 @@ def _score_live_listing(
     mana_val = 0.0
     mana_reg_val = 0.0
     ms_val = 0.0
-    armour_to_ele = 0.0
+    armour_scope = ""
     armour_to_ele_eff = 0.0
     deflect_val = 0.0
     for idx_m, mt in enumerate(mod_texts):
         mm_meta = (mod_metas[idx_m] if idx_m < len(mod_metas) else {}) or {}
+        parsed = affixes.parse(mt, mm_meta.get("stat_id") or "")
+        if parsed.status in ("conflict", "conditional", "item"):
+            continue
         d_mult = _tier_roll_multiplier(mm_meta.get("tier_num"), mm_meta.get("roll_pct"))
         # 防御词缀 T 阶权重温和收敛在 [0.60, 1.25]，既奖高 T 又保留基础凑抗/凑血价值
         d_mult_soft = max(0.60, min(1.25, 0.45 + 0.55 * d_mult))
-        ml = _MAX_LIFE_MOD_RE.search(mt)
-        if ml and "%" not in mt:
-            v = float(_first_capture(ml) or 0)
-            life_val += v
-            life_eff += v * d_mult_soft
+        life_val += parsed.value("Life")
+        life_eff += parsed.value("Life") * d_mult_soft
         mloh = _LIFE_ON_HIT_MOD_RE.search(mt)
         if mloh:
             life_on_hit_val += float(_first_capture(mloh) or 0)
         mlok = _LIFE_ON_KILL_MOD_RE.search(mt)
         if mlok:
             life_on_kill_val += float(_first_capture(mlok) or 0)
-        mes = _MAX_ES_MOD_RE.search(mt)
-        if mes and "%" not in mt:
-            es_mod_val += float(_first_capture(mes) or 0) * d_mult_soft
-        mmn = _MAX_MANA_MOD_RE.search(mt)
-        if mmn and "%" not in mt:
-            mana_val += float(_first_capture(mmn) or 0) * d_mult_soft
-        mmr = re.search(r"魔力回复率提高\s*(\d+)%", mt)
+        es_mod_val += parsed.value("Energy Shield") * d_mult_soft
+        mana_val += parsed.value("Mana") * d_mult_soft
+        mmr = re.search(r"魔力(?:回复|再生)率提高\s*(\d+)%", mt)
         if mmr:
             mana_reg_val += float(mmr.group(1))
         mm = re.search(r"移动速度提高\s*(\d+)%", mt)
         if mm:
             ms_val = max(ms_val, float(mm.group(1)))
-        ma = re.search(r"(\d+)%\s*的?护甲.*作用于.*(?:元素|火焰|冰霜|闪电)", mt)
+        ma = re.search(r"(\d+)%\s*的?护甲.*作用于(元素|火焰|冰霜|闪电)伤害", mt)
         if ma:
             v_a = float(ma.group(1))
-            armour_to_ele = max(armour_to_ele, v_a)
-            armour_to_ele_eff = max(armour_to_ele_eff, v_a * d_mult_soft)
+            # Equal exposure prior for shortlisting only. PoB retains the exact damage type.
+            weighted = v_a * d_mult_soft / (1 if ma[2] == "元素" else 3)
+            if weighted > armour_to_ele_eff:
+                armour_to_ele_eff = weighted
+                armour_scope = f"{v_a:g}%护甲作用于{ma[2]}伤害"
         mdf = re.search(r"偏转(?:几率|等级).*?(\d+)%", mt)
         if mdf:
             deflect_val += float(mdf.group(1))
@@ -1269,8 +1284,8 @@ def _score_live_listing(
             def_tags.append(f"击中回{int(round(life_on_hit_val))}命")
         if life_on_kill_val > 0:
             def_tags.append(f"击杀回{int(round(life_on_kill_val))}命")
-        if armour_to_ele >= 15 and float(sw.get("armour_to_ele", 0.6)) >= 0.3:
-            def_tags.append(f"{int(round(armour_to_ele))}%护甲转元素")
+        if armour_to_ele_eff >= 15 and float(sw.get("armour_to_ele", 0.6)) >= 0.3:
+            def_tags.append(armour_scope)
         if attr_total >= 15:
             def_tags.append(f"+{int(round(attr_total))}三维")
         if p2v_market_score >= 58 and price_ex <= 25:
@@ -1292,17 +1307,20 @@ def _score_live_listing(
 
     quality = round(max(10.0, min(99.0, quality)), 1)
     wearable_lvl_ok = (char_lvl <= 0) or (int(live_reqs.get("req_level") or 0) <= char_lvl)
-    # 计算装备插槽上限与补孔工匠石费用（武器/胸甲 2 孔，头/手/鞋/盾 1 孔，首饰/腰带/珠宝 0 孔）
+    # 常规打孔免费。瓦出的额外孔只认挂单实物，其溢价已含在挂单价内。
     sl_sk = f"{slot_str} {entry.get('base_type', '')}".lower()
     if any(k in sl_sk for k in ("戒", "项链", "腰", "珠宝", "ring", "amulet", "belt", "jewel", "quiver", "箭袋")):
         max_sockets = 0
-    elif any(k in sl_sk for k in ("胸", "甲", "武器", "主手", "chest", "body", "weapon", "sword", "axe", "mace", "bow", "crossbow", "staff")):
-        max_sockets = 2
     else:
-        max_sockets = 1
+        normal = 2 if any(k in slot_str.lower() for k in ("胸", "武器", "主手", "chest", "body", "weapon")) else 1
+        max_sockets = max(normal, sockets_n)
+    from p2f_augments import jewel_only
+    from p2f_wegame_importer import _format_item_props
+    jewel = jewel_only(item) or jewel_only(dict(name=live_display, mods=mod_texts))
+    if jewel:
+        max_sockets = 0
     missing_sockets = max(0, max_sockets - sockets_n)
-    artificer_ex = float(sl._load_live_rune_and_socket_prices().get("artificer") or 0.6)
-    socket_craft_ex = round(missing_sockets * artificer_ex, 1) if (missing_sockets > 0 and not corrupted) else 0.0
+    socket_craft_ex = 0.0
     corrupted_missing_sockets = missing_sockets if (missing_sockets > 0 and corrupted) else 0
     return {
         "price_ex": round(price_ex, 1),
@@ -1325,13 +1343,22 @@ def _score_live_listing(
         "res": {k: round(parsed_st[k], 1) for k in ("fire", "cold", "light", "chaos")},
         "attrs": {k: round(parsed_st[k], 1) for k in ("str", "dex", "int")},
         "mods": mod_texts,
+        "mod_ids": [m.get("stat_id") for m in mod_metas],
         "live_reqs": live_reqs,
         "req_tag": req_tag,
         "wearable_lvl_ok": wearable_lvl_ok,
         "ilvl": ilvl,
         "corrupted": corrupted,
         "sockets": sockets_n,
+        "socket_kind": "jewel" if jewel else "augment",
+        "props": _format_item_props(item.get("properties")) if isinstance(item.get("properties"), list) else None,
+        "rarity": live_rarity,
+        "sanctified": bool(item.get("sanctified")),
         "socketed_items": socketed_names,
+        "mirrored": bool(item.get("duplicated") or item.get("mirrored")),
+        "enchant_mods": list(item.get("enchantMods") or []),
+        "rune_mods": [_strip_cn_markup(m) for m in item.get("runeMods") or [] if isinstance(m, str)],
+        "def_props": def_props,
         "account": acc,
         "listing_id": listing_id,
         "live_item_name": live_item_name,
@@ -1455,6 +1482,7 @@ def _fetch_and_pareto_prune(
     }
     try:
         search_url = f"{base_url}/api/trade2/search/poe2/{league_esc}"
+        cur_payload = payload
         sdata = _trade2_http_json(op, search_url, headers, body=payload, max_retries=3)
         if not isinstance(sdata, dict):
             return {"url": direct_url, "total": None, "listings": [], "pareto": [], "price_source": "P2V预估"}
@@ -1511,7 +1539,10 @@ def _fetch_and_pareto_prune(
                 scored = wearable
 
         # 1. 过滤极低价钓鱼单（当挂单总数 >= 15 且明显低于 P25 的 45% 时剔除）
-        scored.sort(key=lambda x: (x["price_ex"], -x["quality"]))
+        direction = (offense_profile or {}).get("goal","balanced")
+        def priority(item):
+            return goals.utility(item,direction)
+        scored.sort(key=lambda x: (x["price_ex"], -priority(x)))
         p25_price = scored[min(len(scored) - 1, int(len(scored) * 0.25))]["price_ex"]
         valid = [x for x in scored if not (total >= 15 and x["price_ex"] < p25_price * 0.45)]
         if not valid:
@@ -1521,9 +1552,9 @@ def _fetch_and_pareto_prune(
         frontier: list[dict[str, Any]] = []
         best_q = -1.0
         for item in valid:
-            if item["quality"] > best_q + 0.5:
+            if priority(item) > best_q + 0.5:
                 frontier.append(item)
-                best_q = item["quality"]
+                best_q = priority(item)
 
         # 3. 从帕累托前沿提炼最多 3 档代表候选（地板 / 甜点性价比 / 高Roll精选），并为每件生成「卖家+精确标价」精准直达链接！
         def _make_exact_url(it_obj: dict[str, Any]) -> str:
@@ -1531,7 +1562,7 @@ def _fetch_and_pareto_prune(
             if not acc_n:
                 return ""
             try:
-                ep = json.loads(json.dumps(cur_payload if ("cur_payload" in locals() and cur_payload) else payload, ensure_ascii=False))
+                ep = json.loads(json.dumps(cur_payload, ensure_ascii=False))
                 tf = ep.setdefault("query", {}).setdefault("filters", {}).setdefault("trade_filters", {"disabled": False, "filters": {}})
                 tff = tf.setdefault("filters", {})
                 tff["account"] = {"input": acc_n}
@@ -1543,20 +1574,22 @@ def _fetch_and_pareto_prune(
             except Exception:
                 return ""
 
+        for candidate in valid:
+            candidate.update(exact_trade_url=_make_exact_url(candidate), trade_url=short_url)
         picks: list[dict[str, Any]] = []
         if frontier:
             floor_it = dict(frontier[0], tier_tag="💰 地板价", trade_url=short_url, exact_trade_url=_make_exact_url(frontier[0]))
             picks.append(floor_it)
 
             # 甜点性价比：综合 (品质分 + 15) / sqrt(价格 + 18) 最大（兼顾加少量预算换大幅品质/伤害跃迁）
-            sweet_it = max(frontier, key=lambda x: (x["quality"] + 15.0) / math.sqrt(x["price_ex"] + 18.0))
+            sweet_it = max(frontier, key=lambda x: (priority(x) + 15.0) / math.sqrt(x["price_ex"] + 18.0))
             if sweet_it is not frontier[0]:
                 picks.append(dict(sweet_it, tier_tag="🏆 甜点性价比", trade_url=short_url, exact_trade_url=_make_exact_url(sweet_it)))
             else:
                 picks[0]["tier_tag"] = "🏆 地板即高性价比"
 
             top_it = frontier[-1]
-            if top_it is not frontier[0] and top_it is not sweet_it and top_it["quality"] >= sweet_it["quality"] + 5.0:
+            if top_it is not frontier[0] and top_it is not sweet_it and priority(top_it) >= priority(sweet_it) + 5.0:
                 picks.append(dict(top_it, tier_tag="💎 高配/高Roll精选", trade_url=short_url, exact_trade_url=_make_exact_url(top_it)))
 
         return {
@@ -1599,9 +1632,7 @@ def _score_worn_item(
     ms_val = 0.0
     for m in mods:
         ms = str(m)
-        ml = _MAX_LIFE_MOD_RE.search(ms)
-        if ml and "%" not in ms:
-            life_val += float(_first_capture(ml) or 0)
+        life_val += affixes.parse(ms).value("Life")
         mm = re.search(r"移动速度提高\s*(\d+)%", ms)
         if mm:
             ms_val = max(ms_val, float(mm.group(1)))
@@ -1641,21 +1672,6 @@ def _score_worn_item(
         "summary": f"保留 [{str(worn.get('name') or '')[:14]}] (攻{int(round(off_s))}/防{int(round(def_s))}{extra_tag})",
         "is_keep": True,
     }
-
-
-def _estimate_p2v_craft_cost_ex(entry: dict[str, Any], div_rate: float) -> float | None:
-    """估算稀有装用 P2V 自己做装的期望通货成本 (E)，用于「买成品 vs 自己做装」比价。"""
-    if str(entry.get("rarity") or "rare").lower() != "rare":
-        return None
-    mods = list(entry.get("mods") or [])
-    joined = " ".join(mods)
-    if "+2" in joined and "技能" in joined:
-        return round(min(div_rate * 1.2, 110.0), 1)
-    if "护甲" in joined and "元素" in joined:
-        return round(min(div_rate * 0.9, 85.0), 1)
-    if len(mods) >= 3:
-        return 45.0
-    return 25.0
 
 
 def _make_transitional_rare_option(
@@ -2114,117 +2130,7 @@ def _solve_mckp_dp(
 
 
 def _cn_mods_to_pob_lines(mod_texts: list[str]) -> list[str]:
-    """将国服 Trade2 / WeGame 中文词缀（或英文 PoB 词缀）转为 PoB2 Headless 引擎可直接识别的英文 Custom Mod 行。"""
-    out: list[str] = []
-    _EL_EN = {"火焰": "Fire", "冰霜": "Cold", "闪电": "Lightning", "物理": "Physical", "混沌": "Chaos",
-              "fire": "Fire", "cold": "Cold", "lightning": "Lightning", "physical": "Physical", "chaos": "Chaos"}
-    _SK_EN = {"近战": "Melee", "法术": "Spell", "投射物": "Projectile", "召唤物": "Minion", "召唤": "Minion",
-              "melee": "Melee", "spell": "Spell", "projectile": "Projectile", "minion": "Minion"}
-    for raw in (mod_texts or []):
-        s = re.sub(r"^\[[^\]]+\]\s*", "", str(raw or "")).strip()
-        if not s:
-            continue
-        sl_low = s.lower()
-        # 已是标准英文 PoB 词缀直接透传
-        if re.match(r"^[+\-]?\d", s) and not re.search(r"[\u4e00-\u9fff]", s):
-            out.append(s)
-            continue
-        if sl_low.startswith("adds ") and not re.search(r"[\u4e00-\u9fff]", s):
-            out.append(s)
-            continue
-
-        # 1. 攻击附加点伤
-        mf = re.search(r"附加\s*(\d+)\s*(?:到|-|—|~|至)\s*(\d+)\s*(?:点)?(?:基础)?(火焰|冰霜|闪电|物理|混沌)伤害", s)
-        if mf:
-            el = _EL_EN.get(mf.group(3), "Fire")
-            if "法术" in s and "攻击" not in s:
-                out.append(f"Adds {mf.group(1)} to {mf.group(2)} {el} Damage to Spells")
-            else:
-                out.append(f"Adds {mf.group(1)} to {mf.group(2)} {el} Damage to Attacks")
-            continue
-
-        # 2. +技能等级
-        mp = re.search(r"所有(近战|法术|投射物|召唤物|召唤)?技能(?:的)?等级\s*\+?(\d+)|\+(\d+)\s*.*所有(近战|法术|投射物|召唤物|召唤)?技能等级", s)
-        if mp:
-            sk = _SK_EN.get(mp.group(1) or mp.group(4) or "", "")
-            lv = mp.group(2) or mp.group(3)
-            out.append(f"+{lv} to Level of all {sk} Skills" if sk else f"+{lv} to Level of all Skills")
-            continue
-
-        # 3. 攻速 / 施速
-        mas = re.search(r"攻击速度提高\s*(\d+(?:\.\d+)?)%", s)
-        if mas:
-            out.append(f"{mas.group(1)}% increased Attack Speed")
-            continue
-        mcs = re.search(r"施法速度提高\s*(\d+(?:\.\d+)?)%", s)
-        if mcs:
-            out.append(f"{mcs.group(1)}% increased Cast Speed")
-            continue
-
-        # 4. 百分比增伤
-        mwed = re.search(r"攻击(?:技能)?的元素伤害提高\s*(\d+(?:\.\d+)?)%", s)
-        if mwed:
-            out.append(f"{mwed.group(1)}% increased Elemental Damage with Attack Skills")
-            continue
-        mel = re.search(r"(火焰|冰霜|闪电|元素|物理|混沌|近战|法术|攻击|召唤物)伤害提高\s*(\d+(?:\.\d+)?)%", s)
-        if mel:
-            kmap = {
-                "火焰": "Fire", "冰霜": "Cold", "闪电": "Lightning", "元素": "Elemental",
-                "物理": "Physical", "混沌": "Chaos", "近战": "Melee", "法术": "Spell",
-                "攻击": "Attack", "召唤物": "Minion",
-            }
-            tk = kmap.get(mel.group(1), "")
-            if tk == "Minion":
-                out.append(f"Minions deal {mel.group(2)}% increased Damage")
-            elif tk:
-                out.append(f"{mel.group(2)}% increased {tk} Damage")
-            continue
-
-        # 5. 暴击 / 暴伤
-        mcc = re.search(r"暴击率提高\s*(\d+(?:\.\d+)?)%", s)
-        if mcc:
-            out.append(f"{mcc.group(1)}% increased Critical Hit Chance")
-            continue
-        mcm = re.search(r"暴击伤害加成\s*\+?(\d+(?:\.\d+)?)%", s)
-        if mcm:
-            out.append(f"+{mcm.group(1)}% to Critical Damage Bonus")
-            continue
-
-        # 6. 生命 / 能量护盾 / 魔力 / 护甲转元素 / 抗性 / 移速 / 三维
-        ml = _MAX_LIFE_MOD_RE.search(s)
-        if ml and "%" not in s:
-            out.append(f"+{_first_capture(ml)} to maximum Life")
-            continue
-        mes = _MAX_ES_MOD_RE.search(s)
-        if mes and "%" not in s:
-            out.append(f"+{_first_capture(mes)} to maximum Energy Shield")
-            continue
-        mmn = _MAX_MANA_MOD_RE.search(s)
-        if mmn and "%" not in s:
-            out.append(f"+{_first_capture(mmn)} to maximum Mana")
-            continue
-        ma = re.search(r"(\d+)%\s*的?护甲.*作用于.*(?:元素|火焰|冰霜|闪电)", s)
-        if ma:
-            out.append(f"+{ma.group(1)}% of Armour also applies to Elemental Damage")
-            continue
-        mallr = re.search(r"所有元素抗性\s*\+?(\d+)%", s)
-        if mallr:
-            out.append(f"+{mallr.group(1)}% to all Elemental Resistances")
-            continue
-        mr = re.search(r"(火焰|冰霜|闪电|混沌)抗性\s*\+?(\d+)%", s)
-        if mr:
-            out.append(f"+{mr.group(2)}% to {_EL_EN.get(mr.group(1), 'Fire')} Resistance")
-            continue
-        mms = re.search(r"移动速度提高\s*(\d+)%", s)
-        if mms:
-            out.append(f"{mms.group(1)}% increased Movement Speed")
-            continue
-        mat = re.search(r"\+?(\d+)\s*(力量|敏捷|智慧|全能力)", s)
-        if mat and "%" not in s:
-            amap = {"力量": "Strength", "敏捷": "Dexterity", "智慧": "Intelligence", "全能力": "all Attributes"}
-            out.append(f"+{mat.group(1)} to {amap.get(mat.group(2), 'all Attributes')}")
-            continue
-    return out
+    return [line for raw in mod_texts or [] for line in affixes.parse(raw).lines]
 
 
 def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2241,6 +2147,8 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
         scenarios: list[dict[str, str]] = []
         # 限制单批最多 50 个场景（单次 Lua VM 内仅需 ~5~7 秒），确保全部 10 部位+珠宝的所有帕累托档位都进 PoB2 实算
         for i, b in enumerate(slot_bundles):
+            if b.get("entry", {}).get("is_weapon_swap"):
+                continue  # Do not add alternate weapon mods to the primary group's PoB.
             opts = b.get("options") or []
             for j, opt in enumerate(opts):
                 if j > 0 and len(scenarios) >= 50:
@@ -2276,6 +2184,7 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
                 # 将 PoB2 实算 ΔDPS% + ΔEHP% 融合进 quality，使 MCKP 真正按全局实算收益选件！
                 pob_delta_q = max(-18.0, min(58.0, net_dps * 1.90 + net_ehp * 1.40))
                 blended_q = float(opts[j]["quality"]) * 0.45 + (keep_q + pob_delta_q) * 0.55
+                opts[j]["pre_pob_quality"] = opts[j]["quality"]
                 opts[j]["quality"] = round(max(10.0, min(99.0, blended_q)), 1)
         return {
             "ok": True,
@@ -2314,8 +2223,12 @@ def _plan_bonus_socketables(
         sl_l = str(b.get("slot") or "").lower()
         if any(k in sl_l for k in ("武器", "主手", "weapon")):
             pk = b["options"][chosen_idxs[i]]
+            from p2f_augments import jewel_only
+            if jewel_only(pk):
+                break
             wpn_sockets = max(1, int(pk.get("max_sockets") or 2) - int(pk.get("corrupted_missing_sockets") or 0))
             break
+    wpn_sockets = constraints.get("weapon_capacity", wpn_sockets)
     if wpn_sockets > 0:
         is_spell = float(sw.get("plus_spell_lv", 0.0)) >= 1.0 or float(sw.get("inc_spell", 0.0)) >= 1.0
         is_ele_atk = (not is_spell) and (float(sw.get("inc_ele_atk", 0.0)) >= 0.9 or float(sw.get("flat_fire", 0.0)) >= 1.1)
@@ -2376,7 +2289,7 @@ def _plan_bonus_socketables(
 
     # 2. 剩余防具空孔（全身防具常规共 6 孔，扣除补抗已用孔数）
     res_sockets_used = int(constraints.get("rune_sockets_needed") or 0)
-    spare_armour_sockets = max(0, 6 - res_sockets_used)
+    spare_armour_sockets = max(0, constraints.get("armour_capacity", 6) - res_sockets_used)
     if spare_armour_sockets > 0 and budget_left >= 5.0:
         wants_life = float(sw.get("life", 1.0)) >= 0.8
         wants_a2e = float(sw.get("armour_to_ele", 0.0)) >= 1.0
@@ -2516,7 +2429,7 @@ def _build_gem_investment_markdown(rem_ex: float, div_rate: float) -> list[str]:
     作为独立模块显示（不占市集请求）。注意：消耗件数为估算假设（每提升一档孔数消耗 1 颗对应档工匠石），以游戏内为准。
     """
     xml_p = P2F_ROOT / "last_pob_debug.xml"
-    intel_p = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault\market_intelligence.json")
+    intel_p = P2V_ROOT / "market_intelligence.json"
     if not xml_p.exists() or not intel_p.exists():
         return []
     import p2f_build_importer as _bi
@@ -2677,7 +2590,7 @@ def _save_purchase_state(state: dict[str, Any]) -> None:
 
 
 def _slot_match_key(slot_text: str) -> str:
-    s = re.sub(r"\s+", "", str(slot_text or "").lower())
+    s = re.sub(r"\s+", "", ws.canonical(str(slot_text or "")).lower())
     if "武器组2" in s or "武器套ii" in s:
         return "swap2_off" if ("副" in s or "off" in s) else "swap2_main"
     if "武器组3" in s or "武器套iii" in s:
@@ -3509,8 +3422,48 @@ def run_optimize_budget_purchase(
     budget_mode: str = "total",
     reset_purchases: bool = False,
     refresh_mode: str = "full",
+    buy_slots=None,
+    no_cap=False,
+    optimization_goal=None,
+    expert_goal=None,
+    global_requirements=None,
+    focus_slots=None,
+    required_slots=None,
 ) -> dict[str, Any]:
     """执行帕累托实盘比价 + MCKP 多选背包预算优化 + 满抗/升华修正属性联合校验，产出可直接采购清单。"""
+    import sys
+    panel = sys.modules.get("p2f_purchase_panel")
+    interactive = bool(panel and panel.ENABLED)
+    floors=needs.validate(global_requirements if global_requirements is not None else {})
+    if not interactive and (floors or optimization_goal in ("cost","value")):
+        return {"ok":False,"error":"整套需求与成本优化请通过 P2F 交互采购面板执行。"}
+    if optimization_goal is not None:
+        goals.validate_goal(optimization_goal)
+    if expert_goal is not None:
+        goals.validate_goal(expert_goal)
+    if interactive:
+        active = panel.read()
+        if floors and (active.get("paid") or active.get("retired")):
+            panel.action({"action":"goal","goal":optimization_goal or active.get("profile",{}).get("goal_request","auto"),"floors":{**active.get("floors",{}),**floors},"rev":active["rev"]})
+            return panel.summary(panel.read())
+        floors.update(panel.read("scope").get("floors",{}))
+        if active.get("paid") or active.get("retired"):
+            if optimization_goal is not None:
+                panel.action({"action":"goal","goal":optimization_goal,"rev":active["rev"]})
+                return panel.summary(panel.read())
+            return dict(panel.summary(active), status="已有已购记录。在面板重算剩余装备，或先归档再新建。")
+        start_rev = active.get("rev")
+        selected = panel.scope() or buy_slots or []
+        if not isinstance(selected, list) or any(not isinstance(x,str) or x not in panel.SCOPE_SLOTS for x in selected):
+            return {"ok":False, "error":"请在采购范围选择要买的部位。"}
+        selected = list(dict.fromkeys(selected))
+        try:
+            focus = panel.validate_scope(focus_slots) if focus_slots is not None else None
+            required = panel.validate_scope(required_slots or [])
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if selected and any(slot not in selected for slot in required):
+            return {"ok": False, "error":"必买部位超出用户允许范围，请重新核对。"}
     vcfg = sl._load_vault_config()
     poe_cn = vcfg.get("poe_cn") or {}
     base_url = str(poe_cn.get("base_url") or "https://poe.game.qq.com").rstrip("/")
@@ -3533,13 +3486,17 @@ def run_optimize_budget_purchase(
             build_name = auto_name
         target_items = auto_items
 
+    if not target_items and interactive and selected and "珠宝" not in selected:
+        target_items = [{"slot": k, "name": k} for k in selected]
     if not target_items:
         return {"ok": False, "error": "未找到目标装备清单，请传入 items 列表或先通过扩展导入一套构筑。"}
 
     smap = sl._load_cn_stats_map()
     items_idx = sl._load_cn_items_index()
     req_idx = sl._load_requirements_index()
-    my_char = sl._load_my_character_full(db=db, max_age_sec=120) if compare_my_character else {}
+    my_char = sl._load_my_character_full(db=db, max_age_sec=120) if compare_my_character or interactive else {}
+    if interactive and not my_char.get("ok"):
+        return {"ok":False,"error":"需要导入当前角色才能锁定现穿和校验穿戴需求。"}
     my_slots = my_char.get("slots") or {}
     char_lvl = int(my_char.get("level") or 0)
     cur_res = dict(my_char.get("res") or {"fire": 0.0, "cold": 0.0, "light": 0.0, "chaos": 0.0})
@@ -3558,7 +3515,7 @@ def run_optimize_budget_purchase(
         "reset_purchases": bool(reset_purchases),
         "build_name": build_name,
     }
-    if compare_my_character:
+    if compare_my_character and not interactive:
         purchase_deduction = _prepare_purchase_deduction(
             my_char,
             requested_budget_ex=requested_budget_ex,
@@ -3573,7 +3530,7 @@ def run_optimize_budget_purchase(
     purchased_slots: set[str] = set(purchase_deduction.get("locked_slots") or set())
     deducted_ex = float(purchase_deduction.get("deducted_ex") or 0.0)
     # 已购重算快速路径：复用上一份完整方案（last_full_plan.md），不再全量查询市集。
-    if compare_my_character and str(refresh_mode or "full").lower() == "fast":
+    if not interactive and compare_my_character and str(refresh_mode or "full").lower() == "fast":
         _full_snap = _load_full_plan_snapshot(div_rate, chaos_rate)
         if _can_fast_replan(
             _full_snap, refresh_mode, purchase_deduction, requested_budget_ex,
@@ -3599,6 +3556,10 @@ def run_optimize_budget_purchase(
     _legacy_prof = _infer_build_offense_profile(build_name, target_items)
     offense_profile = dict(_legacy_prof)
     offense_profile.update(weight_profile)
+    request = optimization_goal if optimization_goal is not None else (panel.preference() if interactive else "auto")
+    recommendation = expert_goal or weight_profile.get("expert_goal")
+    direction, _ = goals.resolve_goal(request, recommendation)
+    offense_profile.update(goal_request=request, expert_goal=recommendation, goal=direction)
     offense_profile["summary"] = str(weight_profile.get("archetype_summary") or _legacy_prof.get("summary") or "")
 
     hf = weight_profile.get("hard_floors") or {}
@@ -3608,6 +3569,8 @@ def run_optimize_budget_purchase(
         target_chaos = float(hf.get("target_chaos_res") or {"starter": 15.0, "mid": 35.0, "endgame": 60.0}.get(budget_tier, 35.0))
 
     # 优先保证主套 10 个核心部位全部入选 + 最多 4 个副武器组槽位（武器组2/3）+ 最多 5 个珠宝槽（含武器宝石孔）
+    target_items = [dict(x, slot=ws.canonical(x["slot"]), is_weapon_swap=True)
+                    if ws.canonical(x.get("slot") or "") in ws.SWAPS else x for x in target_items]
     core_gear = [x for x in target_items if not x.get("is_weapon_swap") and "珠宝" not in str(x.get("slot") or "") and "jewel" not in str(x.get("slot") or "").lower()]
     swap_gear = [x for x in target_items if x.get("is_weapon_swap")]
     jewel_gear = [x for x in target_items if x not in core_gear and x not in swap_gear]
@@ -3628,7 +3591,21 @@ def run_optimize_budget_purchase(
     unlisted_notes: list[str] = []
     rem_res_gaps = dict(res_gaps_now)
 
+    if interactive:
+        original_targets = {panel.slot_of(t) for t in work_items if t.get("name") != panel.slot_of(t)}
+        work_items = panel.restrict(work_items, my_char, selected)
+        if any(k != "珠宝" and not any(panel.slot_of(t) == k for t in work_items) for k in required):
+            return {"ok":False,"error":"必买部位缺少采购目标，请指定目标装备。"}
+        if ("珠宝" in required or selected == ["珠宝"]) and not any(panel.jewel_slot(str(x.get("slot"))) for x in work_items):
+            return {"ok": False, "error": "构筑中未找到可购买的珠宝孔，请检查目标 PoB 和当前天赋方案。"}
+    def collect_market(*args, **kwargs):
+        result = _fetch_and_pareto_prune(*args, **kwargs)
+        if interactive:
+            pool.extend(result.get("listings") or [])
+        return result
+
     for entry in work_items:
+        pool = []
         slot = str(entry.get("slot") or "")
         _, _, wg_slot = sl._resolve_slot_info(slot)
         is_jewel_entry = ("珠宝" in slot) or ("jewel" in slot.lower())
@@ -3639,8 +3616,19 @@ def run_optimize_budget_purchase(
             slot_key = f"副套::{slot}"
         else:
             slot_key = "左戒" if "左" in slot and "戒" in slot else ("右戒" if "右" in slot and "戒" in slot else (wg_slot or slot))
-        worn = None if (is_jewel_entry or entry.get("is_weapon_swap")) else my_slots.get(wg_slot)
+        worn = None if is_jewel_entry else my_slots.get(slot if entry.get("is_weapon_swap") else wg_slot)
         keep_opt = _score_worn_item(worn, slot, offense_profile=offense_profile)
+        if interactive:
+            part = "珠宝" if is_jewel_entry else panel.slot_of(entry)
+            no_target = (part in ws.SWAPS or (part == "副手" and "主手武器" in selected and part not in required)) and part not in original_targets and not worn
+            if no_target and part in required:
+                return {"ok":False,"error":part+" 是必买部位，请指定目标装备。"}
+            if no_target or (focus is not None and part not in focus and part not in required):
+                # No market call for a skipped slot. Keep a query for worn-gear rescue only.
+                rescue_query = sl._build_trade2_query(entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap)[0] if worn else None
+                slot_bundles.append({"entry":entry,"slot":slot,"slot_key":slot_key,"options":[keep_opt],
+                                     "fixed":True,"query":rescue_query})
+                continue
 
         payload, resolved_name, matched_labels = sl._build_trade2_query(
             entry, budget_tier, db, smap, items_idx, max_req_level=use_lvl_cap
@@ -3661,7 +3649,7 @@ def run_optimize_budget_purchase(
             u_max_d = max(u_min_d + 0.5, round((budget_ex * 0.90) / max(1.0, div_rate), 1))
             tf_u = upg_payload["query"].setdefault("filters", {}).setdefault("trade_filters", {"disabled": False, "filters": {}})
             tf_u.setdefault("filters", {})["price"] = {"min": u_min_d, "max": u_max_d, "option": "divine"}
-            live_info = _fetch_and_pareto_prune(
+            live_info = collect_market(
                 upg_payload, entry, base_url, league, cookie, div_rate,
                 rates=currency_rates,
                 offense_profile=offense_profile,
@@ -3679,7 +3667,7 @@ def run_optimize_budget_purchase(
                         new_opts.append(po)
             time.sleep(0.65)
         elif not already_owned:
-            live_info = _fetch_and_pareto_prune(
+            live_info = collect_market(
                 payload, entry, base_url, league, cookie, div_rate,
                 rates=currency_rates,
                 offense_profile=offense_profile,
@@ -3710,8 +3698,8 @@ def run_optimize_budget_purchase(
                 if trans:
                     trans["price_source"] = trans.get("price_source") or "过渡替代(原暗金无挂单)"
                     new_opts.append(trans)
-            else:
-                # 离线兜底候选
+            elif not (interactive and is_jewel_entry):
+                # 交互采购缺货珠宝保留空候选，不能以离线估价填孔。
                 off_ex = sl._offline_estimate_ex(entry, budget_tier, div_rate)
                 st_off = sl._parse_mods_res_and_attrs(list(entry.get("mods") or []))
                 off_s, _ = _parse_offense_mods(list(entry.get("mods") or []), offense_profile)
@@ -3761,7 +3749,7 @@ def run_optimize_budget_purchase(
                             rel_payload["query"]["stats"] = [{"type": "and", "filters": orig_stats[:keep_n]}]
                             if cookie:
                                 time.sleep(0.9)
-                            rel_info = _fetch_and_pareto_prune(
+                            rel_info = collect_market(
                                 rel_payload, entry, base_url, league, cookie, div_rate,
                                 rates=currency_rates,
                                 offense_profile=offense_profile,
@@ -3843,7 +3831,7 @@ def run_optimize_budget_purchase(
                         hi_payload = json.loads(json.dumps(payload, ensure_ascii=False))
                         hi_payload["query"]["stats"] = [{"type": "and", "filters": hi_flts}]
                         time.sleep(0.95)
-                        hi_info = _fetch_and_pareto_prune(
+                        hi_info = collect_market(
                             hi_payload, entry, base_url, league, cookie, div_rate,
                             rates=currency_rates,
                             offense_profile=offense_profile,
@@ -4057,7 +4045,7 @@ def run_optimize_budget_purchase(
                         cb_stats.append({"type": "count", "value": {"min": _cn}, "filters": combo_pool})
                         cb_payload["query"]["stats"] = cb_stats
                         time.sleep(0.65)
-                        cb_info = _fetch_and_pareto_prune(
+                        cb_info = collect_market(
                             cb_payload, entry, base_url, league, cookie, div_rate,
                             rates=currency_rates,
                             offense_profile=offense_profile,
@@ -4111,7 +4099,7 @@ def run_optimize_budget_purchase(
                         tf = apex_payload["query"].setdefault("filters", {}).setdefault("trade_filters", {"disabled": False, "filters": {}})
                         tf.setdefault("filters", {})["price"] = {"min": apex_min_d, "max": apex_max_d, "option": "divine"}
                         time.sleep(0.65)
-                        apex_info = _fetch_and_pareto_prune(
+                        apex_info = collect_market(
                             apex_payload, entry, base_url, league, cookie, div_rate,
                             rates=currency_rates,
                             offense_profile=offense_profile,
@@ -4126,13 +4114,6 @@ def run_optimize_budget_purchase(
                                 po["price_source"] = f"顶配实盘({apex_info.get('total', 0)}条)"
                                 new_opts.append(po)
 
-            # 买成品 vs P2V 自己做装对比（针对稀有装）
-            craft_ex = _estimate_p2v_craft_cost_ex(entry, div_rate)
-            if craft_ex and min_buy_p > craft_ex * 1.45:
-                craft_vs_buy_notes.append(
-                    f"⚒️ **【{slot} · {resolved_name}】自做更省**：市集最低 `{sl._fmt_price(min_buy_p, div_rate)}` vs P2V 估算做装约 `{sl._fmt_price(craft_ex, div_rate)}`（建议买高物等底材按 F7 用 P2V 做装台自做！）"
-                )
-
             if cookie:
                 time.sleep(0.65)
 
@@ -4144,6 +4125,7 @@ def run_optimize_budget_purchase(
             # 同一部位合并为同一个互斥槽位组，MCKP 数学保证绝不重复购买同一部位！
             existing = slot_key_to_bundle[slot_key]
             existing["options"].extend(new_opts)
+            existing["pool"].extend(pool)
             if "P0" in str(entry.get("priority") or "") and "P0" not in existing["priority"]:
                 existing["priority"] = str(entry.get("priority") or existing["priority"])
         else:
@@ -4158,6 +4140,7 @@ def run_optimize_budget_purchase(
                 "already_owned": already_owned,
                 "live_info": live_info,
                 "options": [keep_opt] + new_opts,
+                "query": payload, "pool": pool,
             }
             slot_bundles.append(bundle_obj)
             slot_key_to_bundle[slot_key] = bundle_obj
@@ -4175,6 +4158,13 @@ def run_optimize_budget_purchase(
                 _b["options"] = [_b["options"][0]] if _b.get("options") else []
                 _b["purchased"] = True
                 _b["already_owned"] = True
+
+    if interactive:
+        _apply_pob2_batch_eval_to_bundles(slot_bundles)
+        return panel.create(slot_bundles, my_char, target_items, budget_tier,
+                            None if no_cap else requested_budget_ex, deducted_ex,
+                            extra_attr_reqs, req_mods, offense_profile, league, currency_rates,
+                            div_rate, target_chaos, db, build_name, selected, start_rev, required_slots=required, floors=floors)
 
     # 在 MCKP 全局求解前，调用本地 PoB2 无头引擎单次批量实算每个候选件的真实 ΔDPS% 与 ΔEHP%！
     pob_batch_meta = _apply_pob2_batch_eval_to_bundles(slot_bundles)
@@ -4271,11 +4261,8 @@ def run_optimize_budget_purchase(
         chosen_entries_for_check, my_char, req_idx, budget_tier, extra_attr_reqs=eff_extra_reqs or None, req_mods=req_mods
     )
 
-    # 核算基础落地支出（装备本体 + 装备缺孔工匠石 + 补抗符文/灵核），并用剩余预算智能填满武器/防具空孔（PoE2 1.0 五类镶嵌物）！
-    gear_socket_cost_ex = round(sum(
-        float(slot_bundles[i]["options"][chosen_idxs[i]].get("socket_craft_ex") or 0.0)
-        for i in range(len(slot_bundles)) if chosen_idxs[i] != 0
-    ), 1)
+    # 常规打孔免费，额外孔溢价已经计入挂单。
+    gear_socket_cost_ex = 0.0
     base_rune_cost_ex = round(float(constraints.get("rune_cost_ex") or 0.0), 1)
     rem_for_bonus_runes = max(0.0, budget_ex - spent_ex - gear_socket_cost_ex - base_rune_cost_ex)
     bonus_rune_entries, bonus_rune_notes, bonus_rune_cost_ex = _plan_bonus_socketables(
@@ -4456,12 +4443,6 @@ def run_optimize_budget_purchase(
         md_lines.append("### 📊 关键部位实盘帕累托比价明细（地板价 vs 甜点性价比）")
         for pn in pareto_notes[:6]:
             md_lines.append(f"- {pn}")
-
-    if craft_vs_buy_notes:
-        md_lines.append("")
-        md_lines.append("### ⚒️ 买成品 vs P2V 自己做装比价提醒")
-        for cn in craft_vs_buy_notes:
-            md_lines.append(f"- {cn}")
 
     if unlisted_notes:
         md_lines.append("")
@@ -4654,13 +4635,9 @@ def install_into_p2f() -> None:
                     "【核心铁律】\n"
                     "1. 凡涉及「预算内怎么买」「帮我配采购清单」「比价/性价比/造价/市集链接」，**必须优先调用 `optimize_budget_purchase`**（传入用户的 `budget` 字符串，如 `'2D'` 或 `'300E'`）；若只需全套参考价不限预算则调用 `generate_build_shopping_list`。\n"
                     "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
-                    "3. **三层配装与槽位分工铁律**：① 生存承载槽（头/胸/鞋/腰/盾）主扛满三抗 + 生命 + 护甲转元素；② 进攻主力槽（武器/手套/戒指/项链/箭袋）在满足基础生存后必须优先放 **BD 匹配的高伤害词缀**（如火焰近战放 `+2近战技能等级`、`攻击附加基础火焰伤害`、`攻击速度提高`、`火焰/攻击元素增伤`），严禁把所有戒指/手套都搜成纯抗性砖头；③ 严禁为非暴击流买暴击词缀，严禁为欧罗/火之化身买物理点伤或物理偷取！\n"
+                    "3. 根据用户与 BD 已确认的整套最低值传 global_requirements。精魂、生命、总抗填换装后总量，技能填装备加成。相互替代的稀有装备都保留在搜索范围内，交由市集和求解器分配。达标最省用 optimization_goal=cost，性价比用 value。保留核心机制，避免为非暴击流追暴击，为欧罗纯火流追物理点伤或物理偷取。\n"
                     "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
-                    "5. 必须**原样完整保留工具返回的 `markdown_table` 表格与全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接**，严禁删改或截断 URL！"
-                    "**实盘稀有装实际挂单的底材/名称/词缀必须以工具返回为准（如 `珠玉戒指「颅祭 灵指」`）；目标配装里的理想名称（如 `棱镜戒指…`）只是需求描述，严禁把它当成在售件名称；实际与目标明显不符时必须如实点明差异。**\n"
-                    "6. **按现状重算 / 已购自动抵扣 / 每部位 2–3 件推荐**：用户说「我买了一些装备」「按我现在身上重新算」「自动扣除已买预算」时，仍调用 `optimize_budget_purchase`，`budget` 传**原总预算**（如 `7D`）、`budget_mode` 默认 `total`；工具会自动识别已购件、累计抵扣并锁定已购部位。**重算默认 `refresh_mode='full'`，每次重新全量查询市集，只更新预算与已购状态；不要传 `fast`（仅用户明确说“沿用上次/不要查市集”时才用）。** 不要自己先行手算减预算，也不要把已购件再次列入购买表。若用户说「只剩 X / 可用余额 X」才传 `budget_mode='remaining'`；只有「重新开始 / 别扣已购」才传 `reset_purchases=true`。**报告表格已把本预算主选与同部位 2–3 件备选合并为一张表（主选标「主选 #n」，同部位按综合评分降序）；必须完整保留整张表、主选标记与全部链接，不得只留主选。**\n"
-                    "7. 结合帕累托比价结果，用简明中文点出：① 哪件装备多花一点钱伤害分或 Roll 跃迁最大；② 哪件稀有装市集溢价太高建议用 P2V 自己做；③ 逐件穿戴门槛有无超标及下一步攒钱最先升哪一件。\n"
-                    "8. 严禁编造价格或链接，严禁提及 PoE1，禁止输出 Markdown 图片语法。\n"
+                    "5. 采购范围只是许可，按机制和预算用 focus_slots 缩小范围，副武器组只需要主手时不要买副手。只有明确必买才传 required_slots。采购清单、价格和链接全部由交互面板展示，只简述策略或工具错误，不列装备。\n"
                     f"{logic_block}"
                 )
             return orig_bep(expert_key, concise=concise, for_multi=for_multi)
@@ -4682,17 +4659,7 @@ def install_into_p2f() -> None:
                     msgs = list(user_messages)
                     last = dict(msgs[-1])
                     last["content"] = str(last.get("content") or "") + (
-                        "\n\n【采购清单校对规则】实盘稀有装必须使用采购报告中工具返回的实际挂单底材/稀有名与实际词缀"
-                        "（例如 `珠玉戒指「颅祭 灵指」`），不得把目标配装里的理想名称（例如 `棱镜戒指`）当作实际在售件；"
-                        "实际挂单与目标需求明显不符时必须明确说明差异，不得冒充。"
-                        "\n\n【已购抵扣规则】若采购报告包含`已购装备自动抵扣`或`本次可用预算`，汇总时必须直接采用工具返回的"
-                        "`总预算 / 已购抵扣 / 本次可用预算`，不得自行手算或把已购件重新列进购买表；"
-                        "并简要说明已购了哪些件、本次剩余预算多少。若采购报告表格包含每部位主选+备选标记（`主选 #n`/`备选`），"
-                        "汇总时必须保留整张合并表、2–3 件同部位备选与全部链接，不得只留主选；"
-                        "若采购报告包含`快速模式`/`未全量查询市集`，"
-                        "汇总时必须保留“沿用上轮挂单、未全量查市集、已逐条校验已选挂单、需要时回复全量刷新市集”的提示；"
-                        "若报告包含`已售/下架`或`未校验挂单`，必须原样说明已售/未校验的件以及补位需全量刷新，"
-                        "不得谎称已重新实时查询全部市集。"
+                        "\n采购结果在交互面板展示。仅简述策略或未完成的原因，禁止重复列出装备、购物清单、表格或链接。"
                     )
                     msgs[-1] = last
                     return orig_synth(msgs, expert_results, base_url, api_key, model, concise=concise)
@@ -4780,6 +4747,8 @@ def install_into_p2f() -> None:
                 return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
 
             expert_model = (fast_model or "").strip() or model
+            import p2f_character_snapshot as character_data
+            character_frame = character_data.pin(db, user_messages)
             s1_keys = list(stage1_experts or ["mechanism", "skill", "gear", "passive"])
             latest_q = user_messages[-1]["content"] if user_messages else ""
 
@@ -4788,15 +4757,21 @@ def install_into_p2f() -> None:
                 s1_names = " + ".join(multi_agent.EXPERT_META[ek]["label"] for ek in s1_keys if ek in multi_agent.EXPERT_META)
                 on_progress(f"阶段 1/3：并发派发 {s1_names}…")
 
+            import p2f_passive_policy as policy
+            digest, core_request = policy.expert_request()
             def _run_s1(ek: str):
                 sub_msgs = user_messages[:-1] + [{
                     "role": "user",
                     "content": f"原问题：{latest_q}\n只回答你负责的领域，精简列出查库事实（采购清单与比价将由下游采购专家在下一阶段承接，你专注提供本领域核心事实与避坑点）。",
                 }]
+                if ek in ("mechanism","passive"):
+                    sub_msgs[-1]["content"] += core_request
                 r = multi_agent.run_expert(
                     db, ek, sub_msgs, base_url, api_key, expert_model, is_cancelled,
-                    on_progress=on_progress, concise=concise, for_multi=True,
+                    on_progress=on_progress, concise=concise, for_multi=True, character_frame=character_frame,
                 )
+                if ek in ("mechanism","passive"):
+                    r["reply"], r["core_report"] = policy.extract(str(r.get("reply") or ""))
                 r["task"] = latest_q
                 return r
 
@@ -4828,11 +4803,15 @@ def install_into_p2f() -> None:
             # --- 阶段 2：⚖️ BD 权重拆解专家（基于阶段 1 刚出炉的 4 份实查结论重构 45 维权重蓝图）---
             if on_progress:
                 on_progress("阶段 2/3：⚖️ BD 权重拆解专家正在基于 4 专家实查结论重构打分权重蓝图…")
-            weight_prof = wa.get_or_build_weight_profile(
-                build_name="",
-                force_rebuild=True,
-                allow_llm=True,
-            )
+            frame_token = character_data.ACTIVE.set(character_frame)
+            try:
+                weight_prof = wa.get_or_build_weight_profile(
+                    build_name="",
+                    force_rebuild=True,
+                    allow_llm=True,
+                )
+            finally:
+                character_data.ACTIVE.reset(frame_token)
             weight_md = wa.format_weight_profile_markdown(weight_prof)
             weight_res = {
                 "expert": "weight_architect",
@@ -4867,15 +4846,20 @@ def install_into_p2f() -> None:
                 f"{weight_md}\n\n"
                 f"【阶段 1 机制与装备核心事实摘录】\n{mech_brief}\n{gear_brief}\n\n"
                 f"请你立刻调用 `optimize_budget_purchase`（严格遵守用户预算与排除条件，工具会自动加载阶段 2 刚落盘的最新权重蓝图），"
-                f"若用户提到已购买装备/按现状重算，budget 仍传原总预算并保留默认 `budget_mode='total'`，让工具自动识别已购、抵扣预算并锁定已购部位；"
-                f"重算默认 `refresh_mode='full'`，每次重新全量查询市集并更新预算/已购；不要传 `fast`（仅用户明确说“沿用上次/不要查市集”时才用）；"
-                f"并原样保留完整市集采购表格（含**保留现穿 / 暂缓**部位与汇总清单）和全部 `[🎯 精准直达]` / `[🛒 前往采购]` 链接！"
+                "整套精魂、生命、抗性、技能加成等最低总值传 global_requirements。根据明确的技能保留和用户需求设门槛，未知留空。让所有可互补部位进入 focus_slots，避免把精魂等绑死在单件。用户要求达标最省传 cost，性价比传 value。用户明确指定方向才传 optimization_goal，否则根据四位专家结论用 expert_goal 建议方向。用户限定范围用 buy_slots。按机制与预算用 focus_slots 选择值得买的部位，副武器组可只买主手。范围内可保留或留空，只有必须新买才传 required_slots。仅简述策略，不输出购物表格、装备明细或链接。"
             )
             proc_msgs = user_messages[:-1] + [{"role": "user", "content": proc_prompt}]
-            proc_res = multi_agent.run_expert(
-                db, "procurement", proc_msgs, base_url, api_key, expert_model, is_cancelled,
-                on_progress=on_progress, concise=concise, for_multi=True,
-            )
+            token = policy.REPORTS.set({
+                "fingerprint": digest,
+                **{ek: s1_results_map.get(ek, {}).get("core_report") for ek in ("mechanism","passive")}
+            })
+            try:
+                proc_res = multi_agent.run_expert(
+                    db, "procurement", proc_msgs, base_url, api_key, expert_model, is_cancelled,
+                    on_progress=on_progress, concise=concise, for_multi=True, character_frame=character_frame,
+                )
+            finally:
+                policy.REPORTS.reset(token)
             proc_res["task"] = "按最新权重蓝图执行国服实盘帕累托比价与 MCKP 预算最优求解"
             # 采购专家回复会被下游汇总器二次复制；先用工具生成的权威链接校正它，降低长 ?q= URL 被模型改坏的概率。
             try:
@@ -4958,10 +4942,13 @@ def install_into_p2f() -> None:
                 q_last = _extract_user_intent_text(user_msgs)
                 hit_proc = any(k in q_last for k in _PROC_KWS)
                 hit_deep_bd = any(k in q_last for k in ("机制", "天赋路线", "升华", "拆解", "技能连线", "避坑"))
-                if hit_proc and (mode_val == "multi" or hit_deep_bd):
+                if hit_proc and (mode_val == "multi" or hit_deep_bd or (mode_val=="auto" and (P2F_ROOT / "last_pob_debug.xml").exists())):
+                    # The staged path bypasses the ordinary multi-agent import wrapper.
+                    import p2f_build_importer as importer
+                    staged_messages = importer.preprocess_user_messages(db_arg, user_msgs, on_progress=on_prog)
                     return _run_staged_pipeline(
                         db=db_arg,
-                        user_messages=user_msgs,
+                        user_messages=staged_messages,
                         base_url=str(b_url),
                         api_key=str(a_key),
                         model=str(m_name),
@@ -4997,6 +4984,7 @@ def install_into_p2f() -> None:
                     budget_mode=str(a.get("budget_mode") or "total"),
                     reset_purchases=bool(a.get("reset_purchases", False)),
                     refresh_mode=str(a.get("refresh_mode") or "full"),
+                    buy_slots=a.get("buy_slots"), focus_slots=a.get("focus_slots"), required_slots=a.get("required_slots"), optimization_goal=a.get("optimization_goal"), expert_goal=a.get("expert_goal"), global_requirements=a.get("global_requirements"),
                 )
                 return json.dumps(res, ensure_ascii=False)
             return orig_dispatch(db, name, args)

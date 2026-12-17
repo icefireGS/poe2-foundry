@@ -1,0 +1,242 @@
+<style>
+#purchase {margin:0 14px; flex:none; line-height:1.6; color:var(--text); font-size:13px}
+#purchase * {box-sizing:border-box}
+#purchase .ph,#purchase .pr,#purchase .pa {display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+#purchase .ph {justify-content:space-between;padding:7px 0}
+#purchase .pr {padding:10px 0;border-top:1px solid var(--border)}
+#purchase .grow {flex:1;min-width:110px;overflow-wrap:anywhere}
+#purchase .gold {color:var(--gold-strong)}
+#purchase .good {color:var(--ok,#68c89f)}
+#purchase small {font-size:12px;color:var(--muted)}
+#purchase button,#purchase a {font:inherit;font-size:12px;line-height:1.6;padding:4px 9px;border-radius:6px;background:transparent;border:1px solid var(--border);color:var(--text);cursor:pointer;text-decoration:none}
+#purchase button.primary,#purchase a,#purchase button:hover {border-color:var(--gold-border);background:var(--gold-dim);color:var(--gold-strong)}
+#purchase button:disabled {opacity:.45;cursor:wait}
+#purchase .pc {padding:12px 15px;max-height:51vh;overflow:auto;border:1px solid var(--gold-border);border-radius:10px;background:var(--bg-deep);line-height:1.65}
+#purchase .note {margin:8px 0;padding:9px 12px;border-left:2px solid var(--gold);background:var(--gold-dim)}
+#purchase details {padding:5px 0;color:var(--muted);font-size:12px}
+#purchase summary,#purchase label {cursor:pointer}
+#purchase progress {width:100%;height:4px;accent-color:var(--gold);display:block;margin:5px 0 12px}
+#purchase select {background:#1b1e23;color:inherit;border:1px solid #705d42;border-radius:5px;padding:5px 8px;font:inherit}
+#purchase .scopegrid {display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:12px;padding:12px 0}
+#purchase input {accent-color:var(--gold)}
+#purchase .money {font-variant-numeric:tabular-nums;white-space:nowrap}
+</style>
+<script>
+(() => {
+ const composer=document.querySelector('.pane-chat .composer');
+ if(!composer || document.getElementById('purchase'))return;
+ const root=document.createElement('section');
+ root.id='purchase';composer.before(root);
+ let s={},open=false,edit=location.hash==='#self-craft',busy='',error='',counter=0;
+ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const money=n=>n==null?'不限':(n/10).toLocaleString('zh-CN',{maximumFractionDigits:1})+' E';
+ const button=(cmd,text,i='',cls='')=>'<button type="button" data-op="'+cmd+'" data-i="'+i+'" class="'+cls+'" '+(busy?'disabled':'')+'>'+esc(text)+'</button>';
+ const details=(title,content)=>'<details><summary>'+esc(title)+'</summary>'+content+'</details>';
+ const note=t=>'<div class="note">'+esc(t)+'</div>';
+ function draw(){
+   if(!s.slots){root.textContent=error;return}
+   const goalSelect=(id,value)=>'<select aria-label="采购优化方向" id="'+id+'">'+Object.entries(s.goals||{}).map(([key,label])=>'<option value="'+esc(key)+'" '+(key===value?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select>';
+   const elements={fire:'火',cold:'冰',light:'电',chaos:'混'};
+   const resistanceRow=group=>Object.keys(elements).map((k,i)=>elements[k]+' '+(group.res?.[i]??'—')+' / '+(group.resTotal?.[i]??'—')).join('　');
+   const deferred=s.deferred||[];
+   const done=(s.rows||[]).filter(x=>x.paid).length;
+   const floorEditor=values=>'<details><summary>整套最低需求 · 选填</summary><small>填写第一武器组换装后的总值。技能填装备加成，通用等级也计入对应类别。三元素抗性默认至少 75%。设置门槛或选择最低成本、性价比时，已校准的目标技能精魂保留量自动计入。</small><div class="pa">'+Object.entries(s.floorLabels||{}).map(([k,label])=>'<label>'+esc(label)+' <input type="number" min="0" max="100000" step="1" style="width:75px" data-floor="'+k+'" value="'+esc(values?.[k])+'"></label>').join('')+'</div></details>';
+   let html='<div class="ph"><div class="pa">'+button('scopeEdit',edit?'关闭选择':'采购范围 · '+(s.scope.join(' / ')||'全部'))+
+       (!s.rev?'<small>'+esc(s.goals?.[s.preference]||'专家建议')+'</small>':'')+
+       (s.rev?button('toggle',(!s.blocked&&!s.pending&&!s.rows.length?'保留方案':(s.pending?'补救方案':'采购进度')+' '+done+'/'+(s.rows.length+deferred.length))+(open?' ▾':' ▴'),'','primary'):'')+
+       '</div><small role="status">'+esc(busy || (s.rev?s.character:''))+'</small></div>';
+   if(error)html+=note(error);
+   if(edit){
+     html+='<div class="pc"><b>下一份清单</b>　优化方向　'+goalSelect('next-goal',s.preference)+floorEditor(s.nextFloors)+'<br><b>允许采购哪些部位？</b><br><small>勾选后按机制和预算择优购买，可保留现穿或空位。不勾选表示全部。主手武器和副手属于第 1 组。</small><div class="scopegrid">'+
+       s.slots.map((k,i)=>'<label><input type="checkbox" value="'+i+'" '+(s.scope.includes(k)?'checked':'')+'>'+esc(k)+'</label>').join('')+
+       '</div><label><input id="allow-owned" type="checkbox" '+(s.allowOwned?'checked':'')+'> 纳入 P2V 自用页装备（零购入价）</label><label><input id="allow-finish" type="checkbox" '+(s.allowFinishing?'checked':'')+'> 自用做装 · 确定性加工参与总预算</label><label><input id="allow-anoint" type="checkbox" '+(s.allowAnoint?'checked':'')+'> 项链涂油参与总预算（含保留的项链）</label><details><summary>现穿未封顶总抗（选填，仅下一单）</summary><small>填游戏角色面板总值，含生效部分，不填溢出值。按现穿差额校准本单 PoB，假设差额固定。留空按 WeGame 生效值保守估算。</small><div class="pa">'+
+       Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(s.uncapped?.[k])+'">%</label>').join('')+
+       '</div></details><div class="pa">'+button('scope','保存设置' ,'','primary')+button('all','清空选择')+'</div></div>';
+   }else if(open&&s.rev){
+     html+='<div class="pc"><div class="ph"><b>'+esc(s.build||'装备采购')+'</b><small>'+esc(s.planScope.join(' / ')||'按构筑')+' · 1 D ≈ '+esc(s.div)+' E</small></div>'+
+       '<div class="ph money"><span>预算 '+money(s.budget)+'</span><span>已付 '+money(s.spent)+'</span><b class="gold">余额 '+money(s.budget==null?null:s.budget-s.spent)+'</b></div>'+
+       '<progress value="'+done+'" max="'+(s.rows.length+deferred.length||1)+'"></progress>';
+     html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
+       (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('goal','重算剩余')+'</div>':'')+'</div>';
+     if(!s.finalTree&&!s.treeStatus)html+=floorEditor(s.floors);
+     if(s.goal==='cost'||s.goal==='value')html+='<small>'+(s.goal==='cost'?'优先降低达标总价，允许保留现穿':'按新增评分与新增花费（加 1 E）之比优化')+' · 仅比较已取得候选，不追加可选涂油和额外镶嵌</small>';
+     if(s.checks?.length&&(!s.blocked||s.pending))html+='<div class="pa">'+s.checks.map(c=>'<small>'+esc(c.label)+' '+esc(c.value)+' / '+esc(c.target)+' · '+esc(c.source)+'</small>').join('')+'</div>';
+     if(s.goal==='offense'||s.goal==='defense')html+='<small>'+ (s.goal==='offense'?'优先提高输出，保护现穿 EHP':'优先提高生存，保护现穿 DPS')+' · 按第一武器组估算</small>';
+     if(s.ownedNote)html+=note(s.ownedNote);
+     if(s.notice)html+=note(s.notice);
+     if(s.affixIssues?.length)html+='<details><summary>有 '+s.affixIssues.length+' 条词缀需核对</summary>'+
+       s.affixIssues.map(x=>'<div>'+esc(x.slot+' · '+x.text+'（'+x.reason+'）')+'</div>').join('')+'</details>';
+     const check=s.panelCheck;
+     if(check?.defences?.length)html+=note(check.defences.map(x=>esc(x.name+' · WeGame '+x.actual+' / 现穿 PoB '+x.pob+(Number(x.actual)===x.pob?'':'（有差异）'))).join('　'));
+     if(check?.observed!=null)html+=note('精魂总量 · WeGame '+esc(check.observed)+' / 现穿 PoB '+esc(check.total??'未核验')+
+       (check.inferred?'（按面板推断剧情奖励）':'')+(check.total!==Number(check.observed)?' · 总量未对齐，请核查任务和装备':'')+
+       (check.linked!=null?' · 换入现有保留连线后剩余 '+esc(check.linked)+(check.assumedQuality?'（未知品质按 0）':''):'')+
+       (check.linkedBlock!=null?' · 格挡 '+esc(check.linkedBlock)+'%':'')+
+       (check.wornES!=null?' · 现穿 PoB 护盾 '+esc(check.wornES):'')+
+       (check.remaining!=null?' · 使用目标技能后剩余 '+esc(check.remaining):''));
+     if(Object.keys(s.manualRes||{}).length)html+=note(Object.keys(s.rawWornRes||{}).length?
+        '现穿 PoB 总抗校准 · '+Object.entries(s.manualRes).map(([k,v])=>elements[k]+' '+s.rawWornRes[k]+'% → '+v+'%').join('　')+'。换装与天赋比较沿用该差额。':
+        '未能复算现穿总抗，手填值仅用于采购估算，PoB 保留原配置。');
+     if(deferred.length&&!s.blocked)html+='<div class="ph"><span class="gold">'+esc(deferred.join('、'))+' · 待补，未计入总价</span>'+
+       (!s.finalTree&&!s.treeStatus?button('replan','重查待补孔'):'')+'</div>';
+     if(s.treeStatus)html+=note(s.treeStatus+"…");
+     if(s.treeError)html+=note(s.treeError);
+     if(s.finalTree){
+       const t=s.finalTree;
+       const groups=t.weaponGroups||[];
+       const display=x=>x==null?'—':x.toLocaleString();
+       const groupSummary=groups.map(g=>{
+          const a=g.before,b=g.after,change=k=>display(a[k])+' → '+display(b[k]);
+          const ref=g.target;
+          const compare=k=>display(ref[k])+'（当前方案 '+(b[k]>=ref[k]?'+':'')+((b[k]/ref[k]-1)*100).toFixed(1)+'%）';
+          const reference=ref?'<div>同条件目标 Lv.'+esc(ref.level||'?')+'　'+
+             (g.role==='输出'?'DPS '+compare('dps')+'　':'')+'EHP '+compare('ehp')+
+             (ref.spirit<0?'　⚠ 目标精魂 '+display(ref.spirit)+'，仅供参考':'')+'</div>':'';
+          return '<div class="pc"><b>第 '+g.number+' 组 · '+esc(g.role)+' · '+esc(g.label||g.name||t.skill)+'</b>'+
+             '<div>'+esc((g.weapons||[]).join(' / '))+'</div>'+
+             (g.role==='输出'?'<div>DPS　'+change('dps')+'</div>':g.role==='位移'?'<div>移动速度倍率　'+change('movement')+'</div>':'')+
+             '<div>EHP　'+change('ehp')+'</div>'+reference+
+             '<div>力 / 敏 / 智　'+b.attrs.join(' / ')+'</div><div>生效 / 总抗（%）　'+resistanceRow(b)+'</div>'+
+             '<div class="'+(b.spirit<0?'gold':'')+'">目标技能剩余精魂　'+change('spirit')+'</div></div>';
+       }).join('');
+       const metric=(k,title)=>{
+          const a=t.before[k],v=t.after[k],pct=(v/a-1)*100;
+          return '<div class="ph"><span>'+title+'</span><b>'+a.toLocaleString()+' → '+v.toLocaleString()+'</b><span class="gold">'+(pct>=0?'+':'')+pct.toFixed(1)+'%</span></div>';
+       };
+       html+='<div class="note"><b>PoB 天赋方案 · '+esc(t.skill || ('技能组 '+t.group))+'</b><br>'+
+         '<small>主树 '+t.plan.spent_main+'/'+t.plan.budget_points+' 点 · 升华 '+t.plan.spent_asc+' 点 · '+t.feasible+'/'+t.tested+' 个候选通过穿戴与抗性检查</small>'+
+         (t.search?.stopped?'<small>'+esc(t.search.stopped)+'，仅展示已完成的实算结果。</small>':'')+
+         (t.plan.requiredSupports?.length?'<div class="gold">此方案需要主技能连线　'+t.plan.requiredSupports.map(esc).join(' + ')+'</div>':'')+
+         (t.spirit<0?'<div class="gold">精魂不足 '+esc(String(-t.spirit))+'，仅供对比，无法直接使用。</div>':'')+
+         (t.search?.rounds?.length?details('搜索记录',t.search.rounds.length+' 批 · '+t.search.completed+' 个场景 · '+t.search.elapsed+' 秒'+(t.search.termination?' · '+esc(t.search.termination):'')):'')+
+         (t.reviewed===false?'<small>未收到完整的双专家分类，保留基石和珠宝孔，普通大点按收益比较。</small>':'')+
+         (t.lockedCore?.length?details('锁定理由 · '+t.lockedCore.length,t.lockedCore.map(esc).join('<br>')):'')+
+         (t.optional?.length?details('可调整大点 · '+t.optional.length,t.optional.map(esc).join('<br>')):'')+
+         (t.testedNotables?.length?details('参与换点实算 · '+t.testedNotables.length,t.testedNotables.map(esc).join('<br>')):'')+
+         (t.swappedOut?.length?'<div>移除　'+t.swappedOut.map(esc).join('、')+'</div>':'')+
+         (t.swappedIn?.length?'<div>新增　'+t.swappedIn.map(esc).join('、')+'</div>':'')+
+         (t.scenarios?.length?details('第 1 组条件 DPS · 仅对比，不计入常态排名',t.scenarios.map(r=>esc(r.name)+'　'+r.before.toLocaleString()+' → '+r.after.toLocaleString()).join('<br>')):'')+
+         (t.tested===1?'<small>仅基准树通过计算，保留原树。</small>':'')+
+         (t.weaponWarnings||[]).map(x=>'<div class="gold">'+esc(x)+'</div>').join('')+
+         (groups.length?groupSummary:metric('dps','常态 DPS')+metric('ehp','EHP')+
+         '<div>力量 '+t.after.attrs[0]+'　敏捷 '+t.after.attrs[1]+'　智慧 '+t.after.attrs[2]+'</div>'+
+         '<div>火 / 冰 / 电 / 混　'+t.after.res.map(x=>x==null?'—':x+'%').join(' / ')+'</div>')+
+         ((groups.length?groups:[t]).some(g=>g.after.res.slice(0,3).some(x=>x!=null&&x<75))?'<div class="gold">按 PoB 配置计算，元素抗性未满。</div>':'')+
+         '<small>按技能推断职责。第 1 组权重为其他各组的两倍。输出组看 DPS 与 EHP，位移组看移速与 EHP，增益组看 EHP。每组分别保护三抗和穿戴需求。仅按可转换词缀估算。</small>'+
+         '<div class="ph">'+button('showTree','查看天赋树','','primary')+
+         '<small>相对现穿天赋　洗掉 '+t.removed.length+' · 新增 '+t.added.length+'</small></div></div>';
+     }
+     if(!s.finalTree&&!s.treeStatus&&!s.blocked&&!s.pending&&s.rows.every(r=>r.paid))
+       html+='<div class="ph">'+button('finish',!s.rows.length?'按保留方案优化天赋':deferred.length?'按已购方案优化天赋':'确认购齐并用 PoB 优化天赋','','primary')+'<small>锁定装备、珠宝、加工、增幅器和涂油</small></div>';
+     if(s.pending){
+       html+='<div class="note"><b>采购调整 · 待确认</b>';
+       for(const x of s.placements||[])if(x.old)html+='<div>'+esc(x.slot+' · '+x.old+' → '+x.name)+' · 原符文预计损失 '+money(x.loss)+'</div>';
+       for(const c of s.changes){
+         html+='<div>'+esc(c.paid==null?'替换现穿':'替换已购')+' · '+esc(c.slot)+'　'+esc(c.name)+' → '+esc(c.new)+'</div>';
+         if(c.paid!=null)html+='<small>实付 '+money(c.paid)+' · '+(c.resale==null?'回收未知，按全额损失估算':'预计回收 '+money(c.resale)+' · 预计损失 '+money(c.loss))+'</small>';
+       }
+       html+=(s.changes.length>1?'<div>合计预计损失 '+money(s.changes.reduce((n,x)=>n+x.loss,0))+'</div>':'')+'<div>需追加 '+money(s.extra)+' · 转售收入未抵扣</div><div class="pa">'+button('accept',s.extra?'增加预算并接受':'接受补救方案','','primary')+button('cancel','保留原锁定')+'</div></div>';
+     }
+     for(const r of s.rows){
+        const url=/^https?:\/\//i.test(r.url)?'<a href="'+esc(r.url)+'" target="_blank" rel="noopener noreferrer">市集 ↗</a>':'';
+        const ops=r.paid?'<span class="good">'+(r.owned?'已取用':'已购')+'</span>'+(s.pending||s.treeStatus||s.finalTree?'':button('undo','撤销',r.i)):r.dead?'已失效':s.blocked?'':url+button('buy',r.owned?'已取用':'已买',r.i,'primary')+button('miss',r.owned?'已移走':'没买到',r.i);
+        html+='<div class="pr"><div class="grow" title="'+esc([...r.mods,r.tag].join('\n'))+'"><small>'+esc(r.slot+(r.owned?' · '+r.owned:''))+'</small><br>'+esc(r.name)+(r.contribution?'<br><small>'+esc(r.contribution)+'</small>':'')+'</div>'+
+          '<span class="money">'+money(r.price)+'</span><div class="pa">'+ops+'</div></div>';
+     }
+     if(s.stats&&(!s.blocked||s.pending)&&!s.finalTree){
+        const a=s.stats;
+        html+='<div class="pr"><b>预计总支出 '+money(s.total)+'</b><small>含加工、增幅器与涂油 · 常规打孔免费</small></div>'+
+         '<div>采购估算　'+Object.keys(elements).map(k=>elements[k]+' '+((s.limitedRes||[]).includes(k)?'≥':'')+a[k]+'%').join('　')+'</div>'+
+         (s.limitedRes?.length?'<small>≥ 表示 WeGame 未提供溢出值，按生效抗性估算。可在采购范围填写现穿总抗。</small>':'')+
+         (Object.keys(s.manualRes||{}).length?'<small>手填现穿总抗　'+Object.entries(s.manualRes).map(([k,v])=>elements[k]+' '+esc(v)+'%').join('　')+'</small>':'')+
+         (a.chaos<s.chaos?'<small>混抗低于目标 '+s.chaos+'%，当前方案优先保证三元素抗性。</small>':'')+
+         '<div>力量 '+a.str+'　敏捷 '+a.dex+'　智慧 '+a.int+'</div>';
+        const val=v=>v>0?Math.round(v).toLocaleString():'—';
+        html+=details('装备增幅器与属性点',s.runes.map(g=>esc(g.name)+' × '+g.cnt+'　'+g.cost_ex+' E').join('<br>')+
+         (s.augmentInfo?'<div>材料报价 '+esc(s.augmentInfo.time||'时间未知')+' · PoB 试算 '+esc(s.augmentInfo.tested)+' 种效果</div>':'')+
+         (s.placements||[]).map(x=>'<div>'+esc(x.slot)+' · '+esc(x.action)+' · '+esc(x.old?x.old+' → '+x.name:x.name)+(x.effect?'　'+esc(x.effect):'')+'</div>').join('')+
+         '<div>新增 +5 小点　力 '+s.points.str+' / 敏 '+s.points.dex+' / 智 '+s.points.int+'</div>');
+        html+=details('PoB 估算',s.pob.after?'DPS　'+val(s.pob.before.dps_after)+' → '+val(s.pob.after.dps_after)+'<br>EHP　'+val(s.pob.before.ehp_after)+' → '+val(s.pob.after.ehp_after)+(s.pob.after.resTotal?.some(v=>v!=null)?'<br>PoB 生效 / 总抗（%）<br>'+resistanceRow(s.pob.after):'')+'<br>按第 1 武器组可转换词缀模拟，特殊机制和武器局部属性可能有偏差。':'未取得可用的 PoB 模拟结果。');
+     }
+     if(s.finishes?.length)html+=details('确定性加工 · 已计入总价',s.finishes.map(f=>'<b>'+esc(f.slot+' · '+f.item)+'</b><br>'+esc(f.material+' × '+f.count+' · '+(f.gain?'生命上限 +'+f.gain:'品质提升至 20%'))+' · '+money(f.cost)+'<br><small>'+esc('单件试算 DPS +'+f.dps+'% · EHP +'+f.ehp+'% · P2V 报价 '+f.board)+'</small>').join('<br>'));
+     if(s.anoint){
+       const oil=s.anoint;
+       html+=details('项链涂油 · '+oil.name+' · '+money(oil.cost)+'（已计入）',
+         oil.emotions_full.map((name,i)=>esc(name)+'　'+esc(oil.prices[i])+' E').join('<br>')+
+         '<div>'+oil.stats.map(esc).join(' · ')+'</div><div>相对无新增涂油整套方案　DPS '+esc(oil.dps)+'%　EHP '+esc(oil.ehp)+'%</div>'+
+         '<small>材料报价 '+esc(oil.board||'时间未知')+' · 确认最终项链后再涂油。'+esc(s.oilNote)+'</small>');
+     }else if(s.oilNote)html+='<div><small>项链 · '+esc(s.oilNote)+'</small></div>';
+     if(s.lockedJewels?.length)html+=details('现穿珠宝 · '+s.lockedJewels.length,s.lockedJewels.map(esc).join('<br>'));
+     if(s.finalTree)html+=details('锁定的装备增幅器',s.runes.map(g=>esc(g.name)+' × '+g.cnt).join('<br>')||'无');
+     if(!s.blocked&&!s.pending&&!s.rows.length)html+='<div class="good">无需新购装备，请核对加工、增幅器与涂油。</div>';
+     if(s.requiredSlots?.length)html+='<div>必须更换 · '+s.requiredSlots.map(esc).join(' / ')+'</div>';
+     if(s.empty?.length)html+='<small>留空 · '+s.empty.map(esc).join(' / ')+'</small>';
+     if(s.fixed.length)html+=details('保留现穿 · '+s.fixed.length,s.fixed.map(esc).join('<br>'));
+     if(s.retired.length)html+=details('待出售 · 未计入余额',s.retired.map(x=>esc(x.name)+' · '+money(x.cost)).join('<br>'));
+     if(!s.treeStatus)html+='<div class="pr">'+(s.finalTree?button('reopen','返回采购'):button('replan','重算剩余装备')+(s.budget!=null?button('increase','增加预算'):''))+'<div class="grow"></div>'+button('archive','归档')+'</div></div>';
+   }
+   root.innerHTML=html;
+ }
+ async function load(auto=false){
+   if(busy)return;
+   const id=++counter;
+   try{
+     const data=await fetch('/api/purchase',{cache:'no-store'}).then(r=>r.json());
+     if(id!==counter)return;
+     if(auto&&data.rev===s.rev&&data.treeStatus===s.treeStatus&&data.preference===s.preference&&String(data.scope)===String(s.scope))return;
+     const ready=s.treeStatus&&data.finalTree;
+     if(data.rev&&data.rev!==s.rev)open=true;
+     s=data;draw();window.bdPanel?.purchaseChanged();
+     if(ready)await window.p2fShowPurchaseTree?.(s.finalTree.plan);
+   }catch(e){error='采购面板加载失败，请刷新。';draw()}
+ }
+ root.onclick=async e=>{
+   const b=e.target.closest('button[data-op]');if(!b||busy)return;
+   error='';
+   const action=b.dataset.op,i=Number(b.dataset.i);
+   if(action==='showTree'){
+     if(!await window.p2fShowPurchaseTree?.(s.finalTree.plan)){error='天赋画布暂时无法加载，请稍后重试。';draw()}
+     return;
+   }
+   if(action==='finish'&&!confirm(s.deferred?.length?'还有 '+s.deferred.length+' 个珠宝孔待补，确认仅按已购和现穿物品计算天赋？':'确认所有装备、珠宝、符文和涂油已定稿？将固定当前配置，按角色点数用 PoB 比较天赋。'))return;
+   if(action==='toggle'){edit=false;open=!open;draw();return}
+   if(action==='scopeEdit'){edit=!edit;draw();return}
+   if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);return}
+   const req={action,i,rev:s.rev};
+   if(action==='finish'&&s.deferred?.length)req.allow_partial=true;
+   if(action==='goal'||action==='scope')req.floors=Object.fromEntries(Array.from(root.querySelectorAll('[data-floor]')).filter(x=>x.value!=='').map(x=>[x.dataset.floor,Number(x.value)]));
+   if(action==='goal')req.goal=root.querySelector('#active-goal').value;
+   if(action==='scope')req.goal=root.querySelector('#next-goal').value;
+   if(action==='scope')req.uncapped=Object.fromEntries(Array.from(root.querySelectorAll('[data-res]')).filter(x=>x.value!=='').map(x=>[x.dataset.res,x.value]));
+   if(action==='scope'){
+      req.allowOwned=root.querySelector('#allow-owned').checked;
+      req.allowFinishing=root.querySelector('#allow-finish').checked;
+   }
+   if(action==='scope')req.allowAnoint=root.querySelector('#allow-anoint').checked;
+   if(action==='scope')req.slots=Array.from(root.querySelectorAll('.scopegrid input:checked'),x=>s.slots[x.value]);
+   if((action==='buy'&&!s.rows.find(x=>x.i===i)?.owned)||action==='increase'){
+      const price=action==='buy'?s.rows.find(x=>x.i===i).price/10:'';
+      const amount=prompt(action==='buy'?'确认实付金额（E）':'追加预算（E）',price);
+      if(amount===null)return;
+      if(!(Number(amount)>0)){error='请输入正数。';draw();return}
+      req.amount=Number(amount);
+   }
+   if(action==='archive'&&!confirm('归档后保留本地记录，新计划将独立记账。继续吗？'))return;
+   busy=['miss','replan','increase','goal'].includes(action)?'正在匹配装备并核算整套方案…':'正在保存…';
+   ++counter;draw();
+   try{
+      const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify(req)});
+      const data=await res.json();
+      if(!res.ok)throw Error(data.error);
+      s=data;edit=false;open=!!s.rev;window.bdPanel?.purchaseChanged();
+   }catch(ex){error=ex.message;busy='';await load()}
+   finally{busy='';draw()}
+ };
+ const chat=document.getElementById('chat-scroll');
+ new MutationObserver(entries=>{if(entries.some(m=>Array.from(m.addedNodes).some(n=>n.querySelector?.('.bubble.md'))))load(true)}).observe(chat,{childList:true});
+ window.addEventListener('focus',()=>load(true));
+ window.addEventListener('p2f-import',()=>load(true));
+ setInterval(()=>{if(s.treeStatus&&!busy)load(true)},1500);
+ load();
+})();
+</script>

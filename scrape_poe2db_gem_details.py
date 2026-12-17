@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-抓取全部 1119 个技能/辅助宝石的编年史详情页（poe2db.tw/cn/<slug>），提取：
+抓取全部技能/辅助宝石的编年史详情页（poe2db.tw/cn/<slug>），提取：
   - Level Effect 等级数值表（1—40 级每级需求、消耗、伤害/投射物等全部列）
   - Recommended Support Gems 推荐辅助宝石（按等阶）
   - Supported By（主动技能可连的全部辅助宝石列表）
@@ -48,10 +48,10 @@ def safe_name(slug: str) -> str:
     return re.sub(r'[\\/:*?"<>|\s]+', "_", urllib.parse.unquote(slug)).strip("_") or "gem"
 
 
-def fetch_page(slug: str) -> tuple[str, bool, str]:
+def fetch_page(slug: str, force: bool = False) -> tuple[str, bool, str]:
     DETAIL_CACHE.mkdir(parents=True, exist_ok=True)
     dest = DETAIL_CACHE / f"{safe_name(slug)}.html"
-    if dest.exists() and dest.stat().st_size > 2000:
+    if not force and dest.exists() and dest.stat().st_size > 2000 and time.time()-dest.stat().st_mtime < 86400:
         return slug, True, "cached"
     url = f"{BASE}/cn/{slug}"
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": BASE + "/cn/Gem"})
@@ -60,7 +60,13 @@ def fetch_page(slug: str) -> tuple[str, bool, str]:
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
-            dest.write_bytes(data)
+            if len(data)<2000 or b'class="itemName' not in data:
+                raise ValueError("详情页不完整")
+            if dest.exists() and b'id="SupportedBy"' in dest.read_bytes() and not verified_links(data.decode("utf8")):
+                raise ValueError("辅助列表不完整，保留上次成功缓存")
+            tmp=dest.with_suffix(".download")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
             return slug, True, "ok"
         except Exception as e:
             last_err = str(e)
@@ -107,7 +113,8 @@ def parse_detail_page(raw: str) -> dict:
             from_sources.append(txt)
 
     # 4. Supported By（主动技能可连的辅助宝石） & Active Type
-    active_types = ""
+    type_match = re.search(r'<div class="name">Type</div>\s*<div class="value">(.*?)</div>',raw,re.S)
+    active_types = clean_inline(type_match[1]) if type_match else ""
     supported_by = []
     m_sb = re.search(r'<div id="SupportedBy" class="tab-pane[^"]*">(.*?)</div>\s*<div id="', raw, re.S)
     if not m_sb:
@@ -151,7 +158,6 @@ def parse_detail_page(raw: str) -> dict:
 def parse_altq_page(raw: str) -> dict:
     """解析「奇术深造（Advanced Thaumaturgy）」品质总表：{slug: {quality, quality_slug, effects}}"""
     quality, quality_slug = "", "Advanced_Thaumaturgy"
-    a = re.search(r'<h5 class="card-header">\s*[^<]*品质[^<]*</h5>', raw)
     m_q = re.search(r'<a class="PassiveSkills"[^>]*href="([A-Za-z0-9_]+)"[^>]*>([^<]+)</a>', raw)
     if m_q:
         quality_slug, quality = m_q.group(1), clean_inline(m_q.group(2))
@@ -209,13 +215,21 @@ def cmd_altq():
     print(f"异品质回写完成：{hit}/{len(gems)} 个技能带有「{next(iter(table.values()))['quality'] if table else ''}」品质")
 
 
+def verified_links(raw, detail=None):
+    match=re.search(r'<h5 class="card-header">\s*Supported By\s*/(\d+)',raw)
+    if not match:
+        return False
+    links=(detail or parse_detail_page(raw))["supported_by"]
+    return len(links)==int(match[1]) and bool(links)
+
+
 def cmd_fetch():
     gems = [json.loads(ln) for ln in SKILLS_JSONL.read_text(encoding="utf-8").splitlines() if ln.strip()]
     slugs = [g["slug"] for g in gems if g.get("slug")]
     print(f"准备抓取 {len(slugs)} 个宝石详情页（含等级表与 Supported By）...")
     ok, cached, fail = 0, 0, 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-        futs = [ex.submit(fetch_page, s) for s in slugs]
+        futs = [ex.submit(fetch_page, s, "--refresh" in sys.argv) for s in slugs]
         for i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
             _, success, st = fut.result()
             if success:
@@ -231,23 +245,36 @@ def cmd_fetch():
 
 def cmd_build():
     gems = [json.loads(ln) for ln in SKILLS_JSONL.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    with_lv, with_sb, with_sg = 0, 0, 0
+    with_lv, with_sb = 0, 0
     for g in gems:
         p = DETAIL_CACHE / f"{safe_name(g['slug'])}.html"
         if not p.exists():
             continue
-        det = parse_detail_page(p.read_text(encoding="utf-8", errors="replace"))
-        g.update(det)
+        raw=p.read_text(encoding="utf-8",errors="replace")
+        det=parse_detail_page(raw)
+        if g.get("supported_by") or det["supported_by"]:
+            if not verified_links(raw,det):
+                print("保留原数据，详情页缺失或不完整",g["slug"])
+                continue
+            g["support_index_verified"]=True
         if det["level_effect"]["rows"]:
+            g["level_effect"]=det["level_effect"]
             with_lv += 1
+        for key in ("active_types","recommended_supports","from_sources","supported_by","supported_gems"):
+            if det[key] or (key=="recommended_supports" and g.get("support_index_verified")):
+                g[key]=det[key]
         if det["supported_by"]:
             with_sb += 1
-        if det["supported_gems"]:
-            with_sg += 1
 
-    with open(SKILLS_JSONL, "w", encoding="utf-8") as f:
+    import p2f_granted_skills
+    from p2f_gem_links import rebuild_reverse
+    gems=rebuild_reverse(p2f_granted_skills.merge(gems))
+    tmp=SKILLS_JSONL.with_suffix(".build.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         for g in gems:
             f.write(json.dumps(g, ensure_ascii=False) + "\n")
+    tmp.replace(SKILLS_JSONL)
+    with_sg = sum(bool(g.get("supported_gems")) for g in gems)
     print(f"回写完成：{len(gems)} 个技能/宝石（含等级表 {with_lv}，含 SupportedBy {with_sb}，含 SupportedGem {with_sg}）")
 
 

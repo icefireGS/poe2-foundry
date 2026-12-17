@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "P2F & P2V 构筑/市集一键助手",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "一键发送 poe.ninja / WeGame 角色数据到 PoE2 Foundry（支持填预算直出三阶段采购单），并一键自动同步国服市集 Cookie",
   "permissions": [
     "activeTab",

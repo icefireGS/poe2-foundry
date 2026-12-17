@@ -43,6 +43,7 @@ from shortcut import create_desktop_shortcut
 from updater import apply_update, check_for_update, get_local_version
 
 ROOT = Path(__file__).resolve().parent
+import p2f_bd
 HTML_PATH = ROOT / "web_ui.html"
 UNIQUE_IMG_DIR = ROOT / "output" / "uniques" / "images"
 SKILL_ICON_DIR = ROOT / "output" / "skills" / "icons"
@@ -66,7 +67,9 @@ def _schedule_self_restart(delay: float = 1.2):
     """更新完成后延迟热重启服务，保持当前端口不变且不重复弹新浏览器标签。"""
     def _do_restart():
         time.sleep(delay)
-        args = [sys.executable, "-u", str(ROOT / "web_ui.py"), "--no-browser"]
+        plugin_entry = ROOT / "p2f_run_with_plugins.py"
+        entry = plugin_entry if Path(sys.argv[0]).resolve() == plugin_entry.resolve() else ROOT / "web_ui.py"
+        args = [sys.executable, "-u", str(entry), "--no-browser"]
         if os.name == "nt":
             import subprocess
             subprocess.Popen(args, cwd=str(ROOT))
@@ -262,7 +265,7 @@ def run_chat(
         max_steps = rs["single_max_steps"]
     context_window = rs["context_window"]
     messages, _dropped = prepare_messages(
-        build_system_prompt(concise=concise),
+        build_system_prompt(concise=concise) + p2f_bd.PROMPT,
         user_messages,
         context_window=context_window,
         reserve_tokens=rs["max_output_tokens"],
@@ -449,6 +452,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             self._send_body(HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+        elif self.path in ("/p2f_bd.js", "/p2f_bd.css"):
+            mime = "text/javascript" if self.path.endswith(".js") else "text/css"
+            self._send_body((ROOT / self.path[1:]).read_bytes(), mime + "; charset=utf-8")
         elif self.path == "/api/config":
             env_key = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
             self._send_json({
@@ -723,6 +729,22 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": f"请求体解析失败: {e}"}, 400)
             return
 
+        if self.path == "/api/bd":
+            if self.headers.get("X-P2F-Panel") != "1":
+                return self._send_json({"error":"请从 BD 方案页打开"},403)
+            try:
+                if body.get("kind") == "compare":
+                    from p2f_compare import compare
+                    try:
+                        report = compare(DB,body)
+                    except ValueError as exc:
+                        return self._send_json({"error":str(exc)},400)
+                    return self._send_json({"report":report})
+                return self._send_json({"sheet": p2f_bd.view(DB, body)})
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                return self._send_json({"error":"方案读取失败，请检查导入数据。"},500)
         if self.path == "/api/chat":
             api_key = (body.get("api_key") or "").strip() or os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
             base_url = (body.get("base_url") or "").strip() or os.environ.get("BASE_URL", "https://api.deepseek.com/v1")
@@ -758,6 +780,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     push_progress(request_id, "[单 Agent] 正在查库…")
                     res = run_chat(user_messages, base_url, api_key, model, request_id=request_id, concise=concise)
+                p2f_bd.extract(res)
                 res["elapsed_sec"] = round(time.time() - t0, 1)
                 self._send_json(res)
             except Exception as e:
@@ -799,18 +822,19 @@ class Handler(BaseHTTPRequestHandler):
                 keywords = [k for k in kw_str.split() if k] if kw_str else None
                 min_num = body.get("min_number")
                 min_num = float(min_num) if min_num not in (None, "") else None
-                max_ilvl = body.get("max_ilvl")
-                max_ilvl = int(max_ilvl) if max_ilvl not in (None, "") else None
                 res = DB.search_mods(
                     keywords=keywords,
                     category=(body.get("category") or "").strip() or None,
                     source=(body.get("source") or "").strip() or None,
                     affix_type=(body.get("affix_type") or "").strip() or None,
-                    max_ilvl=max_ilvl,
+                    min_ilvl=body.get("min_ilvl"),
+                    max_ilvl=body.get("max_ilvl"),
                     min_number=min_num,
                     limit=100,
                 )
                 self._send_json(res)
+            except ValueError as e:
+                self._send_json({"error": str(e)}, 400)
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
 

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 P2F_ROOT = Path(__file__).resolve().parent
-P2V_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault")
+from p2f_paths import P2V_ROOT
 WEIGHT_PROFILE_PATH = P2F_ROOT / "last_build_weight_profile.json"
 
 WEIGHT_BUILD_TOOL_NAME = "analyze_build_scoring_weights"
@@ -265,6 +265,7 @@ def _read_pob_snapshot() -> tuple[dict[str, Any], str]:
 def _compute_fingerprint(build_name: str, target_items: list[dict[str, Any]], pob_fp: str, user_pref: str = "") -> str:
     raw = json.dumps({
         "pob": pob_fp,
+        "goal_scoring_version": 2,
         "bn": (build_name or "").strip().lower(),
         "items": [str(x.get("name") or "") for x in (target_items or [])[:8]],
         "pref": (user_pref or "").strip().lower(),
@@ -275,6 +276,8 @@ def _compute_fingerprint(build_name: str, target_items: list[dict[str, Any]], po
 def _sanitize_profile(raw: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
     """确保任何模型输出或手动编辑的权重蓝图字段完整、数值合法在 [0.0, 2.5]。"""
     out = dict(fallback)
+    if raw.get("expert_goal") in ("balanced", "offense", "defense", "cost", "value"):
+        out["expert_goal"] = raw["expert_goal"]
     for k in ("build_name", "archetype_summary", "defense_archetype", "offense_archetype", "rationale", "source", "fingerprint"):
         if raw.get(k):
             out[k] = str(raw[k])
@@ -337,6 +340,22 @@ def build_rule_weight_profile(
     - 输出：火焰/冰霜/闪电/物理/混沌、近战/投射物/法术/召唤、暴击/非暴击、异常(点燃/流血/中毒)、百属堆叠、岩浆屏障盾甲转伤
     """
     b = pob_data if isinstance(pob_data, dict) else _read_pob_snapshot()[0]
+    import p2f_weapon_sets as ws
+    overview = (b or {}).get("overview") or {}
+    main_group = str(overview.get("main_socket_group") or "")
+    groups = (b or {}).get("skill_groups") or []
+    primary = next((g for i,g in enumerate(groups,1)
+                    if str(g.get("pob_group_idx") or i)==main_group and g.get("enabled",True)),{})
+    active = int(overview.get("weapon_set") or 1)
+    bound = primary.get("weapon_sets") or []
+    if bound and active not in bound:
+        active = bound[0]
+
+    def applicable(item):
+        slot = ws.canonical(str(item.get("slot") or ""))
+        return ws.hand_set(slot) in (None,active)
+
+    target_items = [it for it in (target_items or []) if applicable(it)]
     parts = [str(build_name or ""), str(user_preference or ""), str(prior_bd_report or "")[:2400]]
     for it in (target_items or []):
         parts.append(str(it.get("name") or ""))
@@ -371,6 +390,8 @@ def build_rule_weight_profile(
         ov = b.get("overview") or {}
         parts.extend([str(ov.get("class") or ""), str(ov.get("ascendancy") or "")])
         for u in (b.get("uniques_used") or []):
+            if not applicable(u):
+                continue
             u_slot = str(u.get("slot") or "").lower()
             if any(k in u_slot for k in ("flask", "charm", "药剂", "咒符")):
                 continue
@@ -379,7 +400,9 @@ def build_rule_weight_profile(
         pt = b.get("passive_tree") or {}
         parts.extend(str(x) for x in (pt.get("keystones") or []))
         parts.extend(str(x) for x in (pt.get("notables") or [])[:16])
-        for sg in (b.get("skill_groups") or []):
+        for sg in groups:
+            if not sg.get("enabled", True) or (sg.get("weapon_sets") and active not in sg["weapon_sets"]):
+                continue
             for gm in (sg.get("gems") or [])[:4]:
                 parts.append(str(gm.get("name") or ""))
 
@@ -431,16 +454,37 @@ def build_rule_weight_profile(
             *[str(_m) for _m in (_it.get("mods") or [])],
         ])
     if isinstance(b, dict):
-        for _sg in (b.get("skill_groups") or []):
+        for _sg in ([primary] if primary else groups):
             for _gm in (_sg.get("gems") or []):
                 _minion_scope_parts.append(str(_gm.get("name") or ""))
     _minion_scope = " ".join(_minion_scope_parts).lower()
     is_minion = any(k in _minion_scope for k in (
         "召唤", "仆从", "骷髅", "僵尸", "幽魂", "minion", "skeleton", "zombie", "spectre", "summon",
     ))
+    # Alternate weapons, companion skills and utility supports do not define the main skill.
+    main_gem = (primary.get("gems") or [{}])[0]
+    main_name = str(main_gem.get("raw_name") or main_gem.get("name") or "")
+    main_tags = ""
+    if main_name:
+        try:
+            import p2f_support_sets as supports
+            main_tags = str(supports.skills().get(main_name.casefold(), {}).get("tags", ""))
+        except (OSError, ValueError):
+            pass
+    if "召唤生物" in main_tags or "召唤物" in main_tags:
+        is_minion = True
+    elif any(k in main_tags for k in ("近战", "攻击", "法术", "投射物")):
+        is_minion = False
     is_spell = (not is_minion) and any(k in low for k in ("法术", "施法", "法杖", "咒术", "spell", "spark", "comet", "arc", "fireball", "stormweaver", "风暴编织者", "巫妖", "血法师")) and not any(k in low for k in ("近战", "剔骨", "剑", "斧", "锤", "弓", "弩", "eviscerate", "melee", "attack"))
     is_melee = (not is_spell and not is_minion) and any(k in low for k in ("近战", "剔骨", "双手剑", "单手剑", "斧", "锤", "矛", "盾击", "eviscerate", "melee", "sword", "mace", "axe", "oro"))
     is_proj = (not is_melee and not is_minion) and any(k in low for k in ("投射物", "弓", "弩", "箭袋", "projectile", "bow", "crossbow", "quiver", "锐眼", "deadeye"))
+    if not is_minion and main_tags:
+        if "近战" in main_tags:
+            is_melee, is_spell, is_proj = True, False, False
+        elif "法术" in main_tags:
+            is_melee, is_spell, is_proj = False, True, "投射物" in main_tags
+        elif "投射物" in main_tags:
+            is_melee, is_spell, is_proj = False, False, True
     is_attr_stack = any(k in low for k in ("百属", "属性堆叠", "力智", "敏智", "attr stack", "stat stack", "astramentis", "星芒", "手脚", "howa", "pillar of the caged god"))
     uses_shield_dmg = any(k in low for k in ("岩浆屏障", "magma barrier", "盾击", "shield charge", "resonating shield", "共鸣之盾"))
 
@@ -581,6 +625,7 @@ def build_rule_weight_profile(
     return {
         "fingerprint": "",
         "source": "rule_engine",
+        "goal_scoring_version": 2,
         "build_name": build_name or "当前构筑",
         "archetype_summary": f"{def_cn} · {elem_cn}{style_cn}{ail_cn}{sh_cn} · {crit_cn}",
         "defense_archetype": def_arch,
@@ -617,30 +662,41 @@ def _synthesize_via_llm(
     st = (pob_data or {}).get("stats") or {}
     pt = (pob_data or {}).get("passive_tree") or {}
     uniques = [
-        f"{u.get('slot')}:{u.get('name')}({'; '.join((u.get('mods') or [])[:4])})"
-        for u in ((pob_data or {}).get("uniques_used") or [])[:6]
+        {"slot": u.get("slot"), "name": u.get("name"), "mods": u.get("mods") or []}
+        for u in (pob_data or {}).get("uniques_used") or []
         if not any(k in str(u.get("slot") or "").lower() for k in ("flask", "charm"))
     ]
-    skills = [
-        "+".join(str(g.get("name") or "") for g in (sg.get("gems") or [])[:6])
-        for sg in ((pob_data or {}).get("skill_groups") or [])[:8]
-    ]
+    import p2f_character_snapshot as character_data
+    skills = (pob_data or {}).get("skill_groups") or []
+    current = character_data.ACTIVE.get()
     brief = {
         "build_name": build_name or f"{ov.get('ascendancy') or ov.get('class') or ''} Lv.{ov.get('level') or ''}",
         "overview": ov,
-        "pob_stats": {k: st.get(k) for k in ("TotalDPS", "CombinedDPS", "CritChance", "Life", "EnergyShield", "Mana", "Armour", "Evasion") if st.get(k) is not None},
-        "keystones": (pt.get("keystones") or [])[:6],
-        "ascendancies": (pt.get("ascendancy_nodes") or [])[:8],
+        "target_reference": (pob_data or {}).get("target_reference"),
+        "pob_stats": {k: st.get(k) for k in ("TotalEHP", "SpiritUnreserved", "TotalDPS", "CombinedDPS", "CritChance", "Life", "EnergyShield", "Mana", "Armour", "Evasion") if st.get(k) is not None},
+        "keystones": pt.get("keystones") or [],
+        "ascendancies": pt.get("ascendancy_nodes") or [],
         "core_uniques": uniques,
         "skill_groups": skills,
         "user_preference": user_preference,
     }
 
+    if current and current.get("ok"):
+        brief["current_wegame"] = {k: current.get(k) for k in (
+            "character_snapshot", "stats", "skill_groups", "equipped_items", "jewels", "passive_tree", "refresh_warning"
+        )}
+
+    from p2f_build_profiles import from_build, hint
+    reference = hint(from_build(pob_data or {}))
+    if reference:
+        brief["optional_build_reference"] = reference
     sys_prompt = (
         "你是《流放之路2》（PoE2 1.0）**⚖️ BD 权重拆解专家**。\n"
         "你的唯一任务：阅读下面这份 PoB 构筑档案，分析它的防御体系、伤害乘区、机制陷阱（失效词缀）与功能刚需，"
         "严格输出一个合法 JSON 对象（不要任何 Markdown 代码块以外的多余说明）来重构装备采购打分权重！\n"
+        "按主技能组和对应武器判定输出体系，不能因切换武器带召唤词缀就判为召唤流。\n"
         "JSON 字段要求：\n"
+        "- expert_goal: 根据专家分析和角色短板建议采购方向，输出 offense、生存 defense、均衡 balanced、达标最低成本 cost、单位花费收益 value。只有明确达标条件时才建议 cost，证据不足选 balanced。\n"
         "- archetype_summary: 简短中文流派标签（如 '血甲格挡 · 火焰近战点燃 · 盾甲转火伤 · 非暴击流'）\n"
         "- defense_archetype: 枚举 'life_armour' | 'ci_es' | 'hybrid_life_es' | 'mom_mana' | 'evasion' | 'evasion_es'\n"
         "- stat_weights: 仅输出需要调整或关键的词缀权重（范围 0.0~2.5；0.0=完全屏蔽，1.0=常规，1.5~2.2=核心刚需），合法键名："

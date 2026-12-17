@@ -8,10 +8,15 @@ P2F 零侵入扩展插件：目标 Build 市集购物清单 + 预估造价 + 一
 - 自动对比用户已绑定的国服角色（my_cn_character.json）：标注「✅ 已拥有/达标」与「🔴 急需采购」，分别给出全套造价与还需追加预算
 """
 from __future__ import annotations
+import p2f_weapon_sets as ws
+import p2f_purchase_goals as goals
+import p2f_global_needs as needs
 
 import json
 import math
 import re
+import p2f_affixes as affixes
+import p2f_character_snapshot as character_data
 import sys
 import threading
 import time
@@ -22,8 +27,8 @@ from pathlib import Path
 from typing import Any
 
 P2F_ROOT = Path(__file__).resolve().parent
-P2V_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault")
-APPRAISER_ROOT = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-cn-appraiser")
+from p2f_paths import P2V_ROOT
+from p2f_paths import APPRAISER_ROOT, LOCAL, TRADE_CACHE, trade_data
 MY_CHAR_PATH = P2F_ROOT / "my_cn_character.json"
 LAST_SHOPPING_MD_PATH = P2F_ROOT / "last_shopping_list.md"
 
@@ -65,6 +70,10 @@ SHOPPING_TOOL_SCHEMA: dict[str, Any] = {
         "parameters": {
             "type": "object",
             "properties": {
+                "optimization_goal": goals.GOAL_PARAM,
+                "expert_goal": goals.EXPERT_PARAM,
+                "global_requirements": needs.PARAM,
+                "buy_slots": {"type":"array","items":{"type":"string"},"description":"仅购买部位。可选主手武器、副手、武器组2主手、武器组2副手、武器组3主手、武器组3副手、头盔、胸甲、手套、鞋子、项链、左戒、右戒、腰带、珠宝。"},
                 "build_name": {
                     "type": "string",
                     "description": "目标 BD 名称（如 '万兵之主 欧罗剔骨点燃闪打'）",
@@ -80,7 +89,7 @@ SHOPPING_TOOL_SCHEMA: dict[str, Any] = {
                 },
                 "compare_my_character": {
                     "type": "boolean",
-                    "description": "是否对照用户已绑定的国服角色（IcefireJDZ）做满抗/等级/三维约束校验与动态调平（默认 true）",
+                    "description": "是否对照用户已绑定的国服角色做满抗/等级/三维约束校验与动态调平（默认 true）",
                 },
                 "enforce_wearable_now": {
                     "type": "boolean",
@@ -267,58 +276,30 @@ def _load_requirements_index() -> dict[str, dict[str, Any]]:
     return idx
 
 
-def _parse_mods_res_and_attrs(mods: list[str]) -> dict[str, float]:
+def _parse_mods_res_and_attrs(mods: list[str], ids=None) -> dict[str, float]:
     """从一组中/英文装备词缀提取火/冰/电/混抗性与力/敏/智属性加成。"""
     acc = {"fire": 0.0, "cold": 0.0, "light": 0.0, "chaos": 0.0, "str": 0.0, "dex": 0.0, "int": 0.0}
-    for raw in mods or []:
-        t = re.sub(r"^\[[^\]]+\]\s*", "", str(raw or "")).strip()
-        if not t:
-            continue
-        # 若是区间 (20—30) 取中值，否则取首个正负数
-        m_rng = re.search(r"\((\d+(?:\.\d+)?)\s*[—\-~]\s*(\d+(?:\.\d+)?)\)", t)
-        if m_rng:
-            val = (float(m_rng.group(1)) + float(m_rng.group(2))) / 2.0
-        else:
-            m_num = re.search(r"([+\-]?\d+(?:\.\d+)?)", t)
-            if not m_num:
-                continue
-            val = float(m_num.group(1))
-        if re.search(r"(所有元素抗性|全元素抗性|all elemental resistances)", t, re.I):
-            acc["fire"] += val; acc["cold"] += val; acc["light"] += val
-            continue
-        if re.search(r"(火焰抗性|fire resistance)", t, re.I):
-            acc["fire"] += val
-        if re.search(r"(冰霜抗性|cold resistance)", t, re.I):
-            acc["cold"] += val
-        if re.search(r"(闪电抗性|lightning resistance)", t, re.I):
-            acc["light"] += val
-        if re.search(r"(混沌抗性|chaos resistance)", t, re.I):
-            acc["chaos"] += val
-        if re.search(r"(全属性|所有属性|all attributes)", t, re.I):
-            acc["str"] += val; acc["dex"] += val; acc["int"] += val
-            continue
-        if re.search(r"(力量|strength)", t, re.I) and not re.search(r"(需求|requir)", t, re.I):
-            acc["str"] += val
-        if re.search(r"(敏捷|dexterity)", t, re.I) and not re.search(r"(需求|requir)", t, re.I):
-            acc["dex"] += val
-        if re.search(r"(智慧|intelligence)", t, re.I) and not re.search(r"(需求|requir)", t, re.I):
-            acc["int"] += val
+    for record in affixes.records(mods, ids):
+        for key, value in record.stats:
+            acc[key] += value
     return acc
 
 
 def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str, Any]:
     """加载已绑定的国服角色完整状态；若本地缓存超过 max_age_sec(默认2分钟)，自动先实时从 WeGame 刷新最新等级/抗性/装备！"""
-    if not MY_CHAR_PATH.exists():
+    pinned = character_data.ACTIVE.get()
+    if pinned is not None and not pinned.get("ok"):
+        return {}
+    if pinned is None and not MY_CHAR_PATH.exists():
         return {}
     try:
-        age = time.time() - MY_CHAR_PATH.stat().st_mtime
-        if age >= max_age_sec:
+        if pinned is None and time.time() - MY_CHAR_PATH.stat().st_mtime >= max_age_sec:
             try:
                 import p2f_wegame_importer as _wgi
                 _wgi.load_saved_my_character(db=db, refresh=True)
             except Exception:
                 pass
-        raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+        raw = pinned if pinned is not None else character_data.current_or_file(MY_CHAR_PATH)
         ov = raw.get("overview") or {}
         st = raw.get("stats") or {}
         bonded_active = _character_has_wisdom_of_the_maji(raw)
@@ -336,7 +317,7 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
             if sl:
                 eq_view = dict(eq)
                 eq_view["mods"] = mods
-                slots[sl] = eq_view
+                slots[ws.canonical(sl)] = eq_view
             if "腰带" in sl or "belt" in sl.lower():
                 for m in mods:
                     mc = re.search(r"(?:具有|拥有|has)\s*(\d+)\s*(?:个)?(?:咒符|护符|charm)", str(m), re.I)
@@ -346,9 +327,11 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
                 charms.append({"slot": sl, "name": nm, "mods": mods})
         return {
             "ok": True,
-            "name": str(ov.get("name") or "IcefireJDZ"),
+            "name": str(ov.get("name") or "当前角色"),
             "level": int(ov.get("level") or 0),
             "class_name": str(ov.get("class") or ""),
+            "panelStats": st,
+            "skill_groups": raw.get("skill_groups") or [],
             "res": {
                 "fire": res_nums[0] if len(res_nums) > 0 else 0.0,
                 "cold": res_nums[1] if len(res_nums) > 1 else 0.0,
@@ -361,6 +344,8 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
                 "int": attr_nums[2] if len(attr_nums) > 2 else 0.0,
             },
             "slots": slots,
+            "jewels": raw.get("jewels") or [],
+            "passive_tree": raw.get("passive_tree") or {},
             "charms": charms,
             "belt_charm_slots": belt_charm_slots,
             "permanent_charm_slots": PERMANENT_CHARM_SLOTS,
@@ -382,7 +367,7 @@ def _norm_stat(text: str) -> str:
 
 
 def _load_vault_config() -> dict[str, Any]:
-    for p in (P2V_ROOT / "config.json", APPRAISER_ROOT / "config.json"):
+    for p in (LOCAL / "trade.json", P2V_ROOT / "config.json", APPRAISER_ROOT / "config.json"):
         if p.exists():
             try:
                 return json.loads(p.read_text(encoding="utf-8-sig"))
@@ -399,8 +384,8 @@ def _load_intel_economy(auto_refresh: bool = True, max_age_sec: int = 1800) -> d
     """
     if auto_refresh:
         try:
-            if str(P2V_ROOT) not in sys.path:
-                sys.path.insert(0, str(P2V_ROOT))
+            if P2V_ROOT.is_dir() and str(P2V_ROOT) not in sys.path:
+                sys.path.append(str(P2V_ROOT))
             import currency_rates as _cr
             res = _cr.sync_cn_currency_rates(max_age_sec=max_age_sec, force=False, save=True)
             eco = res.get("economy")
@@ -421,8 +406,8 @@ def _load_intel_economy(auto_refresh: bool = True, max_age_sec: int = 1800) -> d
 
 def _build_currency_rates(eco: dict[str, Any] | None) -> dict[str, float]:
     try:
-        if str(P2V_ROOT) not in sys.path:
-            sys.path.insert(0, str(P2V_ROOT))
+        if P2V_ROOT.is_dir() and str(P2V_ROOT) not in sys.path:
+            sys.path.append(str(P2V_ROOT))
         import currency_rates as _cr
         return _cr.build_trade_currency_map(eco)
     except Exception:
@@ -440,8 +425,8 @@ def _build_currency_rates(eco: dict[str, Any] | None) -> dict[str, float]:
 
 def _format_rate_badge(eco: dict[str, Any] | None) -> str:
     try:
-        if str(P2V_ROOT) not in sys.path:
-            sys.path.insert(0, str(P2V_ROOT))
+        if P2V_ROOT.is_dir() and str(P2V_ROOT) not in sys.path:
+            sys.path.append(str(P2V_ROOT))
         import currency_rates as _cr
         return _cr.format_rate_badge(eco)
     except Exception:
@@ -454,8 +439,8 @@ def _get_p2v_scorer() -> Any:
     if _P2V_SCORER is not None:
         return _P2V_SCORER
     try:
-        if str(P2V_ROOT) not in sys.path:
-            sys.path.insert(0, str(P2V_ROOT))
+        if P2V_ROOT.is_dir() and str(P2V_ROOT) not in sys.path:
+            sys.path.append(str(P2V_ROOT))
         from scoring_engine import ItemScoringEngine
         _P2V_SCORER = ItemScoringEngine()
         return _P2V_SCORER
@@ -468,7 +453,7 @@ def _load_cn_stats_map() -> dict[str, str]:
     if _CACHE_STATS is not None:
         return _CACHE_STATS
     smap: dict[str, str] = {}
-    candidates = [P2V_ROOT / "cache" / "stats.json", APPRAISER_ROOT / "cache" / "stats.json"]
+    candidates = trade_data("stats.json")
     raw_data = None
     for p in candidates:
         if p.exists():
@@ -484,8 +469,9 @@ def _load_cn_stats_map() -> dict[str, str]:
             with op.open(req, timeout=12) as r:
                 raw_bytes = r.read()
                 raw_data = json.loads(raw_bytes.decode("utf-8"))
-                (P2V_ROOT / "cache").mkdir(parents=True, exist_ok=True)
-                (P2V_ROOT / "cache" / "stats.json").write_bytes(raw_bytes)
+                TRADE_CACHE.mkdir(parents=True, exist_ok=True)
+                (TRADE_CACHE / "stats.json").write_bytes(raw_bytes)
+                affixes.catalog.cache_clear()
         except Exception:
             raw_data = {}
     for grp in (raw_data or {}).get("result") or []:
@@ -506,7 +492,7 @@ def _load_cn_items_index() -> dict[str, dict[str, Any]]:
     if _CACHE_ITEMS is not None:
         return _CACHE_ITEMS
     idx: dict[str, dict[str, Any]] = {}
-    p = P2V_ROOT / "cache" / "items.json"
+    p = next((v for v in trade_data("items.json") if v.is_file()), TRADE_CACHE / "items.json")
     raw_data = None
     if p.exists():
         try:
@@ -520,8 +506,8 @@ def _load_cn_items_index() -> dict[str, dict[str, Any]]:
             with op.open(req, timeout=12) as r:
                 raw_bytes = r.read()
                 raw_data = json.loads(raw_bytes.decode("utf-8"))
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(raw_bytes)
+                TRADE_CACHE.mkdir(parents=True, exist_ok=True)
+                (TRADE_CACHE / "items.json").write_bytes(raw_bytes)
         except Exception:
             raw_data = {}
     for grp in (raw_data or {}).get("result") or []:
@@ -537,7 +523,11 @@ def _load_cn_items_index() -> dict[str, dict[str, Any]]:
 
 
 def _resolve_slot_info(slot_text: str) -> tuple[str, str, str]:
-    s = (slot_text or "").lower()
+    slot_text = ws.canonical(slot_text or "")
+    slot_text = re.sub(r"^武器组[23](?=主手|副手)", "", slot_text)
+    s = slot_text.lower()
+    if "珠宝" in s or "jewel" in s:
+        return "jewel", "jewel", "珠宝"
     for kws, trade_cat, sg, wegame_slot in SLOT_MAP:
         if any(k in s for k in kws):
             return trade_cat, sg, wegame_slot
@@ -827,7 +817,7 @@ def _load_my_character_slots() -> dict[str, dict[str, Any]]:
     if not MY_CHAR_PATH.exists():
         return {}
     try:
-        raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+        raw = character_data.current_or_file(MY_CHAR_PATH)
         out: dict[str, dict[str, Any]] = {}
         for eq in raw.get("equipped_items") or []:
             sl = str(eq.get("slot") or "")
@@ -840,12 +830,6 @@ def _load_my_character_slots() -> dict[str, dict[str, Any]]:
 
 def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
     _EN_SLOT_CN = {
-        "weapon 1": "主手武器",
-        "weapon 2": "副手",
-        "weapon 1 swap": "武器组2主手",
-        "weapon 2 swap": "武器组2副手",
-        "weapon 1 swap 2": "武器组3主手",
-        "weapon 2 swap 2": "武器组3副手",
         "helmet": "头盔",
         "body armour": "胸甲",
         "gloves": "手套",
@@ -885,7 +869,7 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
         available_jewel_nodes: set[str] = set()
         for _jp in (P2F_ROOT / "last_ai_tree_plan.json", P2F_ROOT / "my_cn_character.json"):
             try:
-                _jd = json.loads(_jp.read_text(encoding="utf-8"))
+                _jd = character_data.current_or_file(_jp) if _jp == MY_CHAR_PATH else json.loads(_jp.read_text(encoding="utf-8"))
                 if isinstance(_jd.get("passive_tree"), dict):
                     _jids = _jd["passive_tree"].get("node_ids") or []
                 else:
@@ -908,9 +892,9 @@ def _extract_items_from_latest_build() -> tuple[str, list[dict[str, Any]]]:
             sl_low = slot_raw.lower()
             if any(k in sl_low for k in ("flask", "charm", "药剂", "咒符")):
                 continue
-            is_swap_slot = ("swap" in sl_low) or ("武器组2" in slot_raw) or ("武器组3" in slot_raw)
+            is_swap_slot = ws.canonical(slot_raw) in ws.SWAPS
             is_wpn_jewel = ("jewel socket" in sl_low)
-            slot_cn = _EN_SLOT_CN.get(sl_low, slot_raw or "装备")
+            slot_cn = _EN_SLOT_CN.get(sl_low, ws.canonical(slot_raw) or "装备")
             if is_wpn_jewel:
                 _mw = re.search(r"weapon\s*(\d+)", sl_low)
                 # 目标武器没有 Bejewelled（无珠宝孔）时，不凭空多出一个珠宝目标。
@@ -1214,7 +1198,7 @@ def _compute_ai_tree_attr_adjustment() -> dict[str, Any]:
         plan_ids = {str(x) for x in (plan.get("node_ids") or [])}
         if len(plan_ids) < 10:
             return {"has_plan": False}
-        mc = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+        mc = character_data.current_or_file(MY_CHAR_PATH)
         cur_ids = {str(x) for x in ((mc.get("passive_tree") or {}).get("node_ids") or [])}
         nodes = (json.loads(tree_p.read_text(encoding="utf-8")).get("nodes") or {})
 
@@ -1284,7 +1268,7 @@ def _load_live_rune_and_socket_prices() -> dict[str, float]:
         "topotante_core": 89.0,
     }
     try:
-        intel_p = Path(r"C:\Users\11969\.gemini\antigravity\scratch\poe2-vault\market_intelligence.json")
+        intel_p = P2V_ROOT / "market_intelligence.json"
         if intel_p.exists():
             mats = (json.loads(intel_p.read_text(encoding="utf-8")).get("crafting_materials_ex") or {})
             for k, mk in (
@@ -1322,7 +1306,7 @@ def _infer_remaining_endgame_res_penalty(my_char: dict[str, Any]) -> tuple[float
     cur_res = my_char.get("res") or {}
     gear_tot = {"fire": 0.0, "cold": 0.0, "light": 0.0}
     for sl_name, eq in (my_char.get("slots") or {}).items():
-        if any(k in str(sl_name) for k in ("武器套II", "副套", "药剂", "咒符")) or "swap" in str(sl_name).lower():
+        if ws.canonical(sl_name) in ws.SWAPS or any(k in str(sl_name) for k in ("武器套II", "副套", "药剂", "咒符")) or "swap" in str(sl_name).lower():
             continue
         p = _parse_mods_res_and_attrs(list(eq.get("mods") or []))
         for rk in gear_tot:
@@ -1332,7 +1316,7 @@ def _infer_remaining_endgame_res_penalty(my_char: dict[str, Any]) -> tuple[float
     try:
         tree_p = P2F_ROOT / "output" / "passive_tree" / "raw_tree_cn.json"
         if tree_p.exists() and MY_CHAR_PATH.exists():
-            mc_raw = json.loads(MY_CHAR_PATH.read_text(encoding="utf-8"))
+            mc_raw = character_data.current_or_file(MY_CHAR_PATH)
             nids = (mc_raw.get("passive_tree") or {}).get("node_ids") or []
             nodes = (json.loads(tree_p.read_text(encoding="utf-8")).get("nodes") or {})
             t_mods: list[str] = []
@@ -2133,6 +2117,16 @@ def install_into_p2f() -> None:
         def wrapped_dispatch(db: Any, name: str, args: dict) -> str:
             if name == SHOPPING_TOOL_NAME:
                 a = args or {}
+                import sys
+                panel = sys.modules.get("p2f_purchase_panel")
+                if panel and panel.ENABLED:
+                    if not a.get("live_search",True):
+                        return json.dumps({"error":"离线模式没有可确认的真实挂单。"},ensure_ascii=False)
+                    res = panel.pe.run_optimize_budget_purchase(
+                        db=db, build_name=str(a.get("build_name") or ""), items=a.get("items"),
+                        use_latest_build=a.get("use_latest_build",True), extra_attr_reqs=a.get("extra_attr_reqs"),
+                        buy_slots=a.get("buy_slots"), optimization_goal=a.get("optimization_goal"), expert_goal=a.get("expert_goal"), global_requirements=a.get("global_requirements"), no_cap=True)
+                    return json.dumps(res,ensure_ascii=False)
                 res = run_generate_build_shopping_list(
                     db=db,
                     build_name=str(a.get("build_name") or ""),
@@ -2162,10 +2156,7 @@ def install_into_p2f() -> None:
                 "\n\n【国服市集购物清单、帕累托比价与预算内多选背包最优求解 (`optimize_budget_purchase` / `generate_build_shopping_list`)】\n"
                 "- 当用户给了明确预算（如「我有 200E / 3D 预算怎么买最划算」「帮我比价/挑性价比最高的装备」）时，**必须调用 `optimize_budget_purchase`**（实盘抓前 10 件挂单做帕累托前沿比价 + 多选背包精确求解 + 买成品 vs 自做对比）。\n"
                 "- 当用户只问全套参考造价与市集采购清单（不限预算）时，调用 `generate_build_shopping_list`。\n"
-                "- 若核心技能宝石有额外三维要求，传入 `extra_attr_reqs`；请将工具生成的 `markdown_table` **原样完整保留并呈现在回答中**，绝不删改 `[🎯 精准直达]` / `[🛒 前往采购]` 链接！\n"
-                "- 实盘稀有装的名称/底材/词缀必须以工具返回的实际挂单为准（如 `珠玉戒指「颅祭 灵指」`）；目标配装里的理想名称只是需求描述，不得把它当成实际在售件，实际与目标明显不符时必须明确说明差异。\n"
-                "- 用户说「我买了一些装备 / 按我现在身上重新算 / 自动扣除已购预算」时，仍调用 `optimize_budget_purchase`，`budget` 传原总预算、`budget_mode` 用默认 `total`；工具会自动对照当前穿戴与上一份清单识别已购、累计抵扣并锁定已购部位，不要先自行减预算或把已购件再次列进购买表。只有用户明确说「只剩 X / 可用余额 X」时才传 `budget_mode='remaining'`，只有说「重新开始 / 别扣已购」才传 `reset_purchases=true`。\n"
-                "- 已购重算默认 `refresh_mode='full'`：每次重新全量查询市集，只更新预算与已购抵扣；不要传 `fast`（仅用户明确说“沿用上次/不要查市集”时）。`optimize_budget_purchase` 的报告已把本预算主选与同部位 2–3 件备选合并为一张表（主选标「主选 #n」，同部位按综合评分降序）；必须完整保留整张表、主选标记与全部备选链接，不得只留主选。\n"
+                "- 若核心技能宝石有额外三维要求，传 extra_attr_reqs。只买指定部位时传 buy_slots。采购面板单独展示结果，聊天只简述策略或报错，不重复清单或链接。\n"
             )
             return base + addon
 

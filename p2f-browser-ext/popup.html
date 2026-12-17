@@ -213,6 +213,18 @@
     <span class="bchip" data-val="10D">10D</span>
   </div>
 
+  <label style="color:#d4a64a;font-size:12px">采购方向
+    <select id="purchase-goal" style="background:#1b1e23;color:#ddd;border:1px solid #665842;padding:4px 8px;border-radius:5px">
+      <option value="">跟随 P2F</option><option value="auto">专家建议</option>
+      <option value="balanced">均衡</option><option value="offense">输出优先</option><option value="defense">生存优先</option><option value="cost">最低成本</option><option value="value">性价比</option>
+    </select>
+  </label>
+  <details id="scope-box" style="margin:10px 0;font-size:12px;color:#d4a64a">
+    <summary id="scope-title" style="cursor:pointer">采购范围 · 跟随 P2F</summary>
+    <div id="scope-slots" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px 3px;color:#ddd;margin:10px 0;accent-color:#d4a64a"></div>
+    <div style="display:flex;gap:8px"><span class="bchip" id="scope-all">按构筑全部</span><span class="bchip" id="scope-follow">跟随 P2F</span></div>
+    <p style="color:#aaa">勾选允许采购的部位，按机制和预算择优购买，可保留现穿或空位。填写预算后生效。</p>
+  </details>
   <div class="opts" style="flex-wrap:wrap;row-gap:6px">
     <label><input type="checkbox" id="opt-newchat" checked /> 自动新建对话</label>
     <label><input type="checkbox" id="opt-autosend" checked /> 自动发送分析</label>
