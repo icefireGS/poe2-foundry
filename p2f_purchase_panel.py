@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import p2f_purchase_evidence as evidence
 import json
 import re
 import sys
@@ -222,6 +223,11 @@ def add_option(s, b, o, idx, keep=False):
 def refill_query(s, b):
     """For rares, use the missing contribution as a search filter, never as a synthetic mod."""
     query = b["query"]
+    raw = (query or {}).get("query") or {}
+    if raw and not raw.get("stats") and evidence.random_unique(b["entry"].get("name"), raw.get("name")):
+        ids = evidence.target_stats(b["entry"], sl._load_cn_stats_map(), sl._norm_stat)
+        if ids:
+            return dict(query, query=dict(raw, stats=[{"type": "and", "filters": [{"id": ids[0]}]}]))
     if str(b["entry"].get("rarity", "")).lower() == "unique" or b["slot"] not in SLOTS:
         return query
     stats = dict(s["base"])
@@ -415,8 +421,6 @@ def simulate(s, plan, alternatives=()):
     """Remove target gear before applying actual translated stats, including fixed gear."""
     if not s.get("xml"):
         return {}
-    import p2f_pob_calc as pc
-
     try:
         root = ET.fromstring(s["xml"])
         quests.apply(root, s.get("questFlags"))
@@ -439,7 +443,7 @@ def simulate(s, plan, alternatives=()):
         before, after = list(s.get("resCorrection", [])), list(s.get("resCorrection", []))
         if any(jewel_slot(b["slot"]) for b in s["bundles"]):
             # Never simulate an unfilled hole with the target build's jewel.
-            if (s.get("tree_context") or {}).get("jewels") and not s.get("_augments"):
+            if (s.get("tree_context") or {}).get("jewels") and not (s["tree_context"].get("seed") or s.get("_augments")):
                 return {}
             for socket in root.findall("Tree/Spec/Sockets/Socket"):
                 socket.set("itemId", "0")
@@ -470,7 +474,7 @@ def simulate(s, plan, alternatives=()):
                 after.append(f"+{5 * plan['points'][k]} to {name}")
         if (
             alternatives
-            or (s.get("floors") and (s.get("tree_context") or {}).get("seed"))
+            or (s.get("tree_context") or {}).get("seed")
             or plan.get("finishes")
             or s.get("_augments")
             or any(g.get("augment") for g in plan["runes"])
@@ -486,14 +490,14 @@ def simulate(s, plan, alternatives=()):
                 )
 
             baseline = native({"ids": [""] * len(s["bundles"]), "runes": []})
-            result = pc.batch_what_if_pob_xml(
+            result = evidence.batch(
                 baseline,
                 [{"id": "before", "xml": baseline}, {"id": "after", "xml": native(plan)}]
                 + [{"id": f"alt{i}", "xml": native(alt)} for i, alt in enumerate(alternatives)],
                 timeout_sec=35,
             )
         else:
-            result = pc.batch_what_if_pob_xml(
+            result = evidence.batch(
                 ET.tostring(root, encoding="unicode"),
                 [
                     {"id": "before", "custom_mods": "\n".join(before)},
@@ -517,7 +521,7 @@ def simulate(s, plan, alternatives=()):
             }
             for key in ("before", "after", *(f"alt{i}" for i in range(len(alternatives))))
         }
-    except (OSError, ValueError, KeyError, AttributeError, ET.ParseError):
+    except (OSError, RuntimeError, ValueError, KeyError, AttributeError, ET.ParseError):
         return {}
 
 
@@ -675,6 +679,58 @@ def upgrade_priorities(s):
             option["quality"] = max(0, option["quality"] + ratio * delta)
 
 
+def rate_random_uniques(s):
+    """Measure actual rolls against the same worn item, including old cached listings."""
+    candidates = []
+    for i, b in enumerate(s["bundles"]):
+        if b["lock"] is not None:
+            continue
+        for key, o in b["options"].items():
+            if not key or key in s["excluded"] or key in s["paid"]:
+                continue
+            if not evidence.random_unique(o.get("live_item_name"), o.get("name"),
+                                          b["entry"].get("name") if not o.get("is_transitional") else ""):
+                continue
+            keep = b["options"][""]
+            o["random_verified"] = False
+            o.pop("pre_pob_quality", None)
+            for field in ("quality", "offense_score", "defense_score", "pob_net_dps_pct", "pob_net_ehp_pct"):
+                o[field] = 0
+            o["summary"] = "随机暗金 · 缺少可比收益"
+            if not (s.get("tree_context") or {}).get("seed") or not s.get("xml") or not translated(o):
+                continue
+            ids = [slot["lock"] or "" for slot in s["bundles"]]
+            ids[i] = key
+            candidates.append((o, keep, dict(ids=ids, runes=[], points=dict.fromkeys(ATTR, 0)), i))
+    if not candidates:
+        return
+    # Reserve room for target affixes even when a refill also returned cheaper unrelated rolls.
+    def priority(row):
+        o, _, _, index = row
+        desired = {evidence.identity(line) for line in s["bundles"][index]["entry"].get("mods") or []}
+        actual = {evidence.identity(line) for line in translated(o) + list(o.get("mods") or [])}
+        return -len(desired & actual), o["price_ex"]
+
+    candidates.sort(key=priority)
+    candidates = candidates[:12]
+    control = dict(candidates[0][2], ids=[b["lock"] or "" for b in s["bundles"]])
+    rows = simulate(s, control, [v for _, _, v, _ in candidates])
+    ref = rows.get("after", {})
+    for i, (o, keep, _, _) in enumerate(candidates):
+        row = rows.get(f"alt{i}", {})
+        gain = evidence.gain(ref, row)
+        if gain is None:
+            continue
+        d, e = gain
+        o.update(pob_net_dps_pct=d, pob_net_ehp_pct=e,
+                 summary=f"随机暗金 · 保守 DPS {d:+.2f}% / EHP {e:+.2f}%")
+        net = evidence.net(d, e, units(o["price_ex"]), s)
+        if net > 0:
+            o.update(random_verified=True, quality=keep["quality"] + min(70, 5 * net),
+                     offense_score=max(0, keep.get("offense_score", 0) + 4*d),
+                     defense_score=max(0, keep.get("defense_score", 0) + 4*e))
+
+
 def replan(s, failed=None, retry=False):
     if retry:
         upgrade_priorities(s)
@@ -712,6 +768,7 @@ def replan(s, failed=None, retry=False):
         if retry or s.get("searchedFloors") != s["floors"] or (failed is not None and not solve(s)):
             expand_market(s)
             s["searchedFloors"] = dict(s["floors"])
+    rate_random_uniques(s)
     local = dict(s)
     if (s.get("tree_context") or {}).get("seed") and not s.get("jewels_only"):
         control = solve(s) or {"ids": [""] * len(s["bundles"]), "runes": []}
@@ -764,20 +821,29 @@ def verified_plan(s, p):
     seed = (s.get("tree_context") or {}).get("seed")
     compare_jewels = any(b["options"][""].get("worn_jewel") and b["lock"] is None for b in s["bundles"])
     if seed and s.get("xml") and not (p["changes"] or p["extra"] or p["deferred"]):
-        if compare_jewels and s.get("goal") in ("balanced", "offense", "defense"):
-            # Reserve one PoB comparison for keeping existing jewels, with the same other gear.
-            fixed = [dict(b, lock="" if b["options"][""].get("worn_jewel")
-                          and b["lock"] is None and not b["required"] else key)
-                     for b, key in zip(s["bundles"], p["ids"])]
-            if [b["lock"] for b in fixed] != p["ids"]:
-                keep = solve(dict(s, bundles=fixed))
-                if keep:
-                    add_bonus(s, keep)
-                    if p.get("anoint"):
-                        keep["anoint"] = p["anoint"]
-                        keep["total"] += p["anoint"]["cost"]
-                    if s["budget"] is None or keep["total"] <= s["budget"]:
-                        plans.append(keep)
+        if s.get("goal") in ("balanced", "offense", "defense"):
+            optional = [i for i, (b, key) in enumerate(zip(s["bundles"], p["ids"]))
+                        if key and b["lock"] is None and not b["required"]
+                        and b["slot"] not in ws.SWAPS and not b["entry"].get("swap_role")
+                        and (not b.get("core") or jewel_slot(b["slot"]) or b["options"][""].get("name") != "空位")
+                        and not (b["slot"] == "项链" and p.get("anoint")
+                                 and not oils.eligible(b["options"][""]))]
+            # Re-solve socket/attribute constraints, keeping all other item IDs fixed.
+            for drop in [[i] for i in optional] + ([optional] if len(optional) > 1 else []):
+                fixed = [dict(b, lock="" if i in drop else key)
+                         for i, (b, key) in enumerate(zip(s["bundles"], p["ids"]))]
+                reduced = dict(s, bundles=fixed)
+                if p.get("anoint") and s["budget"] is not None:
+                    reduced["budget"] -= p["anoint"]["cost"]
+                keep = solve(reduced)
+                if not keep or keep["deferred"] or keep["removed_rune_lines"] or keep["res_gaps"]:
+                    continue
+                add_bonus(reduced, keep)
+                if p.get("anoint"):
+                    keep["anoint"] = p["anoint"]
+                    keep["total"] += p["anoint"]["cost"]
+                if s["budget"] is None or keep["total"] <= s["budget"]:
+                    plans.append(keep)
         for _ in range(4 - len(plans)):
             alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
             if not alt or alt["deferred"]:
@@ -805,7 +871,7 @@ def verified_plan(s, p):
     if len(verified) < len(plans):
         s["notice"] += f"PoB 已排除 {len(plans) - len(verified)} 套未达标组合。"
     plan = verified[0]
-    if primary or compare_jewels:
+    if primary or compare_jewels or len(plans) > 1:
         if primary and not batch:
             s["notice"] += "武器尚无可用 PoB 复算，面板 DPS 不代表技能输出。"
         elif batch and s.get("goal") in ("balanced", "offense", "defense"):
@@ -815,7 +881,20 @@ def verified_plan(s, p):
             if s.get("preferences"):
                 for v in verified:
                     v["preference_hits"] = sum(min(r["matched"], r["count"]) for r in prefs.progress(s, v))
-            plan = weapons.pob_choice(verified, s["goal"])
+            plan = weapons.pob_choice(verified, s["goal"], budget=s.get("budget"))
+    if p.get("oil_note") and not plan.get("oil_note"):
+        plan["oil_note"] = p["oil_note"]
+    if plan.get("pob") and seed:
+        plan["pob"]["steady"] = True
+        plan["pob"]["margins"] = []
+        for v in verified:
+            diff = [i for i, (x, y) in enumerate(zip(plan["ids"], v["ids"])) if x != y]
+            if len(diff) != 1 or v["ids"][diff[0]] or bool(v.get("anoint")) != bool(plan.get("anoint")):
+                continue
+            gain = evidence.gain(v["pob"].get("after", {}), plan["pob"]["after"])
+            if gain:
+                plan["pob"]["margins"].append(dict(slot=s["bundles"][diff[0]]["slot"],
+                    dps=round(gain[0], 2), ehp=round(gain[1], 2), cost=plan["total"]-v["total"]))
     if any(row["source"] == "估算" for row in plan["checks"]):
         s["notice"] += "部分门槛缺少 PoB 核验，仅按装备差值估算，请在购买前确认。"
         plan["unverified"] = True
@@ -841,12 +920,14 @@ def _plan_order(s, failed, retry):
         retried.add(failed)
     if retried:
         refill(s, sorted(i for i in retried if s["bundles"][i]["lock"] is None))
+        rate_random_uniques(s)
         p = solve(s)
     if not p:
         eligible = [i for i, b in enumerate(s["bundles"]) if b["lock"] is None]
         remaining = [i for i in eligible if i not in retried]
         if remaining:
             refill(s, remaining)
+            rate_random_uniques(s)
             p = solve(s)
     if not p:
         # An explicitly requested slot without any offer cannot be fixed by selling other gear.
@@ -894,7 +975,7 @@ def _plan_order(s, failed, retry):
     except (ValueError, OSError, KeyError, TypeError, RuntimeError, ET.ParseError) as exc:
         print(f"[采购] 涂油比较跳过 {exc}", flush=True)
         p["oil_note"] = "涂油计算未完成，未追加材料费用。"
-    if s.get("floors") or any(b["entry"].get("weapon") or b["options"][""].get("worn_jewel") for b in s["bundles"]):
+    if s.get("floors") or ((s.get("tree_context") or {}).get("seed") and s.get("xml")) or any(b["entry"].get("weapon") or b["options"][""].get("worn_jewel") for b in s["bundles"]):
         p = verified_plan(s, p)
         if p is None:
             return
@@ -920,10 +1001,43 @@ def _plan_order(s, failed, retry):
             ):
                 p = alt
                 p["goal_notice"] = "优先方案会降低受保护指标，已改用通过 PoB 对比的均衡方案。"
+    uncertain = [b["slot"] for b, key in zip(s["bundles"], p["ids"])
+                 if key and b["lock"] is None and b["options"][key].get("random_verified") is False]
+    if uncertain:
+        p["unverified"] = True
+        s["notice"] += "、".join(uncertain) + "的随机暗金未验证出足够收益，请核对指定需求后再确认。"
+    if (p.get("pob") and (s.get("tree_context") or {}).get("seed")
+            and evidence.steady(s["xml"]) != s["xml"]):
+        conditional_preview(s, p)
     if p["changes"] or p["extra"] or p["removed_rune_lines"] or p.get("goal_risk") or p.get("unverified"):
         s["proposal"] = p
     else:
         accept_plan(s, p)
+
+
+def conditional_preview(s, plan):
+    """Show imported conditions after selection, never as evidence for purchasing."""
+    import p2f_tree_optimizer as tree
+    import p2f_pob_calc as pc
+
+    seed = s["tree_context"]["seed"]
+    try:
+        xml = tree.variant(tree.locked_xml(dict(s, current=plan)),
+                           set(map(str, seed["node_ids"])), set(), seed.get("attr_choices") or {})
+        scenarios = [dict(id="imported", xml=xml)]
+        root = ET.fromstring(evidence.steady(xml))
+        for node in root.iter("Input"):
+            if node.get("name") == "multiplierRage":
+                node.set("number", "1")
+                scenarios.append(dict(id="oneRage", xml=ET.tostring(root, encoding="unicode")))
+                break
+        result = pc.batch_what_if_pob_xml(xml, scenarios, timeout_sec=12)
+        if result.get("ok"):
+            for k, row in result["batch"].items():
+                if evidence.gain(plan["pob"]["after"], row) is not None:
+                    plan["pob"][k] = row["dps_after"]
+    except (OSError, ValueError, RuntimeError, KeyError, ET.ParseError):
+        return
 
 
 def fully_paid(s):

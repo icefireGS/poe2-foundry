@@ -114,6 +114,9 @@ def solve(s, rescue=False, allow_shortfall=False):
                 continue
             matched = [j for j, row in enumerate(preferences)
                        if prefs.applies(row, b["slot"]) and prefs.matches(row, o)]
+            if (key and key != old and o.get("random_verified") is False and not matched
+                    and not s.get("floors") and not b["required"]):
+                continue
             if role and key and key != old and not roles.eligible(role, o):
                 continue
             # Spare weapons have no demonstrated contribution to active-set DPS.

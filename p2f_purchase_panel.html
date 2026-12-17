@@ -238,7 +238,12 @@
          (s.augmentInfo?'<div>材料报价 '+esc(s.augmentInfo.time||'时间未知')+' · PoB 试算 '+esc(s.augmentInfo.tested)+' 种效果</div>':'')+
          (s.placements||[]).map(x=>'<div>'+esc(x.slot)+' · '+esc(x.action)+' · '+esc(x.old?x.old+' → '+x.name:x.name)+(x.effect?'　'+esc(x.effect):'')+'</div>').join('')+
          '<div>新增 +5 小点　力 '+s.points.str+' / 敏 '+s.points.dex+' / 智 '+s.points.int+'</div>');
-        html+=details('PoB 估算',s.pob.after?'DPS　'+val(s.pob.before.dps_after)+' → '+val(s.pob.after.dps_after)+'<br>EHP　'+val(s.pob.before.ehp_after)+' → '+val(s.pob.after.ehp_after)+(s.pob.after.resTotal?.some(v=>v!=null)?'<br>PoB 生效 / 总抗（%）<br>'+resistanceRow(s.pob.after):'')+'<br>按第 1 武器组可转换词缀模拟，特殊机制和武器局部属性可能有偏差。':'未取得可用的 PoB 模拟结果。');
+        const pct=n=>(n>0?'+':'')+Number(n).toFixed(2)+'%';
+        const preview=s.pob.steady?'<br>采购按保守条件比较，未计入预设满怒、满球和近期触发。'
+          +(s.pob.oneRage!=null?'<br>1 点怒火 DPS　'+val(s.pob.oneRage):'')
+          +(s.pob.imported!=null?'<br>导入条件 DPS　'+val(s.pob.imported)+'（仅参考）':'')
+          +(s.pob.margins||[]).map(m=>'<br>'+esc(m.slot)+' 对比保留原件　DPS '+pct(m.dps)+' · EHP '+pct(m.ehp)+' · 差价 '+money(m.cost)).join(''):'';
+        html+=details('PoB 估算',s.pob.after?'DPS　'+val(s.pob.before.dps_after)+' → '+val(s.pob.after.dps_after)+'<br>EHP　'+val(s.pob.before.ehp_after)+' → '+val(s.pob.after.ehp_after)+(s.pob.after.resTotal?.some(v=>v!=null)?'<br>PoB 生效 / 总抗（%）<br>'+resistanceRow(s.pob.after):'')+preview+'<br>按第 1 武器组可转换词缀模拟，特殊机制和武器局部属性可能有偏差。':'未取得可用的 PoB 模拟结果。');
      }
      if(s.finishes?.length)html+=details('确定性加工 · 已计入总价',s.finishes.map(f=>'<b>'+esc(f.slot+' · '+f.item)+'</b><br>'+esc(f.material+' × '+f.count+' · '+(f.gain?'生命上限 +'+f.gain:'品质提升至 20%'))+' · '+money(f.cost)+'<br><small>'+esc('单件试算 DPS +'+f.dps+'% · EHP +'+f.ehp+'% · P2V 报价 '+f.board)+'</small>').join('<br>'));
      if(s.anoint){

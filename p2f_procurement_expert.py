@@ -10,6 +10,7 @@ P2F 第 5 位专职专家：🛒 采购与预算优化专家 + 帕累托实盘�
 - 零侵入挂载为 P2F 第 5 专家（`procurement`）并接入路由与防吞链保障。
 """
 from __future__ import annotations
+import p2f_purchase_evidence as evidence
 import p2f_weapon_sets as ws
 import p2f_purchase_goals as goals
 import p2f_weapon_market as weapons
@@ -1183,7 +1184,10 @@ def _score_live_listing(
     p2v_market_score = 0.0
     highlights: list[str] = []
 
-    if rarity_want == "unique":
+    random_roll = rarity_want == "unique" and evidence.random_unique(entry.get("name"), item.get("name"))
+    if random_roll:
+        highlights.append("随机暗金·按实际词缀评估")
+    if rarity_want == "unique" and not random_roll:
         avg_roll = (sum(roll_pcts) / len(roll_pcts) * 100.0) if roll_pcts else 50.0
         quality = 35.0 + avg_roll * 0.48
         if sk_lv >= 18:
@@ -1212,8 +1216,6 @@ def _score_live_listing(
             highlights.append(f"击中回{int(round(life_on_hit_val))}命")
         if life_on_kill_val > 0:
             highlights.append(f"击杀回{int(round(life_on_kill_val))}命")
-        if any(k in f"{entry.get('name', '')} {item.get('name', '')}".lower() for k in ("泉井之心", "heart of the well", "妄想症", "megalomaniac", "帝王的霸权")):
-            highlights.append("⚠️随机词缀暗金(买前核对词条)")
         if corrupted and socketed_names:
             highlights.append(f"已腐化·已插:{'/'.join(socketed_names[:2])}")
         elif corrupted:
@@ -1226,7 +1228,7 @@ def _score_live_listing(
         # 彻底解耦：
         # 1) P2F 买货排序 100% 由「权重拆解蓝图」计算的 BD 实战分决定（不再混入市场热门分，避免花冤枉钱买非本BD热门词缀！）
         # 2) P2V 市场分仅独立用于标注「🏷️市价捡漏」与「买成品 vs 自做」参考！
-        scorer = _get_p2v_scorer()
+        scorer = None if random_roll else _get_p2v_scorer()
         if scorer is not None:
             try:
                 fake_item = {
@@ -1520,7 +1522,8 @@ def _fetch_and_pareto_prune(
         result["rounds"] = step + 1
         if step:
             result["price_source"] += f"·按权重放宽{step}次"
-        if (step == 2 or weapon_scan or str(entry.get("rarity") or "rare").lower() != "rare"
+        random_roll = evidence.random_unique(entry.get("name"), current.get("query", {}).get("name"))
+        if (step == 2 or weapon_scan or (str(entry.get("rarity") or "rare").lower() != "rare" and not random_roll)
                 or result.get("total") is None or "预估" in result["price_source"]):
             break
         if any(o.get("listing_id") not in unavailable and (not enforce_wearable_now or o.get("wearable_lvl_ok", True))
@@ -1530,7 +1533,16 @@ def _fetch_and_pareto_prune(
             break
         if retry_budget is not None and retry_budget["remaining"] <= 0:
             break
-        relaxed = _relax_rare_payload_once(current, offense_profile, step=step + 1)
+        if random_roll:
+            group = current["query"].get("stats") or []
+            if step or len(group) != 1 or group[0].get("type") != "and" or len(group[0]["filters"]) != 1:
+                break
+            # Broaden only the generated target filter, never a user constraint.
+            if group[0]["filters"] != [{"id": k} for k in evidence.target_stats(entry, sl._load_cn_stats_map(), sl._norm_stat)[:1]]:
+                break
+            relaxed = dict(current, query={k: v for k, v in current["query"].items() if k != "stats"})
+        else:
+            relaxed = _relax_rare_payload_once(current, offense_profile, step=step + 1)
         if not relaxed or relaxed == current:
             break
         if retry_budget is not None:
@@ -2216,7 +2228,6 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
     if not xml_p.exists() or not slot_bundles:
         return {"ok": False}
     try:
-        import p2f_pob_calc as _pc
         xml_text = xml_p.read_text(encoding="utf-8", errors="replace")
         scenarios: list[dict[str, str]] = []
         # 限制单批最多 50 个场景（单次 Lua VM 内仅需 ~5~7 秒），确保全部 10 部位+珠宝的所有帕累托档位都进 PoB2 实算
@@ -2232,7 +2243,7 @@ def _apply_pob2_batch_eval_to_bundles(slot_bundles: list[dict[str, Any]]) -> dic
                     scenarios.append({"id": f"b{i}_o{j}", "custom_mods": "\n".join(pob_lines)})
         if not scenarios:
             return {"ok": False}
-        res = _pc.batch_what_if_pob_xml(xml_text, scenarios, timeout_sec=45)
+        res = evidence.batch(xml_text, scenarios, timeout_sec=45)
         if not res.get("ok"):
             return {"ok": False, "error": res.get("error")}
         batch = res.get("batch") or {}
@@ -2439,7 +2450,6 @@ def _evaluate_full_plan_with_pob2(
     if not xml_p.exists() or not slot_bundles:
         return {"ok": False}
     try:
-        import p2f_pob_calc as _pc
         xml_text = xml_p.read_text(encoding="utf-8", errors="replace")
         worn_lines: list[str] = []
         bought_lines: list[str] = []
@@ -2463,7 +2473,7 @@ def _evaluate_full_plan_with_pob2(
         scenarios = [{"id": "bought_all", "custom_mods": "\n".join(bought_lines)}]
         if worn_lines:
             scenarios.append({"id": "worn_all", "custom_mods": "\n".join(worn_lines)})
-        res = _pc.batch_what_if_pob_xml(xml_text, scenarios, timeout_sec=35)
+        res = evidence.batch(xml_text, scenarios, timeout_sec=35)
         if not res.get("ok"):
             return {"ok": False}
         batch = res.get("batch") or {}
@@ -3774,6 +3784,7 @@ def run_optimize_budget_purchase(
         # 检查是否身上已经穿了同名暗金
         already_owned = bool(
             worn and str(entry.get("rarity") or "").lower() == "unique"
+            and not evidence.random_unique(resolved_name, entry.get("name"))
             and resolved_name and resolved_name in str(worn.get("name") or "")
         )
 

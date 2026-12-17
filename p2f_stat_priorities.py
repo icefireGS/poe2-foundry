@@ -1,4 +1,5 @@
 """Measure marginal gains on one target skill, then search legal affixes by slot."""
+import p2f_purchase_evidence as evidence
 import math
 import re
 from functools import lru_cache
@@ -33,10 +34,9 @@ PROBES = {
 
 @lru_cache(maxsize=2)
 def _run_batch(xml):
-    import p2f_pob_calc as pc
 
     scenarios = [dict(id="control")] + [dict(id=k, custom_mods=line) for k, line in PROBES.items()]
-    result = pc.batch_what_if_pob_xml(xml, scenarios, timeout_sec=20)
+    result = evidence.batch(xml, scenarios, timeout_sec=20)
     if not result.get("ok"):
         raise RuntimeError("PoB 未完成词条试算")
     return result

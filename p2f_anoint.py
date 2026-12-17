@@ -1,5 +1,6 @@
 """Compare complete purchases with and without a priced amulet instillation."""
 
+import p2f_purchase_evidence as evidence
 import json
 import math
 import re
@@ -172,7 +173,6 @@ def shortlist(s, seed, cash):
 def compete(s, base, add_bonus):
     """Reserve a few different oil budgets, re-solve gear, compare full kits in one Lua batch."""
     import p2f_tree_optimizer as tree
-    import p2f_pob_calc as pc
 
     seed = s.get("tree_context", {}).get("seed") or {}
     index = next((i for i, b in enumerate(s["bundles"]) if b["slot"] == "项链"), None)
@@ -181,7 +181,7 @@ def compete(s, base, add_bonus):
     opts = s["bundles"][index]["options"]
     permitted = {k for k, o in opts.items() if eligible(o)}
     lock = s["bundles"][index]["lock"]
-    if s.get("goal") in ("cost","value") or not s.get("allow_anoint", True) or s.get("jewels_only"):
+    if s.get("goal") in ("cost","value") or not s.get("allow_anoint", True):
         return base
     if base.get("changes") or base.get("extra") or base.get("res_gaps") or base.get("deferred"):
         return base
@@ -239,7 +239,7 @@ def compete(s, base, add_bonus):
     if not candidates:
         base["oil_note"] = "在穿戴、已购和预算约束下未选用涂油。"
         return base
-    result = pc.batch_what_if_pob_xml(main, scenarios, timeout_sec=24)
+    result = evidence.batch(main, scenarios, timeout_sec=24)
     batch = result.get("batch") or {}
     ref = batch.get("base") or {}
     fields = ("dps_after", "ehp_after")

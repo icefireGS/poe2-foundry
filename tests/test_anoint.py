@@ -93,10 +93,13 @@ class AnointTests(unittest.TestCase):
         sheet = bd.purchase(None, dict(self.state, current=winner, xml=""))
         self.assertEqual(sheet["gear"][0]["anoint"]["name"], "火焰守护者")
 
+    def test_jewels_only_can_anoint_locked_worn_amulet(self):
+        self.state["jewels_only"] = True
+        self.assertEqual(self.run_compare(110)["anoint"]["name"], "火焰守护者")
+
     def test_opt_out_and_paid_locks(self):
         with patch.object(oils, "solve") as solve:
-            for state in [dict(self.state, allow_anoint=False), dict(self.state, jewels_only=True)]:
-                self.assertIs(oils.compete(state, self.plan, None), self.plan)
+            self.assertIs(oils.compete(dict(self.state, allow_anoint=False), self.plan, None), self.plan)
             self.amulet["corrupted"] = True
             self.assertIs(oils.compete(self.state, self.plan, None), self.plan)
             solve.assert_not_called()

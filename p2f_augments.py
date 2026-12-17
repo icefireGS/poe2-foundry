@@ -2,6 +2,7 @@
 Read slot effects and limits from the installed engine, never from display labels.
 """
 
+import p2f_purchase_evidence as evidence
 import json
 import math
 import re
@@ -232,7 +233,6 @@ def attach(xml, slot, lines):
 
 
 def prepare(s, plan):
-    import p2f_pob_calc as pc
     import p2f_procurement_expert as pe
     import p2f_tree_optimizer as tree
 
@@ -325,7 +325,7 @@ def prepare(s, plan):
                     bucket.append((slot, g))
     measured = 0
     if tests:
-        batch = pc.batch_what_if_pob_xml(xml, trials, timeout_sec=24).get("batch") or {}
+        batch = evidence.batch(xml, trials, timeout_sec=24).get("batch") or {}
         base = batch.get("base") or {}
         for key, options in tests.values():
             row = batch.get(key) or {}

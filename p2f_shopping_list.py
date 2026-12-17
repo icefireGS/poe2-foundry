@@ -8,6 +8,7 @@ P2F 零侵入扩展插件：目标 Build 市集购物清单 + 预估造价 + 一
 - 自动对比用户已绑定的国服角色（my_cn_character.json）：标注「✅ 已拥有/达标」与「🔴 急需采购」，分别给出全套造价与还需追加预算
 """
 from __future__ import annotations
+import p2f_purchase_evidence as evidence
 import p2f_weapon_sets as ws
 import p2f_purchase_goals as goals
 import p2f_global_needs as needs
@@ -655,7 +656,13 @@ def _build_trade2_query(
             query["name"] = official_nm
         else:
             query["term"] = official_nm
-        return {"query": query, "sort": {"price": "asc"}}, disp, [f"暗金直搜: {official_nm}"]
+        labels = [f"暗金直搜: {official_nm}"]
+        if evidence.random_unique(name, official_nm):
+            ids = evidence.target_stats(entry, smap, _norm_stat)
+            if ids:
+                query["stats"] = [{"type": "and", "filters": [{"id": ids[0]}]}]
+                labels.append("随机词缀优先 " + ids[0])
+        return {"query": query, "sort": {"price": "asc"}}, disp, labels
 
     if rarity in ("gem", "currency"):
         hit = items_idx.get(name.lower())

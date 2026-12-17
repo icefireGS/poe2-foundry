@@ -1,5 +1,6 @@
 """Closed list of deterministic finishing operations. No EV or default prices."""
 
+import p2f_purchase_evidence as evidence
 import json
 import math
 import re
@@ -81,7 +82,6 @@ def recipe(slot, o, board):
 
 def prepare(s, control):
     """Compare each finish against the same unmodified item, bounded round-robin."""
-    import p2f_pob_calc as pc
     import p2f_tree_optimizer as tree
 
     seed = s["tree_context"]["seed"]
@@ -129,7 +129,7 @@ def prepare(s, control):
                 trials.append(dict(id=str(len(trials)), xml=xml))
     if not pairs:
         return []
-    batch = pc.batch_what_if_pob_xml(trials[0]["xml"], trials, timeout_sec=24).get("batch") or {}
+    batch = evidence.batch(trials[0]["xml"], trials, timeout_sec=24).get("batch") or {}
     weight = {"offense": 0.8, "defense": 0.2}.get(s.get("goal"), 0.5)
     out = []
     for i, op in enumerate(pairs):

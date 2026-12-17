@@ -157,7 +157,7 @@ def eligible(o, spec):
     )
 
 
-def pob_choice(plans, goal):
+def pob_choice(plans, goal, budget=None):
     before = plans[0]["pob"].get("before") or {}
     skill = before.get("main_skill")
     if not skill or not before.get("dps_after") or not before.get("ehp_after"):
@@ -171,7 +171,11 @@ def pob_choice(plans, goal):
         e = after["ehp_after"] / before["ehp_after"]
         if goal == "offense" and e < 1 or goal == "defense" and d < 1:
             continue
-        value = {"offense": d, "defense": e, "balanced": d * e}[goal]
+        if budget:
+            from p2f_purchase_evidence import net
+            value = 1 + net(100*(d-1), 100*(e-1), p["total"], {"goal": goal, "budget": budget}) / 100
+        else:
+            value = {"offense": d, "defense": e, "balanced": d * e}[goal]
         # A requested item counts as a small preference, never bypassing the protection checks.
         value *= 1 + 0.02 * p.get("preference_hits", 0)
         ranked.append((value, p.get("utility_score", 0), -p["total"], p))
