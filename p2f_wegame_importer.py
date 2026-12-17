@@ -217,14 +217,94 @@ def _extract_mod_list(raw_mods: Any, prefix: str = "") -> list[str]:
     return out
 
 
+def passive_jewels(raw):
+    """Combine occupancy from GetTalentTree with details from GetJewels by socket ID."""
+    occupied = (raw.get("passives") or {}).get("jewel_data") or {}
+    entries = (raw.get("jewels") or {}).get("jewel_data") or []
+    if isinstance(entries, str):
+        try:
+            entries = json.loads(entries)
+        except ValueError:
+            entries = []
+    rows = {}
+    if isinstance(occupied, dict):
+        for index, info in occupied.items():
+            if str(index).isdigit() and isinstance(info, dict) and info.get("type"):
+                socket = f"PassiveJewel_{index}"
+                rows[socket] = dict(socket_id=socket, name="已镶嵌 · 详情未返回", mods=[], incomplete=True)
+    for i, entry in enumerate(entries if isinstance(entries, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        gem = entry.get("jewel", entry)
+        if not isinstance(gem, dict):
+            continue
+        name = strip_poe_markup(gem.get("display_name") or gem.get("name") or gem.get("typeLine") or "")
+        if not name:
+            continue
+        socket = str(entry.get("socket_id") or "")
+        mods = [strip_poe_markup(v) for m in gem.get("mod_descriptions") or [] if isinstance(m, dict)
+                for v in m.get("values") or [] if isinstance(v, str)]
+        if not mods:
+            mods = _extract_mod_list(gem.get("implicitMods")) + _extract_mod_list(gem.get("explicitMods"))
+        rows[socket or f"unknown_{i}"] = dict(socket_id=socket, name=name, mods=mods)
+    return list(rows.values())
+
+
+def _fetch_jewels(request, passives):
+    best, count = {}, -1
+    for attempt in range(2):
+        if attempt:
+            time.sleep(0.3)
+        try:
+            response = _post_wegame("GetJewels", request)
+        except (OSError, ValueError, TimeoutError):
+            continue
+        if not isinstance(response, dict):
+            continue
+        rows = passive_jewels({"passives": passives, "jewels": response})
+        complete = sum(not j.get("incomplete") for j in rows)
+        if complete == len(rows):
+            return response
+        if complete > count:
+            best, count = response, complete
+    return best
+
+
 def skill_level(value):
     value = str(value or "").strip()
     capped = re.fullmatch(r"(\d+)\s*[(（]最高等级[)）]", value)
     return capped[1] if capped else value
 
 
+def item_quality(props):
+    for line in props or []:
+        match = re.match(r"^(?:品质|质量|Quality|CatalystQuality)(?:\s*[(（][^）)]*[）)])?\s*[:：]\s*\+?(\d+)%?$", str(line).strip(), re.I)
+        if match:
+            return int(match[1])
+    return None
+
+
+def equipment_metadata(raw, props):
+    def flag(key):
+        return str(raw.get(key)).strip().lower() in ("1", "true")
+
+    quality = item_quality(props)
+    direct = re.fullmatch(r"\+?(\d+)%?", str(raw.get("quality")).strip())
+    if quality is None and direct:
+        quality = int(direct[1])
+        props.append(f"品质: +{quality}%")
+    return dict(
+        item_quality=quality,
+        corrupted=flag("corrupted"),
+        corruption_reported=raw.get("corrupted") is not None,
+        mirrored=flag("duplicated") or flag("mirrored"),
+        sanctified=flag("sanctified"),
+        enchant_mods=_extract_mod_list(raw.get("enchantMods")),
+    )
+
+
 def _format_item_props(props: Any) -> list[str]:
-    keep_kw = ("Quality", "催化剂", "Catalyst", "伤害", "暴击", "每秒攻击", "护甲", "闪避", "能量护盾", "格挡", "精魂", "品质")
+    keep_kw = ("Quality", "质量", "催化剂", "Catalyst", "伤害", "暴击", "每秒攻击", "护甲", "闪避", "能量护盾", "格挡", "精魂", "品质")
     out: list[str] = []
     if not isinstance(props, list):
         return out
@@ -272,11 +352,7 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
     equip_raw = (_post_wegame("GetEquipments", dreq).get("equipments") or [])
     skills_raw = (_post_wegame("GetSkills", dreq).get("skills") or [])
     talent_raw = (_post_wegame("GetTalentTree", dreq).get("talent_tree") or {})
-    jewels_raw = {}
-    try:
-        jewels_raw = _post_wegame("GetJewels", dreq)
-    except Exception:
-        pass
+    jewels_raw = _fetch_jewels(dreq, talent_raw)
 
     # 1. 角色概览与核心面板
     cls_raw = str(role.get("class_name") or "")
@@ -358,10 +434,8 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
             "raw_index": raw_index,
             # WeGame omits sockets on undrilled gear. A legacy cache omits this normalized field.
             "sockets": len(it["sockets"]) if isinstance(it.get("sockets"), list) else int(it.get("sockets") or 0),
-            "corrupted": bool(it.get("corrupted")),
-            "mirrored": bool(it.get("duplicated") or it.get("mirrored")),
+            **equipment_metadata(it, props),
             "socketed_items": sock_runes,
-            "sanctified": bool(it.get("sanctified")),
             "socket_kind": "jewel" if jewel else "augment",
             "rarity": rar,
             "name": display_name,
@@ -544,20 +618,10 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         if not any(k in a["name"].lower() for k in ("artefacts(", "weapon mastery:", "warband:"))
     )
 
-    # 珠宝补充（如有）
-    jewel_data_raw = jewels_raw.get("jewel_data") if isinstance(jewels_raw, dict) else None
-    jewel_list: list[str] = []
-    if isinstance(jewel_data_raw, str) and jewel_data_raw.strip().startswith("["):
-        try:
-            j_arr = json.loads(jewel_data_raw)
-            for j in j_arr:
-                if isinstance(j, dict):
-                    jnm = strip_poe_markup(j.get("name") or j.get("typeLine") or "")
-                    jmods = _extract_mod_list(j.get("explicitMods"))
-                    if jnm:
-                        jewel_list.append(f"{jnm}：{' ; '.join(jmods)}" if jmods else jnm)
-        except Exception:
-            pass
+    jewel_list = [
+        j["name"] + ("：" + " ; ".join(j["mods"]) if j["mods"] else "")
+        for j in passive_jewels({"passives": talent_raw, "jewels": jewels_raw})
+    ]
 
     if old_saved:
         _merge_missing_rings_from_cache(old_saved, overview, stats, equipped_list)
@@ -642,7 +706,10 @@ def format_wegame_character_markdown(parsed: dict[str, Any], *, target=False) ->
         for it in eq:
             rar = it.get("rarity", "")
             tag = "[暗金]" if rar.lower() == "unique" else f"[{rar}]"
-            props = it.get("props") or []
+            props = list(it.get("props") or [])
+            for key, label in (("corrupted", "已腐化"), ("mirrored", "已镜像"), ("sanctified", "已圣化")):
+                if it.get(key):
+                    props.append(label)
             mods = it.get("mods") or []
             p_str = (" [" + ", ".join(props) + "]") if props else ""
             m_str = " ; ".join(mods)

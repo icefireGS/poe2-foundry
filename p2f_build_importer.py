@@ -381,7 +381,7 @@ def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
     name = ""
     base_type = ""
     ilvl = ""
-    corrupted = False
+    corrupted = mirrored = sanctified = False
     selected_variants: set[str] = set()
     props: list[str] = []
     mods: list[str] = []
@@ -414,6 +414,12 @@ def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
                 selected_variants.add(v)
         elif ln.startswith("Implicits:"):
             in_mods = True
+        elif ln.startswith(("Quality:", "CatalystQuality:", "Catalyst:")):
+            props.append(ln)
+        elif ln == "Mirrored":
+            mirrored = True
+        elif ln == "Sanctified":
+            sanctified = True
         elif ln == "Corrupted":
             corrupted = True
         elif any(ln.startswith(p) for p in keep_prop_prefixes):
@@ -432,6 +438,8 @@ def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
             tag_prefix = ""
             if "{rune}" in ln.lower() or "{augment}" in ln.lower():
                 tag_prefix = "[符文]"
+            elif "{enchant}" in ln.lower():
+                tag_prefix = "[附魔]"
             elif "{fractured}" in ln.lower():
                 tag_prefix = "[分裂]"
             elif "{desecrated}" in ln.lower():
@@ -454,6 +462,7 @@ def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
         base_type = body_lines[0]
         mods = body_lines[1:] + mods
 
+    from p2f_wegame_importer import item_quality
     display = _translate_unique(db, name) if rar_u == "UNIQUE" else (f"{name} ({base_type})" if base_type and base_type != name else name)
     return {
         "rarity": rarity,
@@ -461,6 +470,9 @@ def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
         "base_type": base_type,
         "ilvl": ilvl,
         "corrupted": corrupted,
+        "mirrored": mirrored,
+        "sanctified": sanctified,
+        "item_quality": item_quality(props),
         "props": props,
         "mods": mods,
     }

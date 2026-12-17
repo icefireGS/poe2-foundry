@@ -56,14 +56,18 @@ def prices():
 def existing(item):
     mods = list(item.get("enchant_mods") or []) + list(item.get("mods") or [])
     for mod in mods:
+        if isinstance(mod, dict):
+            mod = mod.get("description") or ""
+        mod = re.sub(r"\[[^|\]]+\|([^\]]+)\]", r"\1", str(mod)).strip()
         text = re.sub(
-            r"^(?:\[附魔\]|\{enchant\})?\s*(?:Allocates\s+|配置|分配|获得天赋|涂油)\s*[:：]?\s*",
+            r"^(?:\[附魔\]|\{enchant\})?\s*(?:Allocates\s+|配置|分配|获得天赋|涂油|灌注)\s*[:：]?\s*",
             "",
             str(mod),
             flags=re.I,
         )
         if text == mod:
             continue
+        text = text.strip(" []「」『』“”")
         for row in catalogue():
             if text.strip().casefold() in (row["name"], row["english_name"].casefold()):
                 return dict(row, existing=True, cost=0)

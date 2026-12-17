@@ -140,13 +140,21 @@
     const drilled=changes.filter(r=>r.action==='打孔').length;
     const sockets=Array.isArray(x.sockets)?x.sockets.length:x.sockets;
     const count=sockets==null?'':((x.socket_kind==='jewel'?'宝石孔 ':'孔位 ')+sockets+(drilled?' → '+(Number(sockets)+drilled):''));
-    const meta=[x.ilvl?'物等 '+x.ilvl:'',count,x.corrupted?'已腐化':''].filter(Boolean);
+    const flags=[x.item_quality!=null?'品质 +'+x.item_quality+'%':'',x.corrupted?'已腐化':'',
+      x.mirrored?'已镜像':'',x.sanctified?'已圣化':''].filter(Boolean);
+    const meta=[x.ilvl?'物等 '+x.ilvl:'',count].filter(Boolean);
+    if(x.corrupted===false)meta.push(x.corruption_reported===false?'腐化状态未返回':'未腐化');
+    if(x.item_quality==null&&x.corruption_reported!=null)meta.push('品质未返回');
+    if(x.slot==='项链'&&!x.anoint&&x.corruption_reported!=null)
+      meta.push(arr(x.enchant_mods).length?'附魔未匹配到涂油天赋':'未返回涂油信息');
     const title=x.name||x.base_type||'未识别装备';
+    const slot=String(x.slot||'').replace(/^Weapon ([12]) Jewel Socket (\d+)$/,(_,hand,i)=>
+      (hand==='1'?'主手':'副手')+' · 珠宝孔 '+i);
     if(changes.length)meta.push('按方案镶嵌');
     if(existing.length&&changes.length)actions.unshift('原镶嵌 · '+existing.join(' / '));
     return `<details><summary>${icon(x,(x.slot||'装')[0])}<div class="bd-item ${String(x.rarity).toLowerCase()==='unique'?'unique':''}">
-      <small>${esc(x.slot)} ${chip(x.status)}</small><strong>${esc(title.split(' (')[0])}</strong>
-      ${x.finish?chip(x.finish.material+' × '+x.finish.count):''}${x.anoint?chip('涂油 · '+x.anoint.name):''}${runes.length?chip(runes.join(' · ')):''}</div></summary>
+      <small>${esc(slot)} ${chip(x.status)}</small><strong>${esc(title.split(' (')[0])}</strong>
+      ${flags.map(chip).join('')}${x.finish?chip(x.finish.material+' × '+x.finish.count):''}${x.anoint?chip((x.anoint.existing?'已有涂油 · ':'方案涂油 · ')+x.anoint.name):''}${runes.length?chip(runes.join(' · ')):''}</div></summary>
       <div class="bd-detail"><small>${esc([title,...meta].join(' · '))}</small>${list(x.props)}${list(x.mods)}
       ${oilDetails(x.anoint)}<small>${esc(x.oil_note)}</small>${list(actions)}${runes.length?`<em>镶嵌 · ${esc(runes.join(' / '))}</em>`:''}</div></details>`;
   }

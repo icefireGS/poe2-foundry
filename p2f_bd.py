@@ -73,7 +73,10 @@ def decorate(db, sheet):
                     if row.get(key):
                         icons[row[key]] = "/" + folder + "/" + Path(row["image_file"]).name
     from p2f_augments import jewel_only
+    from p2f_wegame_importer import item_quality
     for item in sheet["gear"]:
+        if item.get("item_quality") is None:
+            item["item_quality"] = item_quality(item.get("props"))
         if jewel_only(item):
             item["socket_kind"] = "jewel"
             item["runes"] = []
@@ -169,7 +172,8 @@ def purchase(db, s):
         if key and key in s.get("excluded", []):
             continue
         item = {
-            k: opt.get(k) for k in ("name", "rarity", "ilvl", "mods", "props", "socketed_items", "sockets", "socket_kind")
+            k: opt.get(k) for k in ("name", "rarity", "ilvl", "mods", "props", "socketed_items", "sockets", "socket_kind",
+                                 "item_quality", "corrupted", "mirrored", "sanctified", "corruption_reported", "enchant_mods")
         }
         item.update(
             slot=bundle["slot"],
@@ -262,8 +266,39 @@ def character_sheet(data, source, preferred=""):
     import p2f_worn_pob
     jewels=p2f_worn_pob.jewels(data)
     out["gear"]=list(out["gear"])+jewels
+    if any(j.get("incomplete") for j in jewels):
+        out["warning"] = "WeGame 已确认天赋孔占用，部分珠宝详情缺失。相关词缀未计入，请重新同步角色。"
     p2f_worn_pob.enrich(out,dict(data,worn_jewels=jewels),preferred)
     return out
+
+
+def complete_my_jewels(frame):
+    """Supplement a pinned incomplete view only from an otherwise identical local character."""
+    import p2f_wegame_importer as wg
+
+    raw = frame.get("raw") or {}
+    missing = {j["socket_id"] for j in wg.passive_jewels(raw) if j.get("incomplete")}
+    if not missing or not raw.get("equipment"):
+        return frame
+    latest = wg.load_saved_my_character(refresh=False)
+    other = characters.read(latest.get("character_snapshot")) if latest.get("ok") else None
+    if not other:
+        return frame
+    for k in ("name", "class", "league", "level"):
+        if frame["overview"].get(k) != other["overview"].get(k):
+            return frame
+    current = other["raw"]
+    if any(raw.get(k) != current.get(k) for k in ("passives", "equipment", "skills", "stats")):
+        return frame
+    rows = wg.passive_jewels(current)
+    if any(j.get("incomplete") for j in rows):
+        return frame
+    known = {j["socket_id"]: j for j in wg.passive_jewels(raw) if not j.get("incomplete")}
+    if {j["socket_id"] for j in rows} != set(known) | missing or any(
+        j["socket_id"] in known and known[j["socket_id"]] != j for j in rows
+    ):
+        return frame
+    return dict(frame, raw=dict(raw, jewels=current["jewels"]), jewel_supplement=True)
 
 
 def view(db, body):
@@ -311,7 +346,11 @@ def view(db, body):
         key = body.get("character")
         data = characters.read(key) if key else wg.load_saved_my_character(refresh=False)
         if data and data.get("ok"):
+            if key:
+                data = complete_my_jewels(data)
             out = character_sheet(data, "国服快照", body.get("preferred",""))
+            if data.get("jewel_supplement"):
+                out["notes"].append("原快照缺少部分珠宝详情，已从装备、技能、天赋和面板一致的本人快照补齐。")
     elif kind == "target":
         marker = body.get("marker")
         if marker and "<!--P2F-WeGame:" in marker:

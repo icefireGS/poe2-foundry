@@ -117,6 +117,23 @@ def carry_confirmations(previous, current):
 
 def upgrade_slots(frame):
     """Reinterpret legacy WeGame gaps without rewriting immutable snapshots."""
+    from p2f_wegame_importer import _format_item_props, equipment_metadata, item_quality
+
+    equipment = (frame.get("raw") or {}).get("equipment") or []
+    for item in frame.get("equipped_items") or []:
+        if not isinstance(item, dict) or "item_quality" in item:
+            continue
+        idx = item.get("raw_index")
+        props = item.get("props") or []
+        if isinstance(idx, int) and 0 < idx <= len(equipment) and isinstance(equipment[idx-1], dict):
+            raw = equipment[idx - 1]
+            if item_quality(props) is None:
+                props.extend(p for p in _format_item_props(raw.get("properties")) if item_quality([p]) is not None)
+            item.update(equipment_metadata(raw, props), props=props)
+        else:
+            item["item_quality"] = item_quality(props)
+            item["corruption_reported"] = bool(item.get("corrupted"))
+        frame.pop("markdown", None)
     for group in frame.get("skill_groups") or []:
         if "empty_slots" in group:
             missing = group.pop("empty_slots")

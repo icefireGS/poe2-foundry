@@ -35,40 +35,20 @@ def jewels(data):
     raw = data.get("raw") or {}
     if not raw and data.get("character_snapshot"):
         raw = (snapshots.read(data["character_snapshot"]) or {}).get("raw") or {}
-    arr = (raw.get("jewels") or {}).get("jewel_data") or []
-    if isinstance(arr, str):
-        try:
-            arr = json.loads(arr)
-        except ValueError:
-            arr = []
+    rows = wg.passive_jewels(raw)
     result = []
-    if isinstance(arr, list):
+    if rows:
         tree = pc.POB2_DIR / "TreeData/1_0/tree.lua"
         slots = {}
-        if arr and tree.exists():
+        if tree.exists():
             section = tree.read_text(encoding="utf8").partition("jewelSlots={")[2].partition("}")[0]
             slots = dict(re.findall(r"\[(\d+)\]=(\d+)", section))
         ids = set(map(str, (data.get("passive_tree") or {}).get("node_ids", [])))
-        for entry in arr:
-            j = entry.get("jewel") if isinstance(entry, dict) else None
-            if not isinstance(j, dict):
-                continue
-            match = re.fullmatch(r"PassiveJewel_(\d+)", str(entry.get("socket_id")))
+        for entry in rows:
+            match = re.fullmatch(r"PassiveJewel_(\d+)", entry["socket_id"])
             node = slots.get(str(int(match[1]) + 1)) if match else None
-            mod_lines = [
-                wg.strip_poe_markup(v)
-                for m in j.get("mod_descriptions") or []
-                if isinstance(m, dict)
-                for v in m.get("values") or []
-                if isinstance(v, str)
-            ]
-            result.append(
-                dict(
-                    slot=f"珠宝 (天赋孔{node})" if node in ids else f"珠宝（未定位 {len(result) + 1}）",
-                    name=j.get("display_name") or j.get("name") or "珠宝",
-                    mods=mod_lines,
-                )
-            )
+            slot = f"珠宝 (天赋孔{node})" if node in ids else f"珠宝（未定位 {len(result) + 1}）"
+            result.append(dict(entry, slot=slot))
     if not result:
         for i, j in enumerate(data.get("jewels") or [], 1):
             if isinstance(j, dict):
