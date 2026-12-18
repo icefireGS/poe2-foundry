@@ -1,6 +1,8 @@
 """Cross-player PoB tests. Read-only with respect to live orders; use a dedicated snapshot folder."""
 
 import argparse
+import time
+import p2f_portfolio as baskets
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -153,7 +155,8 @@ def optimize(xml, target, base, report, strict=True):
     scenes = {k: v for k, (_, v) in choices.items()}
     tree_error = None
     try:
-        for i, (_, trial, _, _) in enumerate(expert.tree_trials(root, None)):
+        report["frozen_unknown_nodes"] = []
+        for i, (_, trial, _, _) in enumerate(expert.tree_trials(root, None, frozen=report["frozen_unknown_nodes"])):
             scenes["tree" + str(i)] = ET.tostring(trial, encoding="unicode")
     except ValueError as exc:
         tree_error = str(exc)
@@ -279,7 +282,7 @@ def production_choice(record, can_keep, div):
     )["candidate"]
 
 
-def procurement(xml, base, board, entries, groups, profile, level, report, original=None, *, low_only=False, budgets=None):
+def procurement(xml, base, board, entries, groups, profile, level, report, original=None, *, low_only=False, budgets=None, portfolio=False):
     worn = {e["slot"]: e for e in full.targets(xml)[1]}
     before = stats(base)
     s = {
@@ -420,6 +423,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 "baseline": 0,
                 "trial": {"dps": gain[0], "ehp": gain[1]},
                 "swap_risk": ev.swap_risk(base, row),
+                "mana_delta": ev.mana_delta(base,row),
                 "swap_gaps": search.deficits(base, row),
             }
     report.update(probes=len(probes), positive_probes=len(singles))
@@ -453,6 +457,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             primary = solve(s)
             plans = [primary] if primary else []
             guided.update(goal=goal, budget=s["budget"])
+            if portfolio:
+                baskets.seeds(guided, plans, time.monotonic()+35)
             if primary or guided.get("attr_pool"):
                 full.panel.regular_control(s, plans)
                 full.panel.single_upgrades(guided, plans)
@@ -499,6 +505,21 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     # Exact matches only, in this buyer's unchanged main skill and baseline.
     reused = {k:measured_xml[v] for k,v in trials.items() if v in measured_xml}
     rows = {**reused, **batch(xml, {k:v for k,v in trials.items() if k not in reused})}
+    if portfolio:
+        feedback = {}
+        for amount,goal,plans in cases:
+            state = dict(guided,goal=goal,budget=units(amount*board["rates"]["divine"]))
+            for p in plans:
+                p["pob"] = dict(before=base, after=rows[p["token"]])
+            parents = [p for p in plans if eligible(p["pob"]["after"]) and not search.mechanisms(state,p)]
+            added = baskets.refine(state, plans, baskets.frontier(parents), time.monotonic()+20)
+            for p in added:
+                token = "v"+full.fingerprint([p["ids"],p["runes"],p.get("transfers")])[:14]
+                p["token"] = token
+                if token not in rows and token not in feedback:
+                    feedback[token] = fitted(xml,state,p)
+        rows.update(batch(xml,feedback))
+        report["refined_trials"] = len(feedback)
     report["reused_probes"] = len(reused)
     report["cases"] = []
     standalone = {}
@@ -603,7 +624,15 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                     slots=slots,
                     after=metrics(row), transfers=p.get("transfers"),
                 )
-        record["ranked"] = production_choice(record, eligible(base), board["rates"]["divine"])
+        if portfolio:
+            valid = {c["token"] for c in record.get("candidates", [])}
+            checked = [dict(p,pob=dict(before=base,after=rows[p["token"]])) for p in plans if p["token"] in valid]
+            frontier = {p["token"] for p in baskets.frontier(checked)}
+            record["frontier"] = len(frontier)
+            selected = dict(record,candidates=[c for c in record.get("candidates",[]) if c["token"] in frontier])
+        else:
+            selected = record
+        record["ranked"] = production_choice(selected, eligible(base), board["rates"]["divine"])
         if record["status"] != "upgrade":
             record["reason"] = (search.deficits(base, base) if not eligible(base) else {}) or (
                 "no feasible basket" if not plans else "no verified strict gain")
@@ -674,6 +703,7 @@ def evaluate(
     transition=False,
     optional_uniques=(),
     controls_by_case=None,
+    portfolio=False,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -800,7 +830,7 @@ def evaluate(
     if controls_by_case:
         report["prior_controls"]=controls_by_case
     report["bd_eligible"] = eligible(base)
-    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only, budgets=budgets)
+    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only, budgets=budgets, portfolio=portfolio)
     return report
 
 

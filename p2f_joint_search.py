@@ -276,7 +276,6 @@ def complementary(s, plans):
             and tuple(alt["ids"]) == ids
             and not alt["changes"]
             and not alt["deferred"]
-            and not alt["removed_rune_lines"]
             and not alt["res_gaps"]
         ):
             plans.append(alt)
@@ -314,7 +313,13 @@ def feedback_routes(s, plans, *, relax=False):
     for p in plans:
         pob = p.get("pob") or {}
         before = pob.get("before", {})
-        missing = deficits(before, pob.get("after", {}))
+        after = pob.get("after", {})
+        missing = deficits(before, after)
+        delta = evidence.gain(before,after)
+        if delta and min(delta)>=0 and max(delta)>0 and evidence.mana_issue(
+                before.get("metrics") or before.get("stats") or {},
+                after.get("metrics") or after.get("stats") or {}):
+            missing["mana_regen"] = 1
         for k, v in missing.items():
             gaps[k] = max(gaps.get(k, 0), v)
         if evidence.swap_risk(before, pob.get("after", {})):
@@ -353,6 +358,14 @@ def feedback_routes(s, plans, *, relax=False):
                 cap = min(cap * 10 / 3, max(cap, (s.get("div") or 0) / 2))
             if relax and route == repair_route(dict(entry,slot=b["slot"]), stats, b["options"][""], baseline):
                 route = None
+            if cap and cap > 0:
+                ceiling = min(cap, .35*s["div"] if s.get("div") else cap)
+                for priority, kind, control in resource_routes(stats,dict(entry,slot=b["slot"]),
+                                                                b["options"][""],gaps,relax):
+                    req = planner.query(b["query"],control,stats,ceiling)
+                    req["query"]["filters"]["trade_filters"]["filters"]["price"] = {"max":ceiling}
+                    req["sort"] = {"price":"asc"}
+                    routes.append((False,False,priority,0,0,i,kind,req))
             if route and len(route["ids"])>2 and (cap is None or cap>0):
                 priority = -2 if boot_gaps and b["slot"] == "鞋子" else -0.5
                 routes.append((True,False,priority,0,0,i,"repair",planner.query(b["query"],route,stats,cap)))
@@ -366,7 +379,9 @@ def feedback_routes(s, plans, *, relax=False):
                 elif row["key"] != (key + "_stack" if key in ATTR else key):
                     continue
                 roll = int(row["roll"])
-                if key in ("boots_ms", "accuracy"):
+                if key == "mana_regen":
+                    amount = max(1,round(.55*roll))
+                elif key in ("boots_ms", "accuracy"):
                     if key == "boots_ms" and b["slot"] != "鞋子":
                         continue
                     amount = round(roll * (0.86 if key == "boots_ms" else 0.6))
@@ -389,6 +404,16 @@ def feedback_routes(s, plans, *, relax=False):
                 cap = None if s["budget"] is None else (s["budget"] - spent(s)) / 10
                 if cap is not None and cap <= 0:
                     continue
+                if not relax and key=="mana_regen":
+                    damage = sorted(((r.get("weight",0),stat,r["roll"]) for stat,r in stats.items()
+                                     if stat.startswith("explicit.") and r.get("roll") and r.get("weight",0)>0
+                                     and str(r.get("key","")).startswith(("flat_","inc_spell","inc_ele_atk"))),
+                                    reverse=True)
+                    for _,stat,amount in damage:
+                        if planner.rules.fits([sid,stat],stats,planner.rules.limits(entry)):
+                            route["ids"] = (sid,stat)
+                            route["minimums"][stat] = max(1,round(.65*amount))
+                            break
                 if not relax and key == "boots_ms":
                     worn = b["options"][""]
                     speed = worn.get("ms_val") or 0
@@ -410,6 +435,8 @@ def feedback_routes(s, plans, *, relax=False):
                             break
                 payload = planner.query(b["query"], route, stats, cap)
                 price = opportunity(b, key, s)
+                if key=="mana_regen" and len(route["ids"])>1:
+                    price = -1.5
                 if key == "boots_ms" and len(route["ids"]) > 1:
                     price = -1
                 routes.append((key != "spirit", key == "accuracy", price, -gap, -roll, i, key, payload))
@@ -425,6 +452,10 @@ def next_feedback(s, plans, searched):
     baseline = next(((p.get("pob") or {}).get("before") for p in plans if (p.get("pob") or {}).get("before")), {})
     gaps = deficits(baseline, baseline)
     severe = sum(gaps.get(k, 0) for k in RES[:3]) >= 90
+    if gaps.get("spirit",0)>0:
+        for i,k,q in feedback_routes(s,plans):
+            if k in ("spirit_repair","spread_repair","resource_repair","continuity_repair") and (i,k,False) not in searched:
+                return i,k,q,False
     if (s.get("budget") and s.get("div") and s["budget"] > spent(s)
             and (severe or s["budget"] - spent(s) <= 10 * s["div"])):
         attempted = {i for i, k, relaxed in searched if k == "repair" and not relaxed}
@@ -791,6 +822,150 @@ def upper_band(s):
             candidates.append((band, not named, b["slot"] not in ("主手武器", "项链"), i, payload))
     for *_, i, payload in sorted(candidates, key=lambda v: v[:-1])[: depth.budget(s.get("profile")).probes]:
         yield i, payload
+
+
+def resource_routes(stats, entry, worn, gaps, relax=False):
+    if entry["slot"] in ("胸甲","项链") and gaps.get("spirit",0)>0:
+        if route := spirit_route(stats,worn,gaps,relax):
+            yield -3,"spirit_repair",route
+    if not relax and sum(gaps.get(k,0) for k in RES[:3])>=90:
+        if route := continuity_route(stats,entry,worn,gaps):
+            yield -2.5,"continuity_repair",route
+        if route := recovery_route(stats,entry,worn,gaps):
+            yield -2.4,"resource_repair",route
+        if route := spread_route(stats,entry,gaps):
+            yield -2,"spread_repair",route
+
+
+def recovery_route(stats, entry, worn, gaps):
+    """Try a complementary prefix when direct spirit or mana repairs cost damage."""
+    import p2f_affix_rules as rules
+    caps=rules.limits(entry)
+    slot=entry["slot"]
+    selected={}
+    def add(key,amount):
+        for sid,r in stats.items():
+            if not sid.startswith("explicit.") or not r.get("roll"):
+                continue
+            if key in RES:
+                if not r.get("text","").startswith(LABELS[key]+"抗性"):
+                    continue
+            elif r.get("key")!=key:
+                continue
+            if rules.fits([*selected,sid],stats,caps):
+                selected[sid]=min(int(r["roll"]),amount)
+                return True
+        return False
+    if slot=="项链":
+        mods=" ".join(worn.get("mods") or [])
+        match=re.search(r"近战技能等级\s*\+(\d+)|\+(\d+) to Level of all Melee Skills",mods,re.I)
+        if not match or not gaps.get("spirit") or not add("plus_melee_lv",int(match[1] or match[2])):
+            return None
+        if not add("spirit",max(1,min(24,math.ceil(gaps["spirit"]*.3)))):
+            return None
+    elif gaps.get("mana_regen") and slot in ("头盔","左戒","右戒"):
+        if not add("mana",80):
+            return None
+        if slot!="头盔":
+            add("mana_regen",45)
+        for axis in sorted(RES[:3],key=lambda k:-gaps.get(k,0)):
+            if gaps.get(axis,0)>0:
+                add(axis,27)
+            if len(selected)>=4:
+                break
+    if len(selected)>=2:
+        return dict(ids=tuple(selected),minimums=selected,name="保留输出并恢复资源",sort="",loose=False)
+
+
+def continuity_route(stats, entry, worn, gaps):
+    """Preserve leech or skill levels when moving a large spirit deficit across pieces."""
+    import p2f_affix_rules as rules
+    slot=entry["slot"]
+    if slot not in ("左戒","右戒","项链") or not gaps.get("spirit"):
+        return None
+    selected = {}
+    caps = rules.limits(entry)
+    def add(key, amount, text=None):
+        for sid,r in stats.items():
+            if not sid.startswith("explicit.") or not rules.fits([*selected,sid],stats,caps):
+                continue
+            if (text and text in r.get("text","")) or (key and r.get("key")==key):
+                selected[sid] = max(1,min(int(r.get("roll") or amount),amount))
+                return True
+        return False
+    mods = " ".join(worn.get("mods") or [])
+    if slot=="项链":
+        match = re.search(r"近战技能等级\s*\+(\d+)|\+(\d+) to Level of all Melee Skills",mods,re.I)
+        if not match or not add("plus_melee_lv",int(match[1] or match[2])):
+            return None
+        if not add("spirit", min(35,math.ceil(gaps["spirit"]/2))):
+            return None
+    else:
+        if not re.search(r"转化为魔力偷取|Damage Leeched as Mana",mods,re.I):
+            return None
+        if not add(None,1,"转化为魔力偷取"):
+            return None
+    for key in sorted(RES[:3],key=lambda k:-gaps.get(k,0)):
+        if gaps.get(key,0)>0:
+            add(None,min(25,gaps[key]),LABELS[key]+"抗性")
+        if len(selected)>=3:
+            break
+    if len(selected)>=2:
+        return dict(ids=tuple(selected),minimums=selected,name="保留技能或偷取并补缺",sort="",loose=False)
+
+
+def spread_route(stats, entry, gaps):
+    """Price two complementary resistances without consuming the damage slot."""
+    import p2f_affix_rules as rules
+    slot = entry["slot"]
+    if slot not in ("头盔","腰带","左戒","右戒","手套","鞋子"):
+        return None
+    caps = rules.limits(entry)
+    selected = {}
+    for key in sorted(RES[:3],key=lambda k:-gaps.get(k,0)):
+        if gaps.get(key,0)<=0:
+            continue
+        for sid,r in stats.items():
+            if (sid.startswith("explicit.") and r.get("text","").startswith(LABELS[key]+"抗性")
+                    and r.get("roll") and rules.fits([*selected,sid],stats,caps)):
+                selected[sid] = min(int(r["roll"]),max(25,min(35,math.ceil(gaps[key]/2))))
+                break
+        if len(selected)==2:
+            break
+    if len(selected)<2:
+        return None
+    extra, floor = ("boots_ms",20) if slot=="鞋子" else (
+        ("mana_regen",30) if slot in ("左戒","右戒") else ("life",60))
+    for sid,r in stats.items():
+        if (sid.startswith("explicit.") and r.get("key")==extra and r.get("roll")
+                and rules.fits([*selected,sid],stats,caps)):
+            selected[sid] = min(int(r["roll"]),floor)
+            break
+    return dict(ids=tuple(selected),minimums=selected,name="跨部位双抗补缺",sort="",loose=False)
+
+
+def spirit_route(stats, worn, gaps, relax=False):
+    """Find cheap reservation repairs without requiring every BD damage suffix."""
+    from p2f_staged_purchase import spirit
+    required = spirit(worn) + gaps.get("spirit", 0)
+    if required <= 0:
+        return None
+    selected = {}
+    for sid, row in stats.items():
+        if sid.startswith("explicit.") and row.get("key") == "spirit" and row.get("roll"):
+            selected[sid] = min(int(row["roll"]), max(1, math.ceil(required*(.6 if relax else 1))))
+            break
+    if not selected:
+        return None
+    if not relax:
+        key = max(RES[:3],key=lambda k:gaps.get(k,0))
+        if gaps.get(key,0)>0:
+            for sid,row in stats.items():
+                if sid.startswith("explicit.") and row.get("text","").startswith(LABELS[key]+"抗性") and row.get("roll"):
+                    share = .5 if sum(gaps.get(k,0) for k in RES[:3])>=90 else 1
+                    selected[sid] = min(int(row["roll"]), max(15, math.ceil(gaps[key]*share)))
+                    break
+    return dict(ids=tuple(selected), minimums=selected, name="精魂补缺", sort="", loose=False)
 
 
 def repair_route(entry, stats, worn, before, *, relax=False, economy=False):

@@ -415,5 +415,6 @@ def rate(s):
                 fit[name] = dict(dps=round(change[0], 3), ehp=round(change[1], 3))
                 if name == "trial":
                     fit["swap_risk"] = evidence.swap_risk(rows[ref], rows[token])
+                    fit["mana_delta"] = evidence.mana_delta(rows[ref], rows[token])
                     from p2f_joint_search import deficits
                     fit["swap_gaps"] = deficits(rows[ref], rows[token])

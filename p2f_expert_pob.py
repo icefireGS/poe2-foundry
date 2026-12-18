@@ -190,7 +190,7 @@ def skill_trials(root, group, changes):
         yield label, clone, before, after
 
 
-def tree_trials(root, changes):
+def tree_trials(root, changes, *, frozen=None):
     spec = tree.spec_of(root)
     cls = root.find("Build").get("className", "")
     graph = tree.bi._load_local_passive_graph().copy()
@@ -200,9 +200,15 @@ def tree_trials(root, changes):
         None,
     )
     ids = set(filter(None, spec.get("nodes", "").split(",")))
-    if not start or not ids <= nodes.keys():
+    unknown = ids - nodes.keys()
+    main = {i for i in ids if i in nodes and not nodes[i]["asc"]}
+    # Preserve opaque CN allocations verbatim. They must never serve as a bridge
+    # or be counted as available points. Explicit edits still require full data.
+    if not start or (unknown and (changes or not main or not all(k.isdecimal() for k in unknown)
+                                  or not tree.connected(main, start, graph["_adj"]))):
         raise ValueError("职业起点或天赋版本不匹配")
-    main = {i for i in ids if not nodes[i]["asc"]}
+    if frozen is not None:
+        frozen.extend(sorted(unknown))
     locked = set()
     for el in spec:
         if el.tag.startswith("WeaponSet"):
@@ -387,10 +393,11 @@ def compare(xml, domain, group=None, changes=None, **options):
         if domain == "skill" and not changes
         else None
     )
+    frozen = []
     trials = (
         []
         if options
-        else list(skill_trials(root, group, changes) if domain == "skill" else tree_trials(root, changes))
+        else list(skill_trials(root, group, changes) if domain == "skill" else tree_trials(root, changes, frozen=frozen))
     )
     scenes = [{"id": "control", "xml": xml}]
     scenes.extend(
@@ -496,6 +503,7 @@ def compare(xml, domain, group=None, changes=None, **options):
         "weapon_set": weapon_set,
         "weapon_flags": ws.bindings(skill_group),
         "weapon_set_nodes": ws.nodes(ws.spec(root)),
+        "frozen_unknown_nodes": frozen,
         "domain": domain,
         "skill": skill,
         "group": group,

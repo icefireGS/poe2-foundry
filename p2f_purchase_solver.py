@@ -163,6 +163,7 @@ def solve(s, rescue=False, allow_shortfall=False):
         return None
     economy = s.get("_economy", False)
     measured_axes = ([], [])
+    mana_changes = []
     available_cash = None if rescue or s["budget"] is None else s["budget"] - spent(s)
     model = lp.LpProblem("purchase", lp.LpMinimize)
     choices, locks, prices, free, losses, scores = {}, {}, [], [], [], []
@@ -180,7 +181,11 @@ def solve(s, rescue=False, allow_shortfall=False):
         old = b["lock"]
         role = b.get("entry", {}).get("swap_role")
         available = {}
+        forced = s.get("_forced", {}).get(i)
         for key, o in b["options"].items():
+            # A search constraint must not grant paid/owned privileges to a listing.
+            if forced is not None and key != forced:
+                continue
             if b["slot"] == "项链" and "oil_amulets" in s and key not in s["oil_amulets"]:
                 continue
             spec = b.get("entry", {}).get("weapon")
@@ -237,6 +242,8 @@ def solve(s, rescue=False, allow_shortfall=False):
                     if old is None:
                         measured_axes[0].append(round(100 * d) * x)
                         measured_axes[1].append(round(100 * e) * x)
+                        if s.get("_sustain_control"):
+                            mana_changes.append(round(100 * (o["fit"].get("mana_delta") or 0)) * x)
                     weight = {"offense": .8, "defense": .2}.get(goal, .5)
                     score = weight * d + (1-weight) * e + min(0, d, e) - .25
                 else:
@@ -416,6 +423,10 @@ def solve(s, rescue=False, allow_shortfall=False):
         if not minimize(lp.lpSum(y * r["loss"] for y, r in swaps.values())):
             return None
     if economy:
+        if s.get("_sustain_control"):
+            model += lp.lpSum(mana_changes) >= 0
+            model += lp.lpSum(measured_axes[0]) >= 0
+            model += lp.lpSum(measured_axes[1]) >= 0
         if s.get("_measured_only"):
             # A linear guide for this one control, never proof of combined gain.
             for values in measured_axes:

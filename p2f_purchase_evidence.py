@@ -149,6 +149,13 @@ def mana_balance(st):
                 sustainable=pool>=cost and recovery>=demand)
 
 
+def mana_delta(before,after):
+    """Single-slot hint only. Revalidate on the whole character."""
+    old,new = (mana_balance(r.get("metrics") or r.get("stats") or {}) for r in (before,after))
+    if old and new:
+        return round(new["net"] - old["net"],3)
+
+
 def mana_issue(a,b):
     old, new = mana_balance(a), mana_balance(b)
     x,y = a.get("ManaCost"),b.get("ManaCost")

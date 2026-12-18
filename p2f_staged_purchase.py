@@ -134,7 +134,7 @@ def correction(s, plan, remaining):
 
 def conservative(s, remaining):
     """One extra measured control without costly skill or movement changes."""
-    if remaining is None or remaining < 0 or s.get("jewels_only"):
+    if remaining is None or s.get("jewels_only"):
         return
     restricted = []
     removed = False
@@ -145,7 +145,50 @@ def conservative(s, remaining):
         opts = {k: o for k, o in b["options"].items() if not k or not (o.get("fit") or {}).get("swap_risk")}
         removed |= len(opts) != len(b["options"])
         restricted.append(dict(b, options=opts))
+    if remaining < 0:
+        # Restore reservation without buying another skill level or losing movement.
+        stable = []
+        for b in restricted:
+            if b["lock"] is not None or b["required"]:
+                stable.append(b)
+                continue
+            opts = {"": b["options"][""]}
+            if b["slot"] not in ("主手武器", "鞋子"):
+                for k, o in b["options"].items():
+                    if k and not any(re.search(r"技能等级|level of .*skills", str(m), re.I)
+                                     for m in o.get("mods", ())):
+                        opts[k] = o
+            stable.append(dict(b, options=opts))
+        yield from candidates(dict(s, bundles=stable), remaining)
+        # A rare glove or ring can be the only source of skill speed. Test keeping
+        # slots whose measured substitutes all reduce damage; unprobed items are
+        # still eligible in every other search.
+        protected = list(stable)
+        for i, b in enumerate(stable):
+            if b["required"] or b["lock"] is not None:
+                continue
+            trials = [(o.get("fit") or {}).get("trial") for k,o in b["options"].items() if k]
+            measured = [t["dps"] for t in trials if t and t.get("dps") is not None]
+            if measured and max(measured) < -0.01:
+                protected[i] = dict(b, options={"":b["options"][""]})
+        if protected != stable:
+            yield from candidates(dict(s, bundles=protected), remaining)
+        # A small mana regression on one piece may be covered by another.
+        # Try both measured-only and mixed baskets without the single-swap veto.
+        if any((o.get("fit") or {}).get("mana_delta") for b in s["bundles"] for o in b["options"].values()):
+            control = dict(s,_sustain_control=True,_optional_stage=True)
+            for measured_only in (True,False):
+                alt = economical(control, remaining, measured=measured_only)
+                if alt:
+                    yield alt
     if removed:
-        alt = economical(dict(s, bundles=restricted), remaining, measured=True)
+        clean = dict(s, bundles=restricted)
+        alt = economical(clean, remaining, measured=True)
         if alt:
             yield alt
+        if remaining < 0:
+            # Measured-only probes may not include any affordable spirit source.
+            # Let unmeasured armour repair the deficit but still verify the full basket.
+            alt = economical(clean, remaining)
+            if alt:
+                yield alt

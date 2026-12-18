@@ -18,6 +18,7 @@ import p2f_purchase_goals as goals
 import p2f_purchase_depth as depth
 import p2f_staged_purchase as staged
 import p2f_joint_search as joint
+import p2f_portfolio as portfolio
 import p2f_purchase_preferences as prefs
 import p2f_swap_roles as roles
 import p2f_global_needs as needs
@@ -136,7 +137,27 @@ def bind_jewel_requests(items, worn):
 
 
 def restrict(items, char, slots):
-    items = bind_jewel_requests(items, char.get("slots") or {})
+    worn = char.get("slots") or {}
+    items = bind_jewel_requests(items, worn)
+    if char.get("character_snapshot"):
+        import p2f_build_importer as bi
+        nodes = bi._load_local_passive_graph()["nodes"]
+        real = set(worn)
+        for node in (char.get("passive_tree") or {}).get("node_ids", []):
+            if (nodes.get(str(node)) or {}).get("is_jewel_socket"):
+                real.add(f"珠宝(孔{node})")
+        unique = {}
+        for entry in items:
+            key = slot_of(entry)
+            raw = ws.canonical(str(entry.get("slot") or ""))
+            # Fuzzy type matching must not turn Ring 3 or a fourth weapon set
+            # into a replacement for a real, occupied slot.
+            if (re.search(r"\d",raw) and raw not in SCOPE_SLOTS and not jewel_slot(key)
+                    and raw.casefold() not in {name.casefold() for name in SLOTS.values()}):
+                continue
+            if key in SCOPE_SLOTS or (jewel_slot(key) and key in real):
+                unique.setdefault(key, entry)
+        items = list(unique.values())
     items = [dict(e, slot=slot_of(e), is_weapon_swap=True) if slot_of(e) in ws.SWAPS else e for e in items]
     if not slots:
         return items
@@ -147,8 +168,8 @@ def restrict(items, char, slots):
             slot=k,
             **({"is_weapon_swap": True} if k in ws.SWAPS else {}),
         )
-        for k in slots
-        if k != "珠宝"
+        for k in dict.fromkeys(slots)
+        if k != "珠宝" and k in SCOPE_SLOTS
     ]
     if "珠宝" in slots:
         parts.extend(e for e in items if jewel_slot(slot_of(e)))
@@ -1518,6 +1539,8 @@ def reservation_notice(s, plan=None):
 
 def verified_plan(s, p):
     # Enumerate only a small local shortlist. Never unlock a purchase on a failed PoB check.
+    effort = depth.budget(s.get("profile"))
+    search_end = time.monotonic() + effort.final_seconds
     plans = [p]
     seed = (s.get("tree_context") or {}).get("seed")
     compare_jewels = any(b["options"][""].get("worn_jewel") and b["lock"] is None for b in s["bundles"])
@@ -1556,6 +1579,8 @@ def verified_plan(s, p):
         regular_control(s, plans)
         rune_ring_trials(s, plans)
         single_upgrades(s, plans)
+        if s.get("goal") in ("balanced", "offense", "defense", "value"):
+            portfolio.seeds(s, plans, search_end)
         # A low-cost feasible set can survive PoB verification when offensive picks fail.
         if (s.get("goal") != "cost" and len(plans) < depth.budget(s.get("profile")).final_plans
                 and any(b["required"] and b["lock"] is None for b in s["bundles"])):
@@ -1564,20 +1589,22 @@ def verified_plan(s, p):
                 plans.append(cheap)
         joint.complementary(s, plans)
         effort = depth.budget(s.get("profile"))
-        directions = staged.complementary_goals(s)
         for _ in range(min(effort.per_slot, effort.final_plans - len(plans))):
-            if directions:
-                alt = solve(dict(s, goal=directions.pop(0)))
-                if not alt or alt["deferred"] or any(alt["ids"] == v["ids"] and alt.get("transfers") == v.get("transfers")
-                                                     and alt["runes"] == v["runes"] for v in plans):
-                    continue
-            else:
-                alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
+            if time.monotonic() >= search_end:
+                break
+            alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
             if not alt or alt["deferred"]:
                 break
             add_bonus(s, alt)
             plans.append(alt)
+    unique = {}
+    for row in plans:
+        unique.setdefault(portfolio.signature(row), row)
+    plans = list(unique.values())
     batch = simulate(s, p, plans[1:]) if len(plans) > 1 else simulate(s, p)
+    if not batch and len(plans) > effort.final_plans:
+        plans = plans[:effort.final_plans]
+        batch = simulate(s, p, plans[1:])
     if not batch and len(plans) > 1:
         plans = [p]
         batch = simulate(s, p)
@@ -1641,6 +1668,19 @@ def verified_plan(s, p):
                     if not review(alt, checks, "after" if not i else f"alt{i-1}"):
                         verified.append(alt)
                     plans.append(alt)
+    rounds = []
+    if seed and batch and s.get("goal") in ("offense", "defense", "balanced", "value") and portfolio.feasible(s,p):
+        for _ in range(1 if effort is depth.LOW else 2):
+            children = portfolio.refine(s, plans, portfolio.frontier(verified), search_end)
+            if not children:
+                break
+            checks = simulate(s, children[0], children[1:])
+            if not checks.get("before"):
+                break
+            rounds.append(len(children))
+            for i, alt in enumerate(children):
+                if not review(alt, checks, "after" if not i else f"alt{i-1}"):
+                    verified.append(alt)
     if (
         seed
         and batch
@@ -1666,7 +1706,12 @@ def verified_plan(s, p):
                 )
 
             if any(improved(plan) and not joint.mechanisms(s, plan) for plan in verified):
-                break
+                # One bounded repair query for a rejected but stronger measured candidate.
+                if effort is depth.LOW or searched or not any(
+                    joint.deficits(v["pob"]["before"], v["pob"]["after"])
+                    and (portfolio.measured(v) or (0,))[0] > 0 for v in verified if v.get("pob")
+                ):
+                    break
             route = joint.next_feedback(s, plans, searched)
             if not route or time.monotonic() >= deadline:
                 break
@@ -1699,21 +1744,29 @@ def verified_plan(s, p):
             if (
                 not alt
                 or alt["deferred"]
-                or alt["removed_rune_lines"]
                 or alt["res_gaps"]
                 or tuple(alt["ids"]) in seen
             ):
                 continue
             if time.monotonic() >= deadline:
                 break
-            seen.add(tuple(alt["ids"]))
-            checked = simulate(s, alt)
+            retries = [alt]
+            if key in ("spirit_repair","spread_repair","resource_repair","continuity_repair") and balance is not None and balance<0:
+                for control in staged.conservative(dict(s, bundles=restricted),balance):
+                    if tuple(control["ids"]) not in seen and control["ids"] != alt["ids"]:
+                        retries.append(control)
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+            checked = simulate(s, alt, retries[1:]) if len(retries)>1 else simulate(s, alt)
             if "after" not in checked or "before" not in checked:
                 break
-            errors = review(alt, checked, "after")
-            plans.append(alt)
-            if not errors:
-                verified.append(alt)
+            for j, candidate in enumerate(retries):
+                seen.add(tuple(candidate["ids"]))
+                errors = review(candidate, checked, "alt0" if j else "after")
+                plans.append(candidate)
+                if not errors:
+                    verified.append(candidate)
         if searched:
             s["notice"] += f"按 PoB 实测缺口补查 {len(searched)} 次。"
     if seed and not any((v.get("pob", {}).get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) >= 0
@@ -1732,6 +1785,7 @@ def verified_plan(s, p):
                 checked = simulate(s, alt)
                 if checked.get("after", {}).get("attributes") and "before" in checked:
                     errors = review(alt, checked, "after")
+                    plans.append(alt)
                     if not errors:
                         verified.append(alt)
                         s["notice"] += "已按 PoB 实测缺口联合调整属性、抗性和精魂并复核。"
@@ -1751,6 +1805,7 @@ def verified_plan(s, p):
                 if step and alt["total"] > spent(s):
                     alt["progress"] = step
                     alt["unverified"] = True
+                    plans.append(alt)
                     verified = [alt]
                     break
     if not verified:
@@ -1778,8 +1833,12 @@ def verified_plan(s, p):
                 for v in verified:
                     v["preference_hits"] = sum(min(r["matched"], r["count"]) for r in prefs.progress(s, v))
             if s["goal"] != "value":
-                plan = weapons.pob_choice(verified, s["goal"], budget=s.get("budget"))
+                front = portfolio.frontier(verified)
+                plan = weapons.pob_choice(front, s["goal"], budget=s.get("budget"))
     plan = prefer_worn(s,plan,verified)
+    if batch and seed:
+        plan["search_report"] = dict(tried=len(plans), verified=len(verified),
+                                     frontier=len(portfolio.frontier(verified)), refinement=rounds)
     if all(not k or k == b["lock"] for b, k in zip(s["bundles"], plan["ids"])):
         for alt in verified:
             if alt is plan or alt["total"] <= plan["total"]:
@@ -2443,6 +2502,7 @@ def view(s):
             pob.get("before") or {}, pob.get("after") or {}, p.get("total", 0) / 10
         )
     result["checks"] = p.get("checks", [])
+    result["searchReport"] = p.get("search_report", {})
     result["mechanisms"] = p.get("mechanisms", [])
     result["augmentInfo"] = s.get("augment_info")
     result["finishes"] = p.get("finishes", [])
