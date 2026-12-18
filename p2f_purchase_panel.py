@@ -142,6 +142,8 @@ def add_option(s, b, o, idx, keep=False):
     slot = b["slot"]
     name = o.get("live_display_name") or o.get("name") or slot
     entry = dict(b["entry"], name=name, mods=o.get("mods", []))
+    if o.get("is_transitional"):
+        entry["rarity"] = o.get("rarity") or "rare"
     if keep:
         entry = target(slot, o)
     else:
@@ -290,7 +292,7 @@ def replace_market(s, b):
                     if not k or k in s["paid"] or o.get("owned_location")}
 
 
-def refill(s, indices, payload=None):
+def refill(s, indices, payload=None, *, transition=None):
     """Only query requested slots. Credentials stay in the vault config."""
     config = sl._load_vault_config().get("poe_cn") or {}
     cookie = str(config.get("cookie") or "").strip()
@@ -309,7 +311,7 @@ def refill(s, indices, payload=None):
         plans = pe.planner.prepare(entries,s["profile"],s.get("xml"),cap,s)
     for i in indices:
         b = s["bundles"][i]
-        if not b.get("query"):
+        if not b.get("query") and not transition:
             continue
         if b["entry"].get("weapon"):
             if payload is not None:
@@ -332,7 +334,7 @@ def refill(s, indices, payload=None):
         result = pe._fetch_and_pareto_prune(
             payload or (b["query"] if "_refresh" in s and b["entry"].get("rarity") == "rare"
                         else refill_query(s, b)),
-            b["entry"],
+            transition or b["entry"],
             str(config.get("base_url") or "https://poe.game.qq.com").rstrip("/"),
             s["league"],
             cookie,
@@ -360,6 +362,10 @@ def refill(s, indices, payload=None):
         elif payload is None or b["entry"].get("swap_role"):
             replace_market(s, b)
         for opt in result.get("listings") or []:
+            if transition:
+                if str(opt.get("rarity", "rare")).lower() == "unique":
+                    continue
+                opt = dict(opt, is_transitional=True, rarity=opt.get("rarity") or "rare")
             add_option(s, b, opt, idx)
             key = opt.get("listing_id")
             if s.get("floors") and key in b["options"] and b["slot"] in SLOTS:
@@ -864,6 +870,93 @@ def rate_random_uniques(s):
                      defense_score=max(0, keep.get("defense_score", 0) + 4*e))
 
 
+def transition_search(s, attempted, force=False):
+    """Compare affordable live alternatives before touching locks or proposing extra spend."""
+    cap = None if s["budget"] is None else s["budget"] - spent(s)
+    if cap is not None and cap <= 0:
+        return
+    targets = []
+    minimum = 0
+    for i, b in enumerate(s["bundles"]):
+        if b["lock"] is not None:
+            continue
+        prices = [units(o.get("price_ex", 0)) for k, o in b["options"].items()
+                  if k and k not in s["excluded"] and k not in s["paid"]
+                  and not o.get("is_transitional") and not o.get("stale_reserved")
+                  and (not s["level"] or o["req"].get("req_level", 0) <= s["level"])]
+        floor = min(prices, default=None)
+        if b.get("core") or b["required"]:
+            minimum += floor or 0
+        if (i not in attempted and b.get("core") and not b["entry"].get("swap_role") and not b["entry"].get("weapon")
+                and b["slot"] not in ws.SWAPS and b["slot"] not in s.get("required_slots", ())
+                and not (jewel_slot(b["slot"]) and "珠宝" in s.get("required_slots", ()))):
+            targets.append((i, b, floor))
+    for i, b, floor in targets:
+        if not force and floor is not None and (cap is None or (minimum <= cap and floor <= cap * .65)):
+            continue
+        if any(k and k not in s["excluded"] and k not in s["paid"] and o.get("is_transitional")
+               and (cap is None or units(o["price_ex"]) <= cap) for k, o in b["options"].items()):
+            continue
+        slot = b["slot"]
+        base = ""
+        if slot in ("主手武器", "副手"):
+            # Never broaden a weapon to an arbitrary class or hand count.
+            raw = b["entry"].get("base_type") or ""
+            base = (sl._load_cn_items_index().get(raw.lower()) or {}).get("type")
+            if not base:
+                continue
+            tiers = [[]]
+        elif jewel_slot(slot):
+            tiers = [[]]
+        else:
+            gaps = {k: max(0, 75 - s["base"][k] + b["options"][""]["own"][k]) for k in RES}
+            spec = pe.transition_tiers(dict(b["entry"], slot=slot), gaps, s["profile"])
+            if not spec:
+                continue
+            tiers = spec[2:]
+        attempted.add(i)
+        queries = []
+        for mods in tiers:
+            entry = dict(slot=slot, rarity="rare", name="过渡" + slot, mods=mods, base_type=base)
+            query, _, _ = sl._build_trade2_query(entry, "starter", None, sl._load_cn_stats_map(),
+                                                 {}, max_req_level=s["level"])
+            if base:
+                query["query"]["type"] = base
+                query["query"]["filters"]["type_filters"]["filters"].pop("category", None)
+            if query not in queries:
+                queries.append(query)
+        entry["mods"] = []
+        if s.get("floors") and s.get("matrix"):
+            # Reuse whole-build requirements with the rare query, never the unique name filter.
+            bundles = list(s["bundles"])
+            bundles[i] = dict(b, entry=entry, query=queries[0])
+            routes = needs.directions(dict(s, bundles=bundles), sl._load_cn_stats_map(), sl._match_stat_id_and_val)
+            focused = next((q for j, q in routes if j == i), None)
+            if focused and focused not in queries:
+                queries.insert(0, focused)
+        for query in queries:
+            if refill(s, [i], query, transition=entry) is False:
+                return
+            if any(k and k not in s["excluded"] and k not in s["paid"] and o.get("is_transitional")
+                   and (cap is None or units(o["price_ex"]) <= cap * .35) for k, o in b["options"].items()):
+                break
+
+
+def transition_note(s, plan):
+    deferred = []
+    for b, key in zip(s["bundles"], plan["ids"]):
+        if not b.get("core") or b["lock"] == "":
+            continue
+        o = b["options"][key]
+        if key and not o.get("is_transitional"):
+            continue
+        action = "过渡装" if key else ("暂留空位" if o["name"] == "空位" else "保留现穿")
+        deferred.append(f"{b['slot']}{action}，暂缓「{b['entry'].get('name') or '目标暗金'}」")
+    if deferred:
+        return "过渡方案：" + "；".join(deferred) + "。暂缺对应暗金的专属效果，依赖这些效果的技能或联动需另行确认。"
+    return ""
+
+
 def replan(s, failed=None, retry=False, refresh=False):
     if retry:
         upgrade_priorities(s)
@@ -926,6 +1019,8 @@ def replan(s, failed=None, retry=False, refresh=False):
         if retry or s.get("searchedFloors") != s["floors"] or (failed is not None and not solve(s)):
             expand_market(s)
             s["searchedFloors"] = dict(s["floors"])
+    attempted = set()
+    transition_search(s, attempted)
     rate_random_uniques(s)
     import p2f_item_value
     try:
@@ -959,7 +1054,7 @@ def replan(s, failed=None, retry=False, refresh=False):
         except (ValueError, KeyError, OSError, TypeError, RuntimeError, ET.ParseError) as exc:
             print(f"[采购] 确定性加工跳过 {exc}", flush=True)
             local["notice"] += "加工报价或实算不可用，已跳过。"
-    _plan_order(local, failed, retry and not refresh, refreshed=refresh)
+    _plan_order(local, failed, retry and not refresh, attempted, refreshed=refresh)
     local.pop("_finishes", None)
     local.pop("_augments", None)
     s.update(local)
@@ -1157,7 +1252,7 @@ def expand_coverage(s):
     return None
 
 
-def _plan_order(s, failed, retry, refreshed=False):
+def _plan_order(s, failed, retry, attempted, refreshed=False):
     retried = set()
     if retry:
         retried.update(
@@ -1184,6 +1279,11 @@ def _plan_order(s, failed, retry, refreshed=False):
         if remaining:
             refill(s, remaining)
             rate_random_uniques(s)
+            p = solve(s)
+    if not p:
+        previous = len(attempted)
+        transition_search(s, attempted, force=True)
+        if len(attempted) > previous:
             p = solve(s)
     if not p:
         p = expand_coverage(s)
@@ -1462,7 +1562,8 @@ def create(
             keep[field] = ratings[field]
         add_option(s, b, keep, idx, True)
         for o in list(bundle["options"][1:]) + list(bundle.get("pool", [])):
-            if core and o.get("is_transitional"):
+            if core and o.get("is_transitional") and (fixed or slot in required_slots
+                    or (jewel_slot(slot) and "珠宝" in required_slots)):
                 continue
             add_option(s, b, o, idx)
         s["bundles"].append(b)
@@ -1513,6 +1614,9 @@ def summary(s):
         msg += "其余可继续购买。" if any(s["current"]["ids"]) else "保留现穿，无需新购。"
     elif s.get("current") and not any(s["current"]["ids"]):
         msg = "无需购买装备，保留现穿与空位。请核对加工、增幅器和涂油。"
+    plan = s.get("proposal") or s.get("current")
+    if plan and (s.get("proposal") or not s["blocked"]) and transition_note(s, plan):
+        msg += transition_note(s, plan) + "请简述影响及升级顺序，不列清单。"
     return {
         "ok": True,
         "purchase_panel": True,
@@ -1622,7 +1726,7 @@ def view(s):
         div=s["div"],
         budget=s["budget"],
         spent=spent(s),
-        notice=s["notice"],
+        notice=s["notice"] + (transition_note(s, p) if p and (s.get("proposal") or not s["blocked"]) else ""),
         lastRefresh=s.get("last_refresh"),
         pending=bool(s["proposal"]),
         blocked=s["blocked"],

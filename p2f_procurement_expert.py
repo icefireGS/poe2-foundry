@@ -90,7 +90,7 @@ BUDGET_OPT_TOOL_SCHEMA: dict[str, Any] = {
                 "global_requirements": needs.PARAM,
                 "swap_roles": roles.PARAM,
                 "focus_slots": {"type":"array","items":{"type":"string"},"description":"专家根据技能机制和预算推荐参与比价的部位子集，名称同 buy_slots。其余优先保留或留空，不得扩大用户范围。"},
-                "required_slots": {"type":"array","items":{"type":"string"},"description":"只有用户明确要求必须更换，或现穿无法实现关键机制且必须新买的部位才填。勾选、目标暗金和推荐都不等于必买。"},
+                "required_slots": {"type":"array","items":{"type":"string"},"description":"仅用户明确要求必买才填。暗金部位填入即限定该暗金。目标BD、关键机制和专家推荐均不能自动设为必买。"},
                 "buy_slots": {"type":"array","items":{"type":"string"},"description":"仅在用户明确只购买指定部位时填写。可选主手武器、副手、武器组2主手、武器组2副手、武器组3主手、武器组3副手、头盔、胸甲、手套、鞋子、项链、左戒、右戒、腰带、珠宝。"},
                 "budget": {
                     "type": "string",
@@ -1801,28 +1801,7 @@ def _score_worn_item(
     }
 
 
-def _make_transitional_rare_option(
-    entry: dict[str, Any],
-    res_gaps: dict[str, float],
-    db: Any,
-    smap: dict[str, str],
-    items_idx: dict[str, dict[str, Any]],
-    base_url: str,
-    league: str,
-    use_lvl_cap: int,
-    div_rate: float,
-    offense_profile: dict[str, Any] | None = None,
-    cookie: str = "",
-    rates: dict[str, float] | None = None,
-    req_mods: dict[str, Any] | None = None,
-    char_lvl: int = 0,
-    budget_ex: float = 300.0,
-) -> dict[str, Any] | None:
-    """
-    当某件高价暗金（如 16D 索伏之血）超出预算时，自动分级降级生成可买到的过渡稀有替代件：
-    - 第 1 档（进阶过渡）：进攻槽带 +技能等级/点伤 + 血抗；
-    - 第 2 档（超预算自动二次降级！）：若第 1 档实盘仍 > 总预算 35%（如 4D 的 +1近战项链），自动去掉昂贵 +技能等级，降级为「元素增伤/点伤 + 血抗」平价实盘件！
-    """
+def transition_tiers(entry, res_gaps, offense_profile):
     slot = str(entry.get("slot") or "")
     _, sg, _ = sl._resolve_slot_info(slot)
     if sg not in ("amulet", "ring", "belt", "armour", "boots"):
@@ -1874,6 +1853,36 @@ def _make_transitional_rare_option(
         if top_res[1][1] > 15:
             mods_tier1.append(f"{top_res[1][0]} +25%")
 
+    return prof, is_off, mods_tier1, mods_tier2
+
+
+def _make_transitional_rare_option(
+    entry: dict[str, Any],
+    res_gaps: dict[str, float],
+    db: Any,
+    smap: dict[str, str],
+    items_idx: dict[str, dict[str, Any]],
+    base_url: str,
+    league: str,
+    use_lvl_cap: int,
+    div_rate: float,
+    offense_profile: dict[str, Any] | None = None,
+    cookie: str = "",
+    rates: dict[str, float] | None = None,
+    req_mods: dict[str, Any] | None = None,
+    char_lvl: int = 0,
+    budget_ex: float = 300.0,
+) -> dict[str, Any] | None:
+    """
+    当某件高价暗金（如 16D 索伏之血）超出预算时，自动分级降级生成可买到的过渡稀有替代件：
+    - 第 1 档（进阶过渡）：进攻槽带 +技能等级/点伤 + 血抗；
+    - 第 2 档（超预算自动二次降级！）：若第 1 档实盘仍 > 总预算 35%（如 4D 的 +1近战项链），自动去掉昂贵 +技能等级，降级为「元素增伤/点伤 + 血抗」平价实盘件！
+    """
+    slot = str(entry.get("slot") or "")
+    tiers = transition_tiers(entry, res_gaps, offense_profile)
+    if not tiers:
+        return None
+    prof, is_off, mods_tier1, mods_tier2 = tiers
     slot_budget_cap = max(40.0, budget_ex * 0.35)
 
     def _try_live_trans(mod_list: list[str], tier_label: str) -> tuple[dict[str, Any] | None, dict[str, Any], list[str], str]:
@@ -3917,7 +3926,7 @@ def run_optimize_budget_purchase(
                 unlisted_notes.append(
                     f"⚠️ **【{slot} · {resolved_name}】国服市集按此名称暂无挂单**（可能是 1.0 新增暗金尚未对齐中文译名），已跳过虚拟估价，建议在国服市集核对中文名后再查。"
                 )
-                trans = _make_transitional_rare_option(
+                trans = None if interactive else _make_transitional_rare_option(
                     entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
                     offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl, budget_ex=budget_ex,
                 )
@@ -3955,7 +3964,7 @@ def run_optimize_budget_purchase(
             min_buy_p = min((float(o["price_ex"]) for o in new_opts), default=0.0)
             if min_buy_p > budget_ex * 0.65 and not any(o.get("is_transitional") for o in new_opts):
                 if str(entry.get("rarity") or "").lower() == "unique":
-                    trans = _make_transitional_rare_option(
+                    trans = None if interactive else _make_transitional_rare_option(
                         entry, rem_res_gaps, db, smap, items_idx, base_url, league, use_lvl_cap, div_rate,
                         offense_profile=offense_profile, cookie=cookie, rates=currency_rates, req_mods=req_mods, char_lvl=char_lvl, budget_ex=budget_ex,
                     )
@@ -4876,7 +4885,7 @@ def install_into_p2f() -> None:
                     "2. **严禁脑补目标 BD 里不存在的暗金**；若用户已导入构筑且没有自定义具体装备，优先传 `use_latest_build=True` 或严格按目标构筑真实装备构造 `items`，且**每个部位最多传 1 条条目**，严禁对同一部位（如腰带）传 2 条！\n"
                     "3. 根据用户与 BD 已确认的整套最低值传 global_requirements。精魂、生命、总抗填换装后总量，技能填装备加成。相互替代的稀有装备都保留在搜索范围内，交由市集和求解器分配。达标最省用 optimization_goal=cost，性价比用 value。保留核心机制，避免为非暴击流追暴击，为欧罗纯火流追物理点伤或物理偷取。\n"
                     "4. 若用户明确说「除了主手暗金剑外，其他总价不超过 X」，则不要把主手武器放进 `items` 占预算，工具会自动保留主手三维穿戴门槛校验。\n"
-                    "5. 采购范围只是许可，按机制和预算用 focus_slots 缩小范围，副套功能位根据目标技能来源用 swap_roles 指定底材、技能与必备和优选效果。区分击中回血、物理生命偷取、物理魔力偷取，不得把偷取计入第一组常驻收益。只有明确必买才传 required_slots。采购清单、价格和链接全部由交互面板展示，只简述策略或工具错误，不列装备。\n"
+                    "5. 采购范围只是许可，按机制和预算用 focus_slots 缩小范围，副套功能位根据目标技能来源用 swap_roles 指定底材、技能与必备和优选效果。区分击中回血、物理生命偷取、物理魔力偷取，不得把偷取计入第一组常驻收益。只有用户明确指定必买才传 required_slots。勿把目标暗金或毕业属性设成硬门槛。预算紧时优先给过渡方案，说明暂缺的暗金机制和后续升级顺序，不强求加预算。采购清单、价格和链接全部由交互面板展示，只简述策略或工具错误，不列装备。\n"
                     f"{logic_block}"
                 )
             return orig_bep(expert_key, concise=concise, for_multi=for_multi)
@@ -5086,7 +5095,7 @@ def install_into_p2f() -> None:
                 f"{weight_md}\n\n"
                 f"【阶段 1 机制与装备核心事实摘录】\n{mech_brief}\n{gear_brief}\n\n"
                 f"请你立刻调用 `optimize_budget_purchase`（严格遵守用户预算与排除条件，工具会自动加载阶段 2 刚落盘的最新权重蓝图），"
-                "整套精魂、生命、抗性、技能加成等最低总值传 global_requirements。根据明确的技能保留和用户需求设门槛，未知留空。让所有可互补部位进入 focus_slots，避免把精魂等绑死在单件。用户要求达标最省传 cost，性价比传 value。用户明确指定方向才传 optimization_goal，否则根据四位专家结论用 expert_goal 建议方向。用户限定范围用 buy_slots。按机制与预算用 focus_slots 选择值得买的部位，副武器组功能位用 swap_roles 传专家核实的底材、自带技能和回复需求，区分击回、物理生命偷取和物理魔力偷取。范围内可保留或留空，只有必须新买才传 required_slots。仅简述策略，不输出购物表格、装备明细或链接。"
+                "整套精魂、生命、抗性、技能加成等最低总值传 global_requirements。根据明确的技能保留和用户需求设门槛，未知留空。让所有可互补部位进入 focus_slots，避免把精魂等绑死在单件。用户要求达标最省传 cost，性价比传 value。用户明确指定方向才传 optimization_goal，否则根据四位专家结论用 expert_goal 建议方向。用户限定范围用 buy_slots。按机制与预算用 focus_slots 选择值得买的部位，副武器组功能位用 swap_roles 传专家核实的底材、自带技能和回复需求，区分击回、物理生命偷取和物理魔力偷取。范围内可保留或留空，只有用户明确指定必买才传 required_slots。勿把目标暗金或毕业属性设成硬门槛。预算紧时优先给过渡方案，说明暂缺的暗金机制和后续升级顺序，不强求加预算。仅简述策略，不输出购物表格、装备明细或链接。"
             )
             proc_msgs = user_messages[:-1] + [{"role": "user", "content": proc_prompt}]
             token = policy.REPORTS.set({

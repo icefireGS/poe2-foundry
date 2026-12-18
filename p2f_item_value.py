@@ -133,6 +133,7 @@ def evaluate(s, b, o):
     slot = b["slot"]
     profile = s["profile"]
     local = pools.for_item(profile, dict(b["entry"], slot=slot, name=o.get("name"),
+                          rarity=o.get("rarity") or b["entry"].get("rarity"),
                           base_type=o.get("live_base_type") or b["entry"].get("base_type")))
     stats = local.get("item_stats") or {}
     ref = standard(slot, o)

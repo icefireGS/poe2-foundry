@@ -130,6 +130,72 @@ class PanelTests(unittest.TestCase):
     def do(self, op, i=0, amount=0):
         return panel.action({"rev": panel.read()["rev"], "action": op, "i": i, "amount": amount})
 
+    def test_unique_budget_transition_and_refresh(self):
+        amulet = bundle("项链", gear("expensive", 300))
+        amulet["entry"].update(name="目标项链", rarity="unique")
+        def market(query, entry, *args, **kwargs):
+            if entry["rarity"] == "unique":
+                return dict(total=1, listings=[gear("expensive", 300)])
+            self.assertEqual(query["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+                             "accessory.amulet")
+            self.assertNotIn("name", query["query"])
+            return dict(total=1, listings=[gear("cheap", 8, strength=20)])
+        self.fetch.side_effect = market
+        s = self.start(amulet, budget=10, extra={"str": 65})
+        self.assertEqual(s["current"]["ids"], ["cheap"])
+        self.assertEqual(s["current"]["extra"], 0)
+        self.assertIn("暂缓「目标项链」", panel.view(s)["notice"])
+        self.assertIn("过渡方案", panel.summary(s)["status"])
+        self.fetch.side_effect = None
+        panel.replan(s, refresh=True)
+        self.assertNotIn("cheap", s["bundles"][0]["options"])
+
+    def test_unique_combined_cost_competes_with_rare(self):
+        parts = []
+        for slot in ("项链", "腰带"):
+            part = bundle(slot, gear(slot, 60, strength=20, quality=90))
+            part["entry"].update(rarity="unique")
+            parts.append(part)
+        self.fetch.side_effect = lambda q, e, *a, **kw: dict(
+            total=1, listings=[gear(e["slot"]+"过渡", 10, strength=10)])
+        s = self.start(*parts, budget=100, extra={"str": 80})
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(s["current"]["total"], 700)
+        self.assertEqual(panel.view(s)["notice"].count("暂缓"), 1)
+
+    def test_unique_no_offers_keep_worn_and_no_estimates(self):
+        self.char["slots"]["腰带"] = {"name": "原腰带", "mods": []}
+        belt = bundle("腰带", dict(is_transitional=True, price_ex=1, quality=100))
+        belt["entry"].update(rarity="unique")
+        s = self.start(belt, budget=1)
+        self.assertEqual(s["current"]["ids"], [""])
+        self.assertIn("保留现穿", panel.view(s)["notice"])
+        self.assertFalse(s["blocked"])
+
+    def test_missed_transition_keeps_paid_item(self):
+        belt = bundle("腰带", gear("target", 500), gear("first", 5, strength=15, is_transitional=True))
+        belt["entry"].update(rarity="unique")
+        s = self.start(bundle("头盔", gear("locked", 10, strength=10)), belt, budget=20, extra={"str": 75})
+        self.assertEqual(s["current"]["ids"], ["locked", "first"])
+        self.do("buy", 0, 10)
+        self.fetch.side_effect = lambda q, e, *a, **kw: dict(total=2, listings=[
+            gear("first", 5, strength=15), gear("second", 7, strength=15)
+        ] if e["rarity"] == "rare" else [])
+        self.do("miss", 1)
+        s = panel.read()
+        self.assertEqual(s["current"]["ids"], ["locked", "second"])
+        self.assertEqual(s["bundles"][0]["lock"], "locked")
+        self.assertEqual(s["current"]["total"], 170)
+        self.assertFalse(s["proposal"])
+
+    def test_required_unique_cannot_use_transition(self):
+        belt = bundle("腰带", gear("cheap", 1, is_transitional=True), gear("target", 101))
+        belt["entry"].update(rarity="unique")
+        s = self.start(belt, required=["腰带"])
+        self.assertNotIn("cheap", s["bundles"][0]["options"])
+        self.assertTrue(s["blocked"])
+        self.assertTrue(all(c.args[1]["rarity"] == "unique" for c in self.fetch.call_args_list))
+
     def test_global_cost_allocates_spirit_and_skill_across_slots(self):
         self.char["panelStats"] = {"精魂": "100", "生命": "1000"}
         self.char["res"]["fire"] = 0
