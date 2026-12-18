@@ -371,7 +371,31 @@ def feedback_routes(s, plans, *, relax=False):
 
 
 def next_feedback(s, plans, searched):
-    """Try independent legal providers before lowering roll thresholds."""
+    """Use a capped PoB-guided alternative when the first cheap page has no safe win."""
+    profile = s.get("profile") or {}
+    gains = (profile.get("marginal") or {}).get("gains")
+    if gains and s.get("budget") and s.get("div"):
+        if any(k == "budget" for _, k, _ in searched):
+            for i, k, q in feedback_routes(s, plans):
+                if (i, k, False) not in searched:
+                    return i, k, q, False
+        import p2f_affix_pools as pools
+        import p2f_search_planner as planner
+        available = (s["budget"] - spent(s)) / 10
+        if 0 < available <= s["div"]:
+            before = next((p["pob"]["before"] for p in plans if (p.get("pob") or {}).get("before")), {})
+            remaining = (before.get("metrics") or before.get("stats") or {}).get("SpiritUnreserved")
+            for slot in ("胸甲", "手套", "左戒", "右戒"):
+                for i, b in enumerate(s["bundles"]):
+                    if (b["slot"] != slot or b["lock"] is not None or not b.get("query")
+                            or (i, "budget", False) in searched or b["entry"].get("rarity") != "rare"):
+                        continue
+                    local = pools.for_item(profile, b["entry"], slot)
+                    request = planner.budget_route(b["query"], slot, local.get("item_stats") or {},
+                                                   b["options"][""], remaining,
+                                                   min(available, .35 * s["div"]), gains)
+                    if request:
+                        return i, "budget", request, False
     for relax in (False, True):
         for i, key, query in feedback_routes(s, plans, relax=relax):
             if (i, key, relax) not in searched:

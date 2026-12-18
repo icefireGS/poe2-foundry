@@ -1057,6 +1057,7 @@ def preview_resources(context, char, xml, cap):
         return
 
 
+@getattr(pob_engine, "warm_search", lambda fn: fn)
 def replan(s, failed=None, retry=False, refresh=False):
     if retry:
         upgrade_priorities(s)
@@ -1329,8 +1330,16 @@ def verified_plan(s, p):
             if cheap and not cheap["deferred"] and not any(r["ids"] == cheap["ids"] for r in plans):
                 plans.append(cheap)
         joint.complementary(s, plans)
-        for _ in range(min(depth.budget(s.get("profile")).per_slot, depth.budget(s.get("profile")).final_plans - len(plans))):
-            alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
+        effort = depth.budget(s.get("profile"))
+        directions = staged.complementary_goals(s)
+        for _ in range(min(effort.per_slot, effort.final_plans - len(plans))):
+            if directions:
+                alt = solve(dict(s, goal=directions.pop(0)))
+                if not alt or alt["deferred"] or any(alt["ids"] == v["ids"] and alt.get("transfers") == v.get("transfers")
+                                                     and alt["runes"] == v["runes"] for v in plans):
+                    continue
+            else:
+                alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
             if not alt or alt["deferred"]:
                 break
             add_bonus(s, alt)
@@ -1370,7 +1379,20 @@ def verified_plan(s, p):
         # Add cost and spirit controls alongside the original candidates, never replace them untested.
         guided = []
         try:
-            for alt in staged.candidates(s, balance):
+            economy = staged.economical(s, balance)
+            if economy and not any(economy["ids"] == q["ids"] and economy["transfers"] == q["transfers"]
+                                   and economy["runes"] == q["runes"] for q in plans):
+                guided.append(economy)
+            controls = list(staged.candidates(s, balance))
+            measured = staged.economical(s, balance, measured=True)
+            if measured:
+                controls.append(measured)
+            balances = (v["pob"]["after"].get("metrics", {}).get("SpiritUnreserved")
+                        for v in verified if v.get("pob"))
+            if balance < 0 or not any(n is not None and n >= 0 for n in balances):
+                for direction in staged.complementary_goals(s):
+                    controls.extend(staged.candidates(dict(s, goal=direction), balance, include_cost=False))
+            for alt in controls:
                 if not any(all(alt.get(k) == q.get(k) for k in ("ids", "runes", "transfers", "anoint"))
                            for q in plans + guided):
                     guided.append(alt)
@@ -1430,7 +1452,9 @@ def verified_plan(s, p):
                 b, required=True, options={k: o for k, o in b["options"].items() if not k or k in added}
             )
             try:
-                alt = solve(dict(s, bundles=restricted, _spirit_balance=balance))
+                alt = staged.economical(dict(s, bundles=restricted), balance) if key == "budget" else None
+                if not alt:
+                    alt = solve(dict(s, bundles=restricted, _spirit_balance=balance))
                 if not alt and balance is not None:
                     alt = solve(dict(s, bundles=restricted))
             except ValueError as exc:
@@ -2149,6 +2173,11 @@ def view(s):
         result.update(blocked=True, pending=False, finalTree=None,
                       notice=f"旧方案涂油「{p['anoint']['name']}」与目标天赋树重复，请重算剩余装备。已购记录保留。")
         return result
+    pob = p.get("pob") or {}
+    if not (s.get("blocked") or p.get("unverified") or p.get("changes") or p.get("extra")):
+        result["efficiency"] = evidence.efficiency(
+            pob.get("before") or {}, pob.get("after") or {}, p.get("total", 0) / 10
+        )
     result["checks"] = p.get("checks", [])
     result["mechanisms"] = p.get("mechanisms", [])
     result["augmentInfo"] = s.get("augment_info")

@@ -1,5 +1,28 @@
 # 采购联合求解阶段验收
 
+## 国服逐角色低预算验收
+
+2026-12-18 使用 11 对国服角色，以 b04c1ff 为对照。首轮 152 次查价，7 名买家另补查 20 次。0.5 D 与 1 D 合计 66 个场景，对照命中 13，优化首轮命中 29，补查后命中 48，覆盖 8 名买家。首轮每人 15 个场景求解中位数由 45.64 秒降至 39.86 秒，补查另需采集和复算。按 1 D 等于 334 E 折算，低预算按角色与方案去重共 13 套，中位报价 46.2 E。每 E 的 DPS、EHP 增量中位数分别为 2.74 和 43.29。报价未成交，样本内调优结果仍需要独立样本验证。
+
+每个样本由不同账号的同升华、同主技能高低配组成。源目录放入每组的 lo.xml 和 hi.xml，文件名前加组名，上一级保留对应同名 JSON 供身份及面板校验。首次查价从本机采购配置冻结区服、通货和符文价格。每次新采集使用新目录，已有的页面与完整快照用于续跑。
+
+```powershell
+$source = ".purchase_data/cnbench/verified"
+$dest = ".purchase_data/cnbench/live-new"
+$keys = "b","e","t","n","i","w","g","k","s","m","a"
+python procurement_live_cohort.py $source $dest @keys --mode capture
+python procurement_live_cohort.py $source $dest @keys --mode replay
+python procurement_live_cohort.py $source $dest @keys --mode feedback
+python procurement_live_cohort.py $source $dest @keys --mode compare --with-feedback
+```
+
+对照需要各组目录的 before.json。使用旧版采购求解器对同组 pool.json 调用 procurement_pair_benchmark.evaluate，启用 joint、replacement 和 supplemental，传入 archive，关闭 live，记录整次计算的 seconds。禁止使用其他角色或其他批次的报价做对照。比较时重新执行当前排序器，验证选中组合、报价、PoB 结果与严格验收一致。补查只替换首轮未命中的低预算场景。
+
+仅比较已穿稀有防具、腰带与首饰。按买家等级和合法词缀池分别查覆盖与重点词缀，单件上限 1 D。每组复用同一候选池跑 5 档预算与 3 个方向，高预算只验证约束。低预算未命中时再测属性收益，最多补查胸甲、手套、戒指各一次，价格上限 0.35 D，再跑 6 个低预算场景。此矩阵复用跨方向候选，面板按用户单一方向和搜索档位限时，二者耗时与命中率不可直接互换。
+
+收益以免费 BD 调整后的角色为基线，按同主技能、同武器组整套变化除以报价，单位为 E。保留、零花费、分阶段和未解不计算比率。查价与求解秒数按角色汇总，CSV 同组重复展示，统计用时请每组只取一次。Windows 可用内存至少 5 GiB 且至少 6 个逻辑 CPU 时，大批量 PoB 可使用第二个独立进程。环境变量 P2F_SERIAL_POB=1 可关闭。
+
+
 ## 国服第二阶段验收
 
 2026-12-18 在 11 对国服角色上重复上一轮测试。验收沿用至少 10 对角色、至少半数买家获得一次升级的标准。当前 6 对有升级，达到这一项要求。范围仅限这批角色与固定挂单，不代表市集整体命中率。

@@ -1047,12 +1047,58 @@ class _Worker:
             self.proc = None
 
 
+def _can_split():
+    """A second isolated Lua VM needs about 1 GiB plus space for the game."""
+    if (os.cpu_count() or 1) < 6 or os.getenv("P2F_SERIAL_POB") == "1":
+        return False
+    if os.name != "nt":
+        return False
+    try:
+        # MEMORYSTATUSEX begins with two DWORDs, total physical and available physical.
+        info = (ctypes.c_uint64 * 8)()
+        info[0] = ctypes.sizeof(info)
+        return bool(ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info))) and info[2] >= 5 * 1024**3
+    except (OSError, AttributeError):
+        return False
+
+
+class _Search:
+    def __init__(self):
+        self.primary = _Worker()
+        self.second = None
+
+    def request(self, path, manifest, pin, timeout):
+        if len(manifest) < 28 or (self.second is None and not _can_split()):
+            return self.primary.request(path, manifest, pin, timeout)
+        from concurrent.futures import ThreadPoolExecutor
+        if self.second is None:
+            self.second = _Worker()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            task = executor.submit(self.second.request, path, manifest[1::2], pin, timeout)
+            first = self.primary.request(path, manifest[::2], pin, timeout)
+            other = task.result()
+        if not first.get("ok"):
+            return first
+        if not other.get("ok"):
+            return other
+        combined = {**first.get("batch", {}), **other.get("batch", {})}
+        if len(combined) != len(manifest) or any(k not in combined for k, _ in manifest):
+            return {"ok": False, "error": "PoB 分批计算结果不完整"}
+        first["batch"] = {k: combined[k] for k, _ in manifest}
+        return first
+
+    def close(self):
+        self.primary.close()
+        if self.second:
+            self.second.close()
+
+
 def warm_search(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if _session.get() is not None:
             return fn(*args,**kwargs)
-        worker = _Worker()
+        worker = _Search()
         token = _session.set(worker)
         try:
             return fn(*args,**kwargs)

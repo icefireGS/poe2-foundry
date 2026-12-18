@@ -80,8 +80,43 @@ def option_score(s, bundle, option, goal):
     return p2f_item_value.score(option, raw, goal) + option.get("scarcity", 0)
 
 
+def impossible(s, allow_shortfall):
+    """Relax cross-slot conflicts, prices and local requirements for a cheap upper bound."""
+    if s.get("_augments"):
+        return False
+    stats = dict(s["base"])
+    holes = 0
+    for b in s["bundles"]:
+        if b["lock"] is not None:
+            choices = [b["options"][b["lock"]]]
+        else:
+            choices = list(b["options"].values())
+        if not choices:
+            return True
+        holes += max(o["holes"] + bool(o.get("replaceable")) for o in choices)
+        for k in ATTR + RES[:3]:
+            stats[k] += max(o["delta"].get(k, 0) for o in choices)
+    if not allow_shortfall and not s.get("jewels_only"):
+        if sum(max(0, 75 - stats[k]) for k in RES[:3]) > holes * 22 + 1e-6:
+            return True
+    if not s.get("adaptive"):
+        need = sum(int(s["extra"].get(k) or 0) for k in ATTR)
+        if sum(stats[k] for k in ATTR) + s["flex"] * 5 < need - 1e-6:
+            return True
+        if not s.get("attr_pool") and any(
+            stats[k] + s["flex"] * 5 < int(s["extra"].get(k) or 0) - 1e-6 for k in ATTR
+        ):
+            return True
+    return False
+
+
 def solve(s, rescue=False, allow_shortfall=False):
     """None means proven infeasible. Never treat a timeout as proof of infeasibility."""
+    if not rescue and impossible(s, allow_shortfall):
+        return None
+    economy = s.get("_economy", False)
+    measured_axes = ([], [])
+    available_cash = None if rescue or s["budget"] is None else s["budget"] - spent(s)
     model = lp.LpProblem("purchase", lp.LpMinimize)
     choices, locks, prices, free, losses, scores = {}, {}, [], [], [], []
     preferences = s.get("preferences", [])
@@ -107,6 +142,9 @@ def solve(s, rescue=False, allow_shortfall=False):
             if o.get("stale_reserved"):
                 continue
             if old is not None and old != key and not rescue:
+                continue
+            if (key and available_cash is not None and key not in s["paid"]
+                    and units(o.get("price_ex")) > available_cash):
                 continue
             if key and (key in s["excluded"] or (key in s["paid"] and key != old)):
                 continue
@@ -143,6 +181,19 @@ def solve(s, rescue=False, allow_shortfall=False):
             for k, amount in o["delta"].items():
                 stats[k] += amount * x
             score = option_score(s, b, o, goal)
+            if economy:
+                trial = (o.get("fit") or {}).get("trial")
+                if not key:
+                    score = 0
+                elif trial:
+                    d, e = trial["dps"], trial["ehp"]
+                    if old is None:
+                        measured_axes[0].append(round(100 * d) * x)
+                        measured_axes[1].append(round(100 * e) * x)
+                    weight = {"offense": .8, "defense": .2}.get(goal, .5)
+                    score = weight * d + (1-weight) * e + min(0, d, e) - .25
+                else:
+                    score = -1
             scores.append(round(score * 10) * x)
             if goal in ("offense", "defense") and key and b["slot"] not in ws.SWAPS:
                 worn = b["options"][""]
@@ -289,7 +340,7 @@ def solve(s, rescue=False, allow_shortfall=False):
         model.setObjective(objective)
         # CBC on Windows can deadlock joining a single worker past the elapsed limit.
         # Zero runs serial branch-and-bound in the main thread.
-        status = model.solve(lp.PULP_CBC_CMD(msg=False, timeLimit=12, threads=0))
+        status = model.solve(lp.PULP_CBC_CMD(msg=False, timeLimit=2 if economy or s.get("_optional_stage") else 12, threads=0))
         if status == lp.LpStatusInfeasible:
             return False
         if status != lp.LpStatusOptimal or model.sol_status != lp.LpSolutionOptimal:
@@ -317,7 +368,15 @@ def solve(s, rescue=False, allow_shortfall=False):
             return None
         if not minimize(lp.lpSum(y * r["loss"] for y, r in swaps.values())):
             return None
-    if goal == "offense":
+    if economy:
+        if s.get("_measured_only"):
+            # A linear guide for this one control, never proof of combined gain.
+            for values in measured_axes:
+                model += lp.lpSum(values) >= 0
+            model += lp.lpSum(measured_axes[0] + measured_axes[1]) >= 1
+        model += stats["chaos"] >= min(75, s["base"]["chaos"])
+        scores.append(-50 * cost / max(1, available_cash))
+    elif goal == "offense":
         # Preserve current chaos up to the tier target. Extra chaos competes with offense.
         current_gap = lp.LpVariable("current_chaos_gap", 0)
         model += current_gap >= min(s["chaos"], s["base"]["chaos"]) - stats["chaos"]
@@ -326,7 +385,7 @@ def solve(s, rescue=False, allow_shortfall=False):
         scores.append(-chaos_gap)
     elif goal != "value" and not minimize(chaos_gap):
         return None
-    if protection:
+    if protection and not economy:
         loss = lp.LpVariable("protected_loss", 0)
         model += loss >= -lp.lpSum(protection)
         if not minimize(loss):

@@ -349,6 +349,48 @@ def measure(plans, xml, goal, cap, state):
     run()
 
 
+def budget_route(raw, slot, stats, worn, remaining, cap, gains):
+    """Pair a measured benefit with a different affix family on a low-cost rare."""
+    if not cap or cap <= 0:
+        return None
+    from p2f_staged_purchase import spirit
+
+    by_key = {row["key"]: sid for sid, row in stats.items()
+              if sid.startswith("explicit.") and row.get("roll", 0) > 0 and row.get("key")}
+    minima = {}
+    sort = ""
+    def add(key, minimum):
+        if key in by_key:
+            sid = by_key[key]
+            minima[sid] = min(int(stats[sid]["roll"]), max(1, int(minimum)))
+    if slot == "胸甲":
+        need = max(0, spirit(worn) - (remaining or 0))
+        if need:
+            add("spirit", min(50, need))
+        add("life", 80)
+        sort = DEF[max(DEF, key=lambda k: gains.get(k, {}).get("ehp", 0))]
+    elif slot in ("左戒", "右戒", "手套"):
+        axes = ("attack_speed", "cast_speed") if slot == "手套" else (
+            "flat_phys", "flat_cold", "flat_fire", "flat_light", "cast_speed")
+        choices = [k for k in axes if k in by_key and gains.get(k, {}).get("dps", 0) > 0]
+        if not choices:
+            return None
+        key = max(choices, key=lambda k: gains[k]["dps"])
+        add(key, .75 * stats[by_key[key]]["roll"])
+        add("life", 65)
+    else:
+        return None
+    if not minima:
+        return None
+    req = query(raw, dict(name="低预算互补", ids=list(minima), minimums=minima, sort=sort),
+                stats, cap)
+    price = req["query"]["filters"]["trade_filters"]["filters"]["price"]
+    if price.get("option") not in (None, "exalted") or (price.get("min") or 0) > cap:
+        return None
+    price["max"] = min(price.get("max") or cap, cap)
+    return req
+
+
 def coverage_queries(raw, stats):
     """Probe two distinct suffixes per item, only using local pool IDs."""
     elements = {"火焰抗性", "冰霜抗性", "闪电抗性"}

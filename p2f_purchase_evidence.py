@@ -132,6 +132,23 @@ def tradeoffs(before, after, *, confirm=False):
     return issues
 
 
+def efficiency(before, after, cost_ex):
+    """Realized or quoted spend, never the entire cap. No ratio for free changes."""
+    import math
+    if (not isinstance(cost_ex, (float, int)) or not math.isfinite(cost_ex) or cost_ex <= 0
+            or before.get("unverified_skill") or after.get("unverified_skill")):
+        return None
+    delta = gain(before, after)
+    if delta is None:
+        return None
+    return {
+        "dps_per_e": (after["dps_after"] - before["dps_after"]) / cost_ex,
+        "ehp_per_e": (after["ehp_after"] - before["ehp_after"]) / cost_ex,
+        "dps_pct_per_e": delta[0] / cost_ex,
+        "ehp_pct_per_e": delta[1] / cost_ex,
+    }
+
+
 def net(d, e, cost, state):
     # A full budget should buy at least 5 percentage points of weighted improvement.
     weight = {"offense": 0.8, "defense": 0.2}.get(state.get("goal"), 0.5)

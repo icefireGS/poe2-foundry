@@ -282,7 +282,7 @@ def production_choice(record, can_keep, div):
     )["candidate"]
 
 
-def procurement(xml, base, board, entries, groups, profile, level, report, original=None):
+def procurement(xml, base, board, entries, groups, profile, level, report, original=None, *, low_only=False):
     worn = {e["slot"]: e for e in full.targets(xml)[1]}
     before = stats(base)
     s = {
@@ -430,7 +430,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     report["travel_moves"] = list(guided.get("attr_pool", {}).get("moves", {}))
     remaining = base["stats"].get("SpiritUnreserved")
     extra = {}
-    for amount in [0.5, 1, 5, 10, 25]:
+    for amount in ((0.5, 1) if low_only else (0.5, 1, 5, 10, 25)):
         for goal in ["balanced", "offense", "defense"]:
             s.update(goal=goal, budget=units(amount * board["rates"]["divine"]))
             for offer, fit in extra_fits:
@@ -439,12 +439,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 else:
                     offer.pop("fit", None)
             search.reprice(s)
-            plans = []
-            for _ in range(3):
-                plan = solve(dict(s, _rejected=[p["ids"] for p in plans]))
-                if not plan:
-                    break
-                plans.append(plan)
+            primary = solve(s)
+            plans = [primary] if primary else []
             full.panel.regular_control(s, plans)
             full.panel.single_upgrades(s, plans)
             search.complementary(s, plans)
@@ -453,7 +449,15 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 extra[amount] = list(staged.candidates(dict(guided, goal="cost"), remaining))
                 if not extra[amount]:
                     extra[amount] = list(staged.candidates(guided, remaining, partial=True))
-            for plan in extra[amount] + list(staged.candidates(guided, remaining, include_cost=False)):
+            economical = staged.economical(guided, remaining)
+            controls = extra[amount] + list(staged.candidates(guided, remaining, include_cost=False))
+            if economical:
+                controls.append(economical)
+            if goal == "balanced":
+                measured = staged.economical(guided, remaining, measured=True)
+                if measured:
+                    controls.append(measured)
+            for plan in controls:
                 if not any(all(plan.get(k) == q.get(k) for k in ("ids", "runes", "transfers")) for q in plans):
                     plans.append(plan)
             for plan in plans:
@@ -468,7 +472,11 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     rows = batch(xml, trials)
     report["cases"] = []
     standalone = {}
-    for amount, goal, plans in cases:
+    # A cheaper verified alternative can compete in every larger cap. Never borrow
+    # candidates from a higher budget, a different buyer or a different archive.
+    for amount, goal, _ in cases:
+        plans = list({p["token"]: p for limit, _, options in cases if limit <= amount
+                      for p in options if p["total"] <= units(amount * board["rates"]["divine"])}.values())
         record = {
             "budget": amount,
             "goal": goal,
@@ -623,6 +631,7 @@ def evaluate(
     archive=None,
     preview=False,
     quest_preview=False,
+    low_only=False,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -725,7 +734,7 @@ def evaluate(
         report["reservation_preview"] = {"disabled": choice, "baseline": metrics(changed)}
         base = changed
     report["bd_eligible"] = eligible(base)
-    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None)
+    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only)
     return report
 
 

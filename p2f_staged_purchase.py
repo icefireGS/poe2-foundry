@@ -17,7 +17,7 @@ def spirit(item):
 
 def candidates(s, remaining, *, partial=False, include_cost=True):
     """Keep explicit requirements, locks and caps. Test spirit against gains over worn gear."""
-    guide = dict(s, _spirit_balance=remaining)
+    guide = dict(s, _spirit_balance=remaining, _optional_stage=True)
     if partial:
         guide.update(_progressive=True, goal="cost")
     goals = [guide.get("goal", "balanced")]
@@ -27,10 +27,10 @@ def candidates(s, remaining, *, partial=False, include_cost=True):
         try:
             p = solve(dict(guide, goal=goal), allow_shortfall=partial)
         except ValueError as exc:
-            if not partial or "求解超时" not in str(exc):
+            if "求解超时" not in str(exc):
                 raise
             s["notice"] = s.get("notice", "") + "分阶段求解超时，未判定无解。"
-            return
+            continue
         if p and not (p["deferred"] or p["removed_rune_lines"] or p["changes"] or p["extra"]):
             yield p
 
@@ -59,3 +59,50 @@ def progress(before, after):
     if not sum(new) or sum(new) >= sum(old) or any(x > y for x, y in zip(new, old)):
         return None
     return dict(before=old, after=new, reduced=sum(old)-sum(new))
+
+
+def complementary_goals(s):
+    """Use the same hard constraints and listings for every search direction."""
+    directions = ("balanced", "offense", "defense")
+    return [g for g in directions if g != s["goal"]] if s.get("goal") in directions else []
+
+
+def economical(s, remaining, *, measured=False):
+    """One extra affordable trade-off, with final gains measured on the whole set."""
+    from p2f_joint_search import mechanism_review
+    from p2f_purchase_solver import spent, units
+
+    cap = s.get("budget")
+    if cap is None or cap <= spent(s) or s.get("goal") not in ("balanced", "offense", "defense"):
+        return None
+    if remaining is None or s.get("jewels_only"):
+        return None
+    bundles = []
+    for b in s["bundles"]:
+        if b["lock"] is not None:
+            bundles.append(b)
+            continue
+        opts = {"": b["options"][""]}
+        for key, item in b["options"].items():
+            if not key or units(item.get("price_ex")) > cap - spent(s):
+                continue
+            if measured and not (item.get("fit") or {}).get("trial"):
+                continue
+            if mechanism_review({"bundles": [b]}, {"ids": [key]}):
+                continue
+            # Retain movement on this control only. The ordinary solver can still upgrade boots.
+            if b["slot"] == "鞋子" and not b["required"]:
+                continue
+            opts[key] = item
+        bundles.append(dict(b, options=opts))
+    try:
+        plan = solve(dict(s, bundles=bundles, _spirit_balance=remaining, _economy=True, _measured_only=measured))
+    except ValueError as exc:
+        if "求解超时" not in str(exc):
+            raise
+        return None
+    if plan and plan["total"] > spent(s) and not any(
+        plan[k] for k in ("changes", "extra", "deferred", "removed_rune_lines", "res_gaps")
+    ):
+        return plan
+    return None
