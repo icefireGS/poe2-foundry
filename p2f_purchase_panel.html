@@ -210,6 +210,7 @@
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
        (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+depthSelect('active-depth',s.searchDepth)+button('replan','应用条件并重新查价')+'</div>':'')+'</div>';
      if(!s.finalTree&&!s.treeStatus)html+=prefEditor(s.preferences)+floorEditor(s.floors);
+     if(s.unlocatedJewel)html+=note('旧单有珠宝未对应实际孔位，收益可能虚高。请先应用条件并重新查价，再按新方案采购。');
      if(s.snapshotLevel)html+='<div><small>本单角色 · Lv.'+esc(s.snapshotLevel)+' · '+esc(s.snapshotTime||'旧单未记录同步时间')+'</small></div>';
      if(s.otherSnapshot)html+=note('当前绑定快照为 Lv.'+s.otherSnapshot.level+'（'+s.otherSnapshot.time+'）。本单重新查价沿用建单时的角色，使用最新角色请一键生成新方案。');
      if(s.lastRefresh){

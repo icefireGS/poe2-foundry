@@ -113,7 +113,30 @@ def target(slot, item):
     }
 
 
+def generic_jewel(slot):
+    return slot.strip().lower() in ("珠宝", "jewel", "jewels")
+
+
+def bind_jewel_requests(items, worn):
+    """A generic shopping request is a replacement, never proof of an extra socket."""
+    explicit = {slot_of(e) for e in items if not generic_jewel(slot_of(e))}
+    result = []
+    for e in items:
+        if not generic_jewel(slot_of(e)):
+            result.append(e)
+            continue
+        for slot, old in worn.items():
+            if not jewel_slot(slot) or generic_jewel(slot) or slot in explicit:
+                continue
+            if str(old.get("rarity", "")).lower() in ("unique", "relic", "暗金"):
+                continue
+            result.append(dict(e, slot=slot))
+            explicit.add(slot)
+    return result
+
+
 def restrict(items, char, slots):
+    items = bind_jewel_requests(items, char.get("slots") or {})
     items = [dict(e, slot=slot_of(e), is_weapon_swap=True) if slot_of(e) in ws.SWAPS else e for e in items]
     if not slots:
         return items
@@ -1075,8 +1098,36 @@ def preview_resources(context, char, xml, cap):
         return
 
 
+def repair_generic_jewels(s):
+    """Rebind legacy unlocated requests only on a full market refresh."""
+    from copy import deepcopy
+    legacy = [b for b in s["bundles"] if generic_jewel(b["slot"])]
+    if not legacy:
+        return
+    if any(b["lock"] for b in legacy):
+        raise ValueError("旧单已购珠宝没有对应孔位，请先确认实际镶嵌位置并重新同步角色。")
+    actual = [b for b in s["bundles"] if not generic_jewel(b["slot"])]
+    worn = {b["slot"]:b["options"][""] for b in actual
+            if b["lock"] == "" and b["options"][""].get("worn_jewel")}
+    for b in legacy:
+        for e in bind_jewel_requests([b["entry"]], worn):
+            slot = e["slot"]
+            target = next(x for x in actual if x["slot"] == slot)
+            target.update(entry=e, query=deepcopy(b.get("query")), required=False,
+                          lock=b["lock"], core=b.get("core", False))
+            if b.get("scope_paused"):
+                target["scope_paused"] = True
+            worn.pop(slot)
+    if not actual:
+        raise ValueError("未取得可核实的珠宝孔，请先同步角色。")
+    s.update(bundles=actual, current=None, proposal=None)
+    s.pop("attr_pool", None)
+
+
 @getattr(pob_engine, "warm_search", lambda fn: fn)
 def replan(s, failed=None, retry=False, refresh=False):
+    if refresh:
+        repair_generic_jewels(s)
     if retry:
         upgrade_priorities(s)
     refresh_legacy_ratings(s)
@@ -1294,16 +1345,25 @@ def regular_control(s, plans):
 
 
 def rune_ring_trials(s, plans):
-    """Keep other purchases fixed and re-solve sockets for risky high-damage rings."""
+    """Test both the proposed basket and a control without discretionary purchases."""
+    if not plans or s.get("goal") not in ("offense", "balanced", "value"):
+        return
+    anchor = plans[0]
+    control = [key if b["required"] or b["lock"] is not None else ""
+               for b, key in zip(s["bundles"], anchor["ids"])]
+    if control != anchor["ids"]:
+        ring_trials_at(s, plans, {"ids":control}, independent=True)
+    ring_trials_at(s, plans, anchor)
+
+
+def ring_trials_at(s, plans, anchor, independent=False):
+    """Re-solve all socket costs while keeping non-ring slots at the chosen baseline."""
     if s.get("goal") not in ("offense", "balanced", "value") or not plans:
         return
     from p2f_purchase_solver import replacements
-    anchor = plans[0]
     selected = [b["options"][k] for b,k in zip(s["bundles"], anchor["ids"])]
     spare = sum(o.get("holes", 0) for o in selected)
     old = [r for o in selected for r in replacements(o)]
-    if not old:
-        return
     fixed = [dict(b, lock=k) for b,k in zip(s["bundles"], anchor["ids"])]
     limits = depth.budget(s.get("profile"))
     seen = {tuple(p["ids"]) for p in plans}
@@ -1320,8 +1380,6 @@ def rune_ring_trials(s, plans):
             for stat in RES[:3]:
                 base = s["base"][stat] + sum(x["delta"][stat] for x in selected) - selected[i]["delta"][stat]
                 gaps[stat] = max(0, max(75,s.get("floors",{}).get(stat,0)) - base - o["delta"][stat])
-            if not any(gaps.values()):
-                continue
             # An upper bound only. Each actual placement and price is checked by solve().
             if sum(gaps.values()) > 22 * spare + sum(22-r["amount"] for r in old if r["stat"] in gaps):
                 continue
@@ -1334,9 +1392,16 @@ def rune_ring_trials(s, plans):
             if not life:
                 life = sum(int(m[1]) for line in o.get("mods",[]) if (m:=re.search(r"\+(\d+) 生命上限",line)))
             score = attack + o.get("offense_score", 0) + 2*trial.get("dps",0) + min(life, 100)*.12
-            pool.append((-score, o.get("price_ex",0), key))
+            # Reserve trials for rings that fit without an attack-speed or socket tax.
+            # The native PoB check still decides actual sustain and survivability.
+            speed = any("攻击速度" in line for line in o.get("mods", []))
+            pool.append((speed, bool(sum(gaps.values())), -score, o.get("price_ex",0), key))
+        ranked = sorted(pool, key=lambda row: row[2:])
+        steady = sorted(pool)
+        if independent or not any(anchor["ids"]):
+            ranked = list(dict.fromkeys(row for pair in zip(steady, ranked) for row in pair))
         built = 0
-        for _,_,key in sorted(pool)[:limits.probes*3]:
+        for *_,key in ranked[:limits.probes*3]:
             if len(plans) >= limits.final_plans or built >= limits.probes:
                 break
             bundles = fixed.copy()
@@ -2294,6 +2359,7 @@ def view(s):
     }
     if not s:
         return result
+    result["unlocatedJewel"] = any(generic_jewel(b["slot"]) for b in s["bundles"])
     result["snapshotLevel"] = s.get("level")
     result["snapshotTime"] = s.get("character_fetched_at")
     if s.get("character"):
@@ -2607,6 +2673,8 @@ def action(body):
             raise ValueError("暂无采购计划。")
         if s["rev"] in JOBS:
             raise ValueError("PoB 正在计算，请等待本轮完成。")
+        if cmd in ("finish", "accept", "buy", "miss") and any(generic_jewel(b["slot"]) for b in s["bundles"]):
+            raise ValueError("旧单存在未定位珠宝，收益可能虚高，请先应用条件并重新查价。")
         if cmd in ("finish", "accept", "buy") and oils.conflicts(s, s.get("proposal") or s.get("current")):
             raise ValueError("旧方案涂油与目标天赋树重复，请先重算剩余装备。")
         if cmd in ("finish", "accept", "buy") and augments.invalid_placements(

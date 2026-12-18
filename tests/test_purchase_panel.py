@@ -29,6 +29,36 @@ def bundle(slot, *items):
 
 
 class DemandTests(unittest.TestCase):
+    def test_generic_jewels_use_actual_slots_once(self):
+        worn = {"珠宝(孔1)":dict(rarity="unique"), "珠宝(孔2)":dict(rarity="rare"),
+                "珠宝(武器宝石孔)":dict(rarity="rare")}
+        generic = dict(slot="珠宝", name="红玉")
+        exact = dict(slot="珠宝(孔2)", name="蓝玉")
+        rows = panel.restrict([generic,exact], {"slots":worn}, ["珠宝"])
+        self.assertCountEqual([e["slot"] for e in rows],["珠宝(孔2)", "珠宝(武器宝石孔)"])
+        self.assertIn(exact, rows)
+        self.assertEqual(panel.restrict([generic], {"slots":{}}, ["珠宝"]), [])
+        legacy = dict(slot="珠宝", entry=generic, lock=None, query={"query":{}})
+        state = dict(bundles=[legacy]+[dict(slot=k,lock="",options={"":dict(v,worn_jewel=True)})
+                                     for k,v in worn.items()])
+        panel.repair_generic_jewels(state)
+        self.assertEqual([b["lock"] for b in state["bundles"]],["",None,None])
+
+    def test_ring_control_keeps_paid_and_tests_zero_gap(self):
+        zero = dict(delta=dict.fromkeys(panel.RES,0), mods=[])
+        flat = dict(zero, mods=["攻击附加 26 - 43 基础火焰伤害"],price_ex=175)
+        state = dict(goal="offense", budget=30000, paid={"paid":100}, excluded=[],
+                     base=dict.fromkeys(panel.RES,75),
+                     bundles=[dict(slot=slot, lock=lock, required=False, options={"":zero,k:o})
+                              for slot,lock,k,o in [("头盔",None,"helm",zero),
+                                  ("手套","paid","paid",zero),("左戒",None,"ring",flat)]])
+        plans = [dict(ids=["helm","paid","ring"])]
+        def solve_fixed(s):
+            return dict(ids=[b["lock"] for b in s["bundles"]],res_gaps={},deferred=[])
+        with patch.object(panel,"solve",side_effect=solve_fixed):
+            panel.rune_ring_trials(state, plans)
+        self.assertEqual(plans[1]["ids"], ["","paid","ring"])
+
     def test_preference_pools_and_locked_deficits_recompute(self):
         entries = [dict(slot=k, rarity="rare") for k in ("项链", "胸甲", "手套", "珠宝1", "左戒")]
         rows = panel.prefs.validate([dict(id=panel.prefs.search(k)[0]["id"])
