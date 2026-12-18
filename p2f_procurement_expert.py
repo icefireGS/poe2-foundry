@@ -1423,6 +1423,14 @@ def _proactive_rate_limit_sleep(headers: Any) -> None:
 
 # Long background benchmarks may wait through a full exchange quota window.
 _trade_wait_limit = ContextVar("trade_wait_limit", default=45.0)
+_trade_cooldown = {}  # host -> monotonic deadline, no account or cookie material
+
+
+def market_cooldown(url):
+    """Whole seconds before another authenticated query can be sent to this host."""
+    import math
+    host=urllib.parse.urlsplit(url).hostname
+    return max(0,math.ceil(_trade_cooldown.get(host,0)-time.monotonic()))
 
 
 def _trade2_http_json(
@@ -1435,6 +1443,10 @@ def _trade2_http_json(
     """带主动限速感知 + 真实 Retry-After 退避重试的国服 Trade2 请求器，杜绝多部位连查触 429 退回预估档。"""
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     method = "POST" if data is not None else "GET"
+    host=urllib.parse.urlsplit(url).hostname
+    # A new slot or a relaxed query must not bypass a long Retry-After.
+    if host and _trade_cooldown.get(host,0)>time.monotonic():
+        return None
     for attempt in range(max_retries + 1):
         try:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -1445,13 +1457,15 @@ def _trade2_http_json(
                     return None
                 return json.loads(raw)
         except urllib.error.HTTPError as he:
-            if he.code == 429 and attempt < max_retries:
+            if he.code == 429:
                 ra = he.headers.get("Retry-After") if he.headers else None
                 try:
                     wait_s = max(2.5, float(ra) + 0.8) if ra else (4.0 * (attempt + 1))
                 except (TypeError, ValueError):
                     return None
-                if wait_s > _trade_wait_limit.get():
+                if wait_s > _trade_wait_limit.get() or attempt==max_retries:
+                    if host and headers.get("Cookie"):
+                        _trade_cooldown[host]=max(_trade_cooldown.get(host,0),time.monotonic()+wait_s)
                     return None
                 time.sleep(wait_s)
                 continue

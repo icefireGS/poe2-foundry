@@ -408,7 +408,9 @@ def refill(s, indices, payload=None, *, transition=None):
             b["search_rounds"] = 1
         b["search_rounds"] = max(b.get("search_rounds", 1), result.get("rounds", 1))
         if result.get("total") is None or "预估" in result.get("price_source", ""):
-            s["notice"] = "部分市集查询未成功，仅按已取得的挂单计算。"
+            delay=pe.market_cooldown(config.get("base_url") or "https://poe.game.qq.com")
+            s["notice"] = (f"市集限流，约 {delay} 秒后可重新查价。本次仅按已取得的挂单计算。" if delay
+                           else "部分市集查询未成功，仅按已取得的挂单计算。")
             if payload is not None:
                 return False
         elif payload is None or b["entry"].get("swap_role"):

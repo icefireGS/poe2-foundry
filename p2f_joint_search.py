@@ -849,6 +849,8 @@ def upper_band(s):
     available = (s["budget"] - spent(s)) / (10 * div)
     if available < 100 or s.get("goal") == "cost":
         return
+    import p2f_premium as premium
+    caster=premium.caster_setup([dict(x["entry"],slot=x["slot"]) for x in s["bundles"]])
     candidates = []
     for i, b in enumerate(s["bundles"]):
         entry = b["entry"]
@@ -869,6 +871,14 @@ def upper_band(s):
             import p2f_search_planner as planner
             local=pools.for_item(s["profile"],entry,b["slot"])
             stats=local.get("item_stats",{})
+            focused=premium.upgrade_query(b["query"],dict(entry,slot=b["slot"]),local,caster)
+            if focused:
+                # Price a potential centrepiece even on a short first pass.
+                # Supporting slots keep a complementary half-budget search.
+                primary=b["slot"] in ("胸甲","项链","手套","左戒")
+                bands=((.5,1),(.25,.5)) if primary else ((.25,.5),(.5,1))
+                for n,(lo,hi) in enumerate(bands):
+                    candidates.append(((True,0,n,-2 if primary else 0,i),i,premium_query(focused,lo*available,hi*available)))
             route=premium_continuity(dict(entry,slot=b["slot"]),stats,b["options"].get("",{}))
             if route:
                 req=planner.query(b["query"],route,stats,available*div)
@@ -903,21 +913,29 @@ def upper_band(s):
             candidates.append((priority, i, payload))
     effort=depth.budget(s.get("profile"))
     seen=set()
-    for _,i,payload in sorted(candidates,key=lambda v:v[0]):
+    # Allocate one request per eligible slot before the next band. Named
+    # uniques keep priority. Do not spend the full quota on one rich slot.
+    counts={}
+    ordered=[]
+    for priority,i,payload in sorted(candidates,key=lambda v:v[0]):
         key=(i,repr(payload))
         if key in seen:
             continue
         seen.add(key)
+        turn=counts.get(i,0)
+        counts[i]=turn+1
+        ordered.append(((priority[0],turn,*priority[1:]),i,payload))
+    for _,i,payload in sorted(ordered,key=lambda v:v[0])[:effort.probes*3]:
         yield i,payload
-        if len(seen)>=effort.probes*3:
-            break
 
 
 def dense_routes(stats, entry, gaps):
     """Price a complete suffix set when the remaining slots must carry large deficits."""
     import p2f_affix_rules as rules
     slot=entry["slot"]
-    if slot not in SLOTS or sum(max(0,gaps.get(k,0)) for k in RES[:3])<140:
+    deficit=sum(max(0,gaps.get(k,0)) for k in RES[:3])
+    if slot not in SLOTS or deficit<90 or (deficit<140 and not any(
+            gaps.get(k,0)>0 for k in (*ATTR,"spirit"))):
         return
     axes=sorted((k for k in RES[:3] if gaps.get(k,0)>0),key=lambda k:-gaps[k])
     attr=max(ATTR,key=lambda k:gaps.get(k,0))
@@ -931,12 +949,14 @@ def dense_routes(stats, entry, gaps):
                     selected[sid]=min(floor,int(row["roll"]))
                     return True
             return False
-        if with_attr and (gaps.get(attr,0)<20 or not add(lambda r:r.get("key")==attr+"_stack",26)):
+        if with_attr and (gaps.get(attr,0)<10 or not add(lambda r:r.get("key")==attr+"_stack",min(26,gaps[attr]))):
             continue
         for key in axes:
             if len(selected)==3:
                 break
             add(lambda r:r.get("text","").startswith(LABELS[key]+"抗性"),32)
+        if len(selected)==2 and gaps.get("spirit",0)>0:
+            add(lambda r:r.get("key")=="life",90)
         if len(selected)<3 or tuple(selected) in seen:
             continue
         seen.add(tuple(selected))

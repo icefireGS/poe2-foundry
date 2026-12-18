@@ -107,3 +107,49 @@ def marginal(ranked,goal,cash):
         if weight*d+(1-weight)*e<hurdle and max(d,e)<=2*hurdle:
             best=row
     return best[-1]
+
+def upgrade_query(template, entry, local, caster=False):
+    """Complement a broad price page with a legal, slot-specific high-roll search."""
+    import copy
+    import p2f_affix_rules as rules
+    slot=entry["slot"]
+    stats=local.get("item_stats") or {}
+    if not stats or slot not in ("头盔","胸甲","手套","鞋子","腰带","左戒","右戒","项链"):
+        return
+    mandatory=[f.get("id") for g in template["query"].get("stats",[]) if g.get("type")=="and"
+               for f in g.get("filters",[]) if f.get("id") and not f.get("disabled")]
+    axes=[]
+    def choose(test, fraction=.6):
+        for sid,r in sorted(stats.items(),key=lambda item:-float(item[1].get("weight") or 0)):
+            k=r.get("key") or ""
+            if (not sid.startswith("explicit.") or not test(k) or (r.get("roll") or 0)<1
+                    or sid in mandatory or any(x["id"]==sid for x in axes)):
+                continue
+            if rules.fits(mandatory+[x["id"] for x in axes]+[sid],stats,rules.limits(entry)):
+                axes.append(dict(id=sid,value={"min":max(1,int(r["roll"]*fraction),r.get("minimum") or 0)}))
+                return True
+        return False
+    if slot in ("左戒","右戒","手套","项链"):
+        def damage(k):
+            if caster:
+                return k in ("cast_speed","plus_spell_lv","inc_spell","inc_cold","inc_fire","inc_light")
+            return k in ("attack_speed","plus_melee_lv","plus_proj_lv","inc_light","inc_fire","inc_cold") or k.startswith("flat_")
+        choose(damage)
+    if slot=="鞋子":
+        choose(lambda k:k=="boots_ms",.86)
+    choose(lambda k:k=="life" or (slot in ("胸甲","项链") and k=="spirit"))
+    if not axes:
+        return
+    result=copy.deepcopy(template)
+    q=result["query"]
+    # A count group is a soft shortlist. Preserve explicit mandatory and negative filters.
+    q["stats"]=[g for g in q.get("stats",[]) if g.get("type")!="count"]
+    q["stats"].append(dict(type="and",filters=axes))
+    result["sort"]={"stat."+axes[0]["id"]:"desc"}
+    return result
+
+
+def caster_setup(entries):
+    return any(e.get("slot")=="主手武器" and any(k in str(e.get("base_type","")).casefold()
+               for k in ("wand","staff","法杖","长杖")) and "quarterstaff" not in
+               str(e.get("base_type","")).casefold() for e in entries)

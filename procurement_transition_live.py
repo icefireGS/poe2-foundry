@@ -50,7 +50,7 @@ def capture(source,market,out,key,*,cross=False,boots=False):
                 continue
             seen.add(token)
             t=time.monotonic()
-            wait=full.pe._trade_wait_limit.set(180.)
+            wait=full.pe._trade_wait_limit.set(3600.)
             try:
                 page=full.market_page(out,board,True,xml,req,local,e,level)
             finally:

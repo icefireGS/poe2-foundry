@@ -142,7 +142,10 @@ def ordinary_pool(s):
     for b in s["bundles"]:
         opts={k:o for k,o in b["options"].items() if not o.get("premium") or k==b["lock"] or not k}
         base.append(dict(b,options=opts))
-    if any(len(a["options"])<len(b["options"]) for a,b in zip(base,s["bundles"])):
+    # Unaffordable premium offers are already filtered by the LP.
+    cash=None if s.get("budget") is None else s["budget"]-spent(s)
+    if any(k not in a["options"] and (cash is None or round(o.get("price_ex",0)*10)<=cash)
+           for a,b in zip(base,s["bundles"]) for k,o in b["options"].items()):
         return dict(s,bundles=base,_ordinary_only=True)
 
 

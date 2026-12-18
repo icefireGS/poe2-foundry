@@ -1070,10 +1070,51 @@ def _can_split():
         return False
 
 
+def _wide_batch():
+    # Reserve headroom for the game and other concurrent calculations.
+    if not _can_split() or (os.cpu_count() or 1)<12:
+        return False
+    try:
+        info=(ctypes.c_uint64*8)()
+        info[0]=ctypes.sizeof(info)
+        return bool(ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info))) and info[2]>=10*1024**3
+    except (OSError, AttributeError):
+        return False
+
+
 class _Search:
     def __init__(self):
         self.primary = _Worker()
         self.second = None
+        self.extra = []
+        self.solved_models = {}
+        self.verified_rows = {}
+        self.last_base = None
+
+    def measured(self, path, manifest, pin, timeout, keys, base):
+        """Exact injected inputs only. Cache lifetime is one warm_search."""
+        from copy import deepcopy
+        wanted=dict(zip((k for k,_ in manifest),keys,strict=True))
+        if not manifest or len(wanted)!=len(manifest):
+            return self.request(path,manifest,pin,timeout)
+        if self.last_base!=base:
+            self.verified_rows.clear()
+            self.last_base=base
+        known={k:deepcopy(self.verified_rows[key]) for k,key in wanted.items() if key in self.verified_rows}
+        missing=[row for row in manifest if row[0] not in known]
+        # Run at least one row to return fresh base statistics and metadata.
+        result=self.request(path,missing or manifest[:1],pin,timeout)
+        if not result.get("ok"):
+            return result
+        rows=result.get("batch",{})
+        if any(k not in rows for k,_ in (missing or manifest[:1])):
+            return {"ok":False,"error":"PoB 复算结果不完整"}
+        for k,row in rows.items():
+            if len(self.verified_rows)<512 and row.get("stats") and k in wanted:
+                self.verified_rows[wanted[k]]=deepcopy(row)
+        known.update(rows)
+        result["batch"]={k:known[k] for k in wanted}
+        return result
 
     def request(self, path, manifest, pin, timeout):
         if len(manifest) < 28 or (self.second is None and not _can_split()):
@@ -1081,15 +1122,24 @@ class _Search:
         from concurrent.futures import ThreadPoolExecutor
         if self.second is None:
             self.second = _Worker()
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            task = executor.submit(self.second.request, path, manifest[1::2], pin, timeout)
-            first = self.primary.request(path, manifest[::2], pin, timeout)
-            other = task.result()
-        if not first.get("ok"):
-            return first
-        if not other.get("ok"):
-            return other
-        combined = {**first.get("batch", {}), **other.get("batch", {})}
+        workers = [self.primary, self.second]
+        if len(manifest)>=80 and _wide_batch():
+            if not self.extra:
+                self.extra = [_Worker(),_Worker()]
+            workers.extend(self.extra)
+        count=len(workers)
+        with ThreadPoolExecutor(max_workers=count-1) as executor:
+            tasks=[executor.submit(w.request,path,manifest[i::count],pin,timeout)
+                   for i,w in enumerate(workers[1:],1)]
+            first=self.primary.request(path,manifest[::count],pin,timeout)
+            results=[first,*(task.result() for task in tasks)]
+        combined={}
+        for i,result in enumerate(results):
+            if not result.get("ok"):
+                return result
+            if set(result.get("batch",{}))!={k for k,_ in manifest[i::count]}:
+                return {"ok":False,"error":"PoB 分批计算结果不完整"}
+            combined.update(result["batch"])
         if len(combined) != len(manifest) or any(k not in combined for k, _ in manifest):
             return {"ok": False, "error": "PoB 分批计算结果不完整"}
         first["batch"] = {k: combined[k] for k, _ in manifest}
@@ -1099,6 +1149,8 @@ class _Search:
         self.primary.close()
         if self.second:
             self.second.close()
+        for w in self.extra:
+            w.close()
 
 
 def warm_search(fn):
@@ -1143,6 +1195,9 @@ def batch_what_if_pob_xml(
         base_file = td_p / "base.xml"
         base_file.write_text(base_xml, encoding="utf-8")
 
+        import hashlib
+        worker = _session.get()
+        keys = []
         manifest: list[list[str]] = []
         for idx, sc in enumerate(scenarios):
             sid = str(sc.get("id") or f"s{idx}")
@@ -1151,10 +1206,12 @@ def batch_what_if_pob_xml(
             s_file = td_p / f"sc_{idx}.xml"
             s_file.write_text(s_xml, encoding="utf-8")
             manifest.append([sid, str(s_file)])
+            if worker:
+                keys.append(hashlib.sha256(s_xml.encode()).digest())
 
-        worker = _session.get()
         if worker:
-            return worker.request(str(base_file), manifest, pin_group, timeout_sec)
+            return worker.measured(str(base_file),manifest,pin_group,timeout_sec,keys,
+                                   (pin_group,hashlib.sha256(base_xml.encode()).digest()))
         mf_file = td_p / "batch_manifest.json"
         mf_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 

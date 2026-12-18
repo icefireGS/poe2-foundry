@@ -157,6 +157,37 @@ def impossible(s, allow_shortfall):
     return False
 
 
+def _solve_model(model, seconds):
+    """Reuse only identical CBC problems within the active purchase calculation."""
+    import hashlib
+    context=getattr(sys.modules.get("p2f_pob_calc"),"_session",None)
+    session=context.get() if context else None
+    if session is None:
+        return model.solve(lp.PULP_CBC_CMD(msg=False,timeLimit=seconds,threads=0))
+    variables=model.variables()
+    def coeffs(expr):
+        return (expr.constant,tuple((v.name,n) for v,n in expr.items()))
+    spec=(model.sense,tuple((v.name,v.lowBound,v.upBound,v.cat) for v in variables),
+          coeffs(model.objective),tuple((c.sense,coeffs(c)) for c in model.constraints.values()))
+    key=hashlib.sha256(repr(spec).encode()).digest()
+    cache=session.solved_models
+    if key in cache:
+        solution=cache[key]
+        if solution is None:
+            return lp.LpStatusInfeasible
+        for v,value in zip(variables,solution,strict=True):
+            v.varValue=value
+        model.assignStatus(lp.LpStatusOptimal,lp.LpSolutionOptimal)
+        return lp.LpStatusOptimal
+    status=model.solve(lp.PULP_CBC_CMD(msg=False,timeLimit=seconds,threads=0))
+    if len(cache)<1024:
+        if status==lp.LpStatusInfeasible:
+            cache[key]=None
+        elif status==lp.LpStatusOptimal and model.sol_status==lp.LpSolutionOptimal:
+            cache[key]=tuple(v.varValue for v in variables)
+    return status
+
+
 def solve(s, rescue=False, allow_shortfall=False):
     """None means proven infeasible. Never treat a timeout as proof of infeasibility."""
     if not rescue and impossible(s, allow_shortfall):
@@ -410,7 +441,7 @@ def solve(s, rescue=False, allow_shortfall=False):
         model.setObjective(objective)
         # CBC on Windows can deadlock joining a single worker past the elapsed limit.
         # Zero runs serial branch-and-bound in the main thread.
-        status = model.solve(lp.PULP_CBC_CMD(msg=False, timeLimit=2 if economy or s.get("_optional_stage") else 12, threads=0))
+        status = _solve_model(model,2 if economy or s.get("_optional_stage") else 12)
         if status == lp.LpStatusInfeasible:
             return False
         if status != lp.LpStatusOptimal or model.sol_status != lp.LpSolutionOptimal:
@@ -436,7 +467,8 @@ def solve(s, rescue=False, allow_shortfall=False):
     if swaps:
         if not minimize(replaced):
             return None
-        if not minimize(lp.lpSum(y * r["loss"] for y, r in swaps.values())):
+        # A pinned zero replacement count fixes every binary replacement to zero.
+        if lp.value(replaced)>0.5 and not minimize(lp.lpSum(y * r["loss"] for y, r in swaps.values())):
             return None
     if economy:
         scores.append(-50 * cost / max(1, available_cash))

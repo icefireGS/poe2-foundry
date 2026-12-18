@@ -42,7 +42,7 @@ def capture(source, folder, key, *, locked=()):
         offers = pool[cat] = {}
         for lo,hi,req in orders:
             start=time.monotonic()
-            token=full.pe._trade_wait_limit.set(180.0)
+            token=full.pe._trade_wait_limit.set(3600.0)
             try:
                 page=full.market_page(folder,board,True,xml,req,local,e,level)
             except RuntimeError as exc:
@@ -113,7 +113,7 @@ def supplement(source, folder, key):
             req=full.pe.planner.query(raw,route,stats,cap)
             req["sort"]={"price":"asc"}
             start=time.monotonic()
-            token=full.pe._trade_wait_limit.set(180.0)
+            token=full.pe._trade_wait_limit.set(3600.0)
             try:
                 page=full.market_page(out,board,True,xml,req,local,e,level)
             finally:
