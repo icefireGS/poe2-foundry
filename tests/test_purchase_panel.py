@@ -130,6 +130,42 @@ class PanelTests(unittest.TestCase):
     def do(self, op, i=0, amount=0):
         return panel.action({"rev": panel.read()["rev"], "action": op, "i": i, "amount": amount})
 
+    def test_reprice_current_scope(self):
+        s = self.start(bundle("左戒", gear("paid", 5)), bundle("手套", gear("old", 3)),
+                       bundle("头盔", gear("helm", 2)))
+        s["paid"]["paid"] = 50
+        s["bundles"][0]["lock"] = "paid"
+        s["bundles"][2]["lock"] = ""
+        s["scope"] = ["左戒", "手套"]
+        s["rawWornRes"] = {"fire": 90}
+        panel.save(s)
+        request = dict(action="replan", rev=s["rev"], slots=["头盔"], goal="offense",
+                       searchDepth="high", allowOwned=False, allowFinishing=False,
+                       allowAnoint=False, uncapped={"fire": 110})
+        self.fetch.reset_mock()
+        view = panel.action(request)
+        self.assertTrue(self.fetch.called)
+        self.assertEqual(view["planScope"], ["头盔"])
+        self.assertEqual(view["spent"], 50)
+        self.assertEqual(view["goalRequest"], "offense")
+        self.assertEqual(view["searchDepth"], "high")
+        self.assertFalse(any(view["orderOptions"].values()))
+        self.assertEqual(panel.scope(), [])
+        state = panel.read()
+        self.assertEqual(state["resCorrection"], ["+20% to Fire Resistance"])
+        self.assertEqual([b["lock"] for b in state["bundles"]], ["paid", "", None])
+        self.assertNotIn("old", state["bundles"][1]["options"])
+        with self.assertRaises(ValueError):
+            panel.action(request)
+        undone = self.do("undo", 0)
+        self.assertEqual(panel.read()["bundles"][0]["lock"], "")
+        self.assertEqual(undone["spent"], 0)
+        panel.action(dict(request, slots=[], rev=undone["rev"], uncapped={}))
+        state = panel.read()
+        self.assertEqual(state["base"]["fire"], 75)
+        self.assertEqual(state["resCorrection"], [])
+        self.assertEqual([b["lock"] for b in state["bundles"]], [None, None, None])
+
     def test_unique_budget_transition_and_refresh(self):
         amulet = bundle("项链", gear("expensive", 300))
         amulet["entry"].update(name="目标项链", rarity="unique")

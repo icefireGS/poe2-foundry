@@ -296,7 +296,7 @@ def replace_market(s, b):
         return
     status[b["slot"]] = "ok"
     b["options"] = {k: o for k, o in b["options"].items()
-                    if not k or k in s["paid"] or o.get("owned_location")}
+                    if not k or k in s["paid"] or k == b["lock"] or o.get("owned_location")}
 
 
 def refill(s, indices, payload=None, *, transition=None):
@@ -784,7 +784,7 @@ def refresh_pool_queries(s):
     previous = profile.get("affix_pools")
     if not previous:
         pools.assign(profile, pools.collect(entries, db))
-    elif previous.get("version") != 2 or any(
+    elif previous.get("version") != 2 or any(e["slot"] not in previous.get("slots", {}) for e in entries) or any(
             "explicit.stat_2704225257" in group.get("stats", {}) and not group.get("special")
             for group in previous.get("categories", {}).values()) or any(
             pools.category(e) in pools.unique.NAMES
@@ -1129,7 +1129,7 @@ def replan(s, failed=None, retry=False, refresh=False):
         # Drop stale listings even when a market request fails. Rescue cannot use them either.
         for b in s["bundles"]:
             b["options"] = {k: o for k, o in b["options"].items()
-                            if not k or k in s["paid"] or o.get("owned_location")}
+                            if not k or k in s["paid"] or k == b["lock"] or o.get("owned_location")}
         s["current"] = None
         s.pop("oil_market", None)
         s.pop("augment_market", None)
@@ -2319,11 +2319,15 @@ def view(s):
         retired=s["retired"],
         changes=[],
         planScope=s["scope"],
+        orderOptions=dict(owned=s.get("allow_owned", True), finishing=s.get("allow_finishing", True),
+                          anoint=s.get("allow_anoint", True)),
+        orderSlots=list(dict.fromkeys("珠宝" if jewel_slot(b["slot"]) else b["slot"] for b in s["bundles"])),
         fullyPaid=fully_paid(s),
         previousArchived=bool(s.get("previous_order")),
         searches=[dict(b["exploration"],slot=b["slot"]) for b in s["bundles"] if b.get("exploration")],
         relaxed=[f"{b['slot']} · {b['search_rounds']} 轮" for b in s["bundles"] if not b.get("exploration") and b.get("search_rounds", 1) > 1],
-        requiredSlots=s.get("required_slots", []),
+        requiredSlots=[k for k in s.get("required_slots", [])
+                       if not s["scope"] or k in s["scope"] or (jewel_slot(k) and "珠宝" in s["scope"])],
         manualRes=s.get("manualRes", {}),
         panelCheck=s.get("panelCheck"),
         affixIssues=[],
@@ -2491,6 +2495,62 @@ def start_tree(s):
     threading.Thread(target=worker, name="P2F-PoB-tree", daemon=True).start()
 
 
+def apply_order_scope(s, body):
+    """Edit this order without replacing its paid ledger or another order's defaults."""
+    slots = validate_scope(body["slots"])
+    before = set(s["scope"] or SCOPE_SLOTS)
+    allowed = set(slots or SCOPE_SLOTS)
+    manual = resistance.validate(body.get("uncapped", s.get("manualRes", {})))
+    reported = s.get("reportedRes", {})
+    raw = s.get("rawWornRes") or {}
+    if manual != s.get("manualRes", {}):
+        for key in set(s.get("manualRes", {})) | set(manual):
+            if key in manual and manual[key] < reported.get(key, 0):
+                raise ValueError("未封顶总抗不能低于角色生效抗性。")
+            s["base"][key] = manual.get(key, reported.get(key, 0))
+        s["manualRes"] = manual
+        s["resCorrection"] = [
+            f"{manual[k] - raw[k]:+g}% to {element} Resistance"
+            for k, element in zip(resistance.KEYS, resistance.ELEMENTS)
+            if k in manual and raw.get(k) is not None and manual[k] != raw[k]
+        ]
+    for field, param in (("allow_owned","allowOwned"), ("allow_finishing","allowFinishing"),
+                         ("allow_anoint","allowAnoint")):
+        if param in body:
+            s[field] = body[param] is True
+    available = set()
+    for b in s["bundles"]:
+        part = "珠宝" if jewel_slot(b["slot"]) else b["slot"]
+        available.add(part)
+        if b["lock"]:
+            continue
+        if part not in allowed:
+            if b["lock"] is None:
+                b.update(lock="", scope_paused=True, prior_required=b["required"], required=False)
+        elif b["lock"] == "" and (b.get("scope_paused") or part not in before):
+            if not b.get("query"):
+                db = getattr(sys.modules.get("web_ui"), "DB", None)
+                b["query"] = sl._build_trade2_query(
+                    b["entry"], s["tier"], db, sl._load_cn_stats_map(), sl._load_cn_items_index(),
+                    max_req_level=s["level"])[0]
+            if not b.get("query"):
+                raise ValueError(f"{b['slot']} 缺少可用的市集查询，请补充目标装备。")
+            b["lock"] = None
+            b["required"] = b.pop("prior_required", False)
+            b.pop("scope_paused", None)
+    missing = [k for k in slots if k not in available and k not in before]
+    if missing:
+        raise ValueError("本单没有以下部位的角色或目标数据，请重新生成方案：" + "、".join(missing))
+    s["scope"] = slots
+    active = [b for b in s["bundles"] if b["lock"] is None]
+    s["jewels_only"] = bool(active) and all(jewel_slot(b["slot"]) for b in active)
+    for b in s["bundles"]:
+        b["options"] = {k:o for k,o in b["options"].items()
+                        if not k or k in s["paid"] or k == b["lock"] or not o.get("owned_location")}
+    s.pop("owned_note", None)
+    s.pop("attr_pool", None)
+
+
 def apply_conditions(s, body):
     goal = body.get("goal", s["profile"].get("goal_request", "auto"))
     preferences = prefs.validate(body["preferences"], SCOPE_SLOTS) if "preferences" in body else s.get("preferences", [])
@@ -2607,6 +2667,8 @@ def action(body):
                     raise ValueError("本单不限预算。")
                 s["budget"] += money(body)
             apply_conditions(s, body)
+            if cmd == "replan" and "slots" in body:
+                apply_order_scope(s, body)
             if s.get("league") and s.get("allow_owned", True):
                 import p2f_owned
 
@@ -2625,7 +2687,11 @@ def action(body):
                 original = units(b["options"][key]["price_ex"])
                 p["total"] += original - s["paid"].pop(key)
                 b["lock"] = None
-                if s["blocked"] or (s["budget"] is not None and p["total"] > s["budget"]):
+                part = "珠宝" if jewel_slot(b["slot"]) else b["slot"]
+                outside = bool(s.get("scope")) and part not in s["scope"] and b["slot"] not in s["scope"]
+                if outside:
+                    b.update(lock="", scope_paused=True, prior_required=b["required"], required=False)
+                if outside or s["blocked"] or (s["budget"] is not None and p["total"] > s["budget"]):
                     replan(s, retry=True, refresh=True)
             elif cmd == "buy" and b["lock"] is None and not s["blocked"]:
                 actual = 0 if b["options"][key].get("owned_location") else money(body)

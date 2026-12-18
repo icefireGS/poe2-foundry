@@ -17,7 +17,26 @@
 #purchase summary,#purchase label {cursor:pointer}
 #purchase progress {width:100%;height:4px;accent-color:var(--gold);display:block;margin:5px 0 12px}
 #purchase select {background:#1b1e23;color:inherit;border:1px solid #705d42;border-radius:5px;padding:5px 8px;font:inherit}
-#purchase .scopegrid {display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:12px;padding:12px 0}
+#purchase .scopegrid,#purchase .configgrid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(134px,100%),1fr));gap:8px}
+#purchase .configgrid {grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr))}
+#purchase .configgrid select {display:block;width:100%;margin-top:4px;color:var(--text)}
+#bd-shop #purchase .configgrid label,#purchase .configgrid label {margin:0;font-size:13px}
+#purchase .editor {display:grid;gap:12px}
+#purchase .editor details {margin:0;padding:9px 12px}
+#purchase .editor summary {padding:0;min-height:0}
+#purchase .editor label.pick {display:flex;flex-direction:row;align-items:center;gap:9px;margin:0;padding:10px;border:1px solid var(--border);background:var(--bg-deep);border-radius:7px;color:var(--text);font-size:13px;line-height:1.4}
+#purchase .editor .pick input[type=checkbox] {margin:0;flex:none;width:16px;height:16px;accent-color:var(--gold)}
+#purchase .editor .pick:has(:checked) {color:var(--gold-strong);background:var(--gold-dim);border-color:var(--gold);font-weight:600}
+#purchase .editor .pick:hover,#purchase .editor .pick:focus-within {border-color:var(--gold-strong)}
+#purchase .editor .pick:has(:disabled) {opacity:.5;cursor:default}
+#purchase .editor .submit {display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:12px}
+#purchase .editor .submit .primary {background:#dfb574;color:#19150f;font-weight:700;padding:8px 16px}
+#purchase .bill {margin:14px 0;padding:12px 15px;border:1px solid var(--gold-border);border-radius:9px;background:var(--gold-dim);font-variant-numeric:tabular-nums}
+#purchase .bill .ph {padding:0 0 9px}
+#purchase .bill .price {font-size:17px;color:var(--gold-strong)}
+#purchase .charge {display:grid;align-items:center;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;border-top:1px solid var(--gold-border);padding:8px 0;overflow-wrap:anywhere}
+#purchase .charge span:first-child {padding:2px 6px;border-radius:4px;background:var(--bg-deep);font-size:12px}
+#purchase .charge b {white-space:nowrap}
 #purchase input {accent-color:var(--gold)}
 #purchase .pref-results {max-height:155px;overflow:auto;display:grid;gap:3px}
 #purchase .pref-results button {text-align:left;white-space:normal}
@@ -94,6 +113,28 @@
      }catch(err){if(seq===searchSeq)box.textContent=err.message}
    },180);
  });
+ function expenseSummary(){
+   const lines=[];
+   let accounted=0;
+   function charge(kind,title,cost,paid=false){
+     if(!(cost>0))return;
+     accounted+=cost;
+     const color=paid?'good':'gold';
+     lines.push('<div class="charge"><span class="'+color+'">'+esc(kind)+'</span><span>'+esc(title)+'</span><b class="'+color+'">'+money(cost)+'</b></div>');
+   }
+   charge('已付','本单累计支出',s.spent,true);
+   for(const r of s.rows)if(!r.paid&&!r.owned)charge('采购',r.slot+' · '+r.name,r.price);
+   for(const f of s.finishes||[])charge('加工',f.slot+' · '+f.material+' × '+f.count,f.cost);
+   for(const g of s.runes||[]){
+     const slots=[...new Set((s.placements||[]).filter(x=>x.name===g.name).map(x=>x.slot))];
+     charge('增幅器',((g.slot||slots.join(' / '))? (g.slot||slots.join(' / '))+' · ':'')+g.name+' × '+g.cnt,Math.round(g.cost_ex*10));
+   }
+   if(s.anoint)charge('涂油','项链 · '+s.anoint.name,s.anoint.cost);
+   return '<section class="bill"><div class="ph"><b>预计总支出　<span class="price">'+money(s.total)+'</span></b>'+
+     '<b>还需支付　'+money(Math.max(0,s.total-s.spent))+'</b></div>'+lines.join('')+
+     (accounted!==s.total?'<small>分项与总额差值 '+money(s.total-accounted)+'，请核对报价。</small><br>':'')+
+     '<small>以上金额已计入总支出。常规打孔免费，保留现穿和取用自用装备不收购入费。</small></section>';
+ }
  function draw(){
    if(!s.slots){root.textContent=error;return}
    const depthSelect=(id,value)=>'<label> 搜索档位 <select id="'+id+'" title="高档扩大市集探索和 PoB 试算范围，耗时更长，不改变货币预算"><option value="low">低档 · 常规</option><option value="high" '+(value==='high'?'selected':'')+'>高档 · 深搜（耗时更长）</option></select></label>';
@@ -101,7 +142,7 @@
    const elements={fire:'火',cold:'冰',light:'电',chaos:'混'};
    const resistanceRow=group=>Object.keys(elements).map((k,i)=>elements[k]+' '+(group.res?.[i]??'—')+' / '+(group.resTotal?.[i]??'—')).join('　');
    const deferred=s.deferred||[];
-   const nextScope=s.rev&&[...s.scope].sort().join()!==[...s.planScope].sort().join();
+   const selected=s.rev?s.planScope:s.scope;
    const done=(s.rows||[]).filter(x=>x.paid).length;
    const budgetLabel=s.div>0&&s.budget>=10*s.div
      ? (s.budget/(10*s.div)).toLocaleString('zh-CN',{maximumFractionDigits:2})+' D · '+money(s.budget)
@@ -112,7 +153,7 @@
      (s.pending?'补救方案':'采购进度')+' '+done+'/'+(s.rows.length+deferred.length);
    shortcut.textContent=(busy||progressText)+' ↗';
    shortcut.title=s.rev?'打开采购方案':'打开采购范围和武器比价';
-   let html='<div class="ph"><div class="pa">'+button('scopeEdit',edit?'关闭选择':(nextScope?'下次采购范围 · ':'采购范围 · ')+(s.scope.join(' / ')||'全部'))+
+   let html='<div class="ph"><div class="pa">'+button('scopeEdit',edit?'关闭选择':'采购范围 · '+(selected.join(' / ')||'全部'))+
        button('weaponToggle','武器比价')+
        (!s.rev?'<small>'+esc(s.goals?.[s.preference]||'专家建议')+'</small>':'')+
        (s.rev?'<small class="gold">'+esc(progressText)+'</small>':'')+
@@ -146,13 +187,22 @@
      }
      html+='</div>';
    }else if(edit){
-     html+='<div class="pc"><b>下一份清单</b>　优化方向　'+goalSelect('next-goal',s.preference)+depthSelect('next-depth',s.nextDepth)+prefEditor(s.nextPreferences)+floorEditor(s.nextFloors)+'<br><b>允许采购哪些部位？</b><br><small>勾选后按机制和预算择优购买，可保留现穿或空位。备用武器按已核实的功能、指定武器条件或对应部位词条选购，否则默认保留。不勾选表示全部。主手武器和副手属于第 1 组。</small><div class="scopegrid">'+
-       s.slots.map((k,i)=>'<label><input type="checkbox" value="'+i+'" '+(s.scope.includes(k)?'checked':'')+'>'+esc(k)+'</label>').join('')+
-       '</div><label><input id="allow-owned" type="checkbox" '+(s.allowOwned?'checked':'')+'> 纳入 P2V 自用页装备（零购入价）</label><label><input id="allow-finish" type="checkbox" '+(s.allowFinishing?'checked':'')+'> 自用做装 · 确定性加工参与总预算</label><label><input id="allow-anoint" type="checkbox" '+(s.allowAnoint?'checked':'')+'> 项链涂油参与总预算（含保留的项链）</label><details><summary>现穿未封顶总抗（选填，仅下一单）</summary><small>填游戏角色面板总值，含生效部分，不填溢出值。按现穿差额校准本单 PoB，假设差额固定。留空按 WeGame 生效值保守估算。</small><div class="pa">'+
-       Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(s.uncapped?.[k])+'">%</label>').join('')+
-       '</div></details><div class="pa">'+button('scope','保存设置' ,'','primary')+button('all','清空选择')+'</div></div>';
+     const opts=s.orderOptions||{owned:s.allowOwned,finishing:s.allowFinishing,anoint:s.allowAnoint};
+     const toggle=(id,label,on)=>'<label class="pick"><input type="checkbox" id="'+id+'" '+(on?'checked':'')+'>'+label+'</label>';
+     const locked=s.rev&&(s.finalTree||s.treeStatus);
+     const resist=s.rev?s.manualRes:s.uncapped;
+     html+='<div class="pc editor"><div class="ph"><b>'+(s.rev?'当前采购单 · 调整条件':'新采购单 · 默认条件')+'</b><small>'+(s.rev?'预算 '+budgetLabel+' · 已付 '+money(s.spent):'生成采购单时生效')+'</small></div>'+
+       '<div class="configgrid"><label>优化方向'+goalSelect('next-goal',s.rev?s.goalRequest:s.preference)+'</label>'+depthSelect('next-depth',s.rev?s.searchDepth:s.nextDepth)+'</div>'+
+       '<div class="ph"><b>允许采购的部位　<span class="gold" id="picked"></span></b>'+button('all','恢复全部')+'</div>'+
+       '<div class="scopegrid">'+s.slots.map((k,i)=>'<label class="pick"><input type="checkbox" value="'+i+'" '+(selected.includes(k)?'checked ':'')+
+       (s.orderSlots&&!s.orderSlots.includes(k)&&!selected.includes(k)?'disabled title="本单缺少该部位数据"':'')+'>'+esc(k)+'</label>').join('')+'</div>'+
+       '<small>不勾选时按全部可用部位查价。勾选后仍可保留现穿或空位，已购装备保持锁定。备用武器按用途选购。</small>'+
+       '<div class="configgrid">'+toggle('allow-owned','P2V 自用装备 · 零购入价',opts.owned)+toggle('allow-finish','确定性加工计入预算',opts.finishing)+toggle('allow-anoint','项链涂油计入预算（含现穿）',opts.anoint)+'</div>'+
+       prefEditor(s.rev?s.preferences:s.nextPreferences)+floorEditor(s.rev?s.floors:s.nextFloors)+
+       '<details><summary>现穿未封顶总抗 · 选填</summary><small>填写面板总抗，含生效部分。留空使用 WeGame 数据。</small><div class="pa">'+
+       Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(resist?.[k])+'">%</label>').join('')+
+       '</div></details><div class="submit">'+(locked?'天赋已锁定或正在计算，请先返回采购。':'<small>'+(s.rev?'重新查询未锁定部位，更新本单':'当前没有采购单')+'</small>'+button('scope',s.rev?'应用条件并重新查价':'保存默认条件','','primary'))+'</div></div>';
    }else if(s.rev){
-     if(nextScope)html+=note(s.fullyPaid?'下方是已购齐的原单。新采购生成后自动归档，预算独立。':'下方仍是原单，修改采购范围只对新订单生效。');
      if(s.previousArchived)html+='<small>上一单已归档，已付款不计入本单预算。</small>';
      html+='<div class="pc"><div class="ph"><b>'+esc(s.build||'装备采购')+'</b><small>'+esc(s.planScope.join(' / ')||'按构筑')+' · 1 D ≈ '+esc(s.div)+' E</small></div>'+
        '<div class="ph money"><span>预算 '+budgetLabel+'</span><span>已付 '+money(s.spent)+'</span><b class="gold">余额 '+money(s.budget==null?null:s.budget-s.spent)+'</b></div>'+
@@ -313,10 +363,10 @@
         html+='<div class="pr"><div class="grow" title="'+esc([...r.mods,r.tag].join('\n'))+'"><small>'+esc(r.slot+(r.owned?' · '+r.owned:''))+'</small><br>'+esc(r.name)+(r.function?'<br><small>'+esc(r.function)+'</small>':'')+(r.contribution?'<br><small>'+esc(r.contribution)+'</small>':'')+fitDetail()+'</div>'+
           (r.weapon?.dps?'<small>物理 '+esc(r.weapon.pdps)+' · 元素 '+esc(r.weapon.edps)+' · 总 DPS '+esc(r.weapon.dps)+'</small>':'')+'<span class="money">'+money(r.price)+'</span><div class="pa">'+ops+'</div></div>';
      }
+     if(s.total!=null&&(!s.blocked||s.pending))html+=expenseSummary();
      if(s.stats&&(!s.blocked||s.pending)&&!s.finalTree){
         const a=s.stats;
-        html+='<div class="pr"><b>预计总支出 '+money(s.total)+'</b><small>含加工、增幅器与涂油 · 常规打孔免费</small></div>'+
-         '<div>采购估算　'+Object.keys(elements).map(k=>elements[k]+' '+((s.limitedRes||[]).includes(k)?'≥':'')+a[k]+'%').join('　')+'</div>'+
+        html+='<div>采购估算　'+Object.keys(elements).map(k=>elements[k]+' '+((s.limitedRes||[]).includes(k)?'≥':'')+a[k]+'%').join('　')+'</div>'+
          (s.limitedRes?.length?'<small>≥ 表示 WeGame 未提供溢出值，按生效抗性估算。可在采购范围填写现穿总抗。</small>':'')+
          (Object.keys(s.manualRes||{}).length?'<small>手填现穿总抗　'+Object.entries(s.manualRes).map(([k,v])=>elements[k]+' '+esc(v)+'%').join('　')+'</small>':'')+
          (a.chaos<s.chaos?'<small>混抗低于目标 '+s.chaos+'%，当前方案优先保证三元素抗性。</small>':'')+
@@ -360,6 +410,7 @@
    }
    if(!s.rev&&!edit&&!weaponOpen)html+=note('暂无采购单。可在一键方案中填写预算并生成方案，或在聊天中提出采购需求。');
    root.innerHTML=html;
+   updateCount();
  }
  async function load(auto=false){
    if(busy)return;
@@ -373,6 +424,14 @@
      if(ready)await window.p2fShowPurchaseTree?.(s.finalTree.plan);
    }catch(e){error='采购面板加载失败，请刷新。';draw()}
  }
+ function updateCount(){
+   const out=root.querySelector('#picked');
+   if(out){
+     const count=root.querySelectorAll('.scopegrid input:checked').length;
+     out.textContent=count?'已选 '+count+' 项':'全部可用部位';
+   }
+ }
+ root.addEventListener('change',updateCount);
  root.onclick=async e=>{
    const b=e.target.closest('button[data-op]');if(!b||busy)return;
    error='';
@@ -404,7 +463,7 @@
    }
    if(action==='scopeEdit')weaponOpen=false;
    if(action==='scopeEdit'){edit=!edit;draw();return}
-   if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);return}
+   if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);updateCount();return}
    const req={action,i,rev:s.rev};
    if(action==='finish'&&s.deferred?.length)req.allow_partial=true;
    if(['goal','replan','scope','increase','miss','confirm_reservation','reset_reservation'].includes(action)){
@@ -426,6 +485,10 @@
    }
    if(action==='scope')req.allowAnoint=root.querySelector('#allow-anoint').checked;
    if(action==='scope')req.slots=Array.from(root.querySelectorAll('.scopegrid input:checked'),x=>s.slots[x.value]);
+   if(action==='scope'){
+      if(![...root.querySelectorAll('[data-res],[data-floor]')].every(x=>x.reportValidity()))return;
+      if(s.rev)req.action='replan';
+   }
    if((action==='buy'&&!s.rows.find(x=>x.i===i)?.owned)||action==='increase'){
       const price=action==='buy'?s.rows.find(x=>x.i===i).price/10:'';
       const amount=prompt(action==='buy'?'确认实付金额（E）':'追加预算（E）',price);
@@ -435,7 +498,7 @@
    }
    if(action==='confirm_reservation'&&!confirm((s.reservationCandidate.transition?'确认模拟过渡配置「':'确认模拟停用「')+s.reservationCandidate.skill+'」并重新查价？请核对触发、增益与充能依赖。此操作只影响本单。'))return;
    if(action==='archive'&&!confirm('归档后保留本地记录，新计划将独立记账。继续吗？'))return;
-   busy=['replan','increase','goal','confirm_reservation','reset_reservation'].includes(action)?'正在重算各部位权重并重新查价…':action==='miss'?'正在匹配装备并核算整套方案…':'正在保存…';
+   busy=['replan','increase','goal','confirm_reservation','reset_reservation'].includes(req.action)?'正在重算各部位权重并重新查价…':action==='miss'?'正在匹配装备并核算整套方案…':'正在保存…';
    ++counter;draw();
    try{
       const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify(req)});
