@@ -435,10 +435,12 @@ def parse(raw, stat_id=""):
         text,
     ):
         return Parsed("local", sid)
+    if m := re.fullmatch(r"(?:属性|能力值)需求降低(\d+)%", compact):
+        return Parsed("item", sid, item=f"{m[1]}% reduced Attribute Requirements")
     if text == "没有物理伤害":
         return Parsed("weapon", sid)
     if re.fullmatch(
-        r"(?:物品稀有度|照亮范围)提高\s*\d+%|属性需求降低\s*\d+%|具有\s*\d+\s*个咒符[栏位]|镶嵌宝石|获得\s*\d+\s*个额外技能栏位",
+        r"(?:物品稀有度|照亮范围)提高\s*\d+%|具有\s*\d+\s*个咒符[栏位]|镶嵌宝石|获得\s*\d+\s*个额外技能栏位",
         text,
     ):
         return Parsed("utility", sid)

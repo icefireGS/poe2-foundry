@@ -350,6 +350,11 @@ def measure(plans, xml, goal, cap, state):
 
 
 def prepare(entries, profile, xml, cap, state=None):
+    entries = list(entries)
+    standard = {}
+    if budget(profile) is HIGH:
+        low = dict(profile, search_depth="low")
+        standard = prepare(entries, low, xml, cap, dict(state or {}, profile=low))
     plans = {}
     for e in entries:
         slot = e["slot"]
@@ -387,6 +392,7 @@ def prepare(entries, profile, xml, cap, state=None):
             if candidate:
                 first.append(candidate)
         result[slot] = {
+            "standard": standard.get(slot),
             "rows": first + [r for r in ordered_rows if r not in first],
             "stats": stats,
             "limit": min(effort.single_slot, allowance // n + int(index < allowance % n)),
@@ -425,6 +431,9 @@ def query(base, route, stats, cap, factor=0.55):
 
 def explore(base, plan, fetch, cap, goal, unavailable, worn):
     """Only called for auto-generated filters. Never rewrite a targeted refill."""
+    deep = plan if plan.get("standard") else None
+    if deep:
+        plan = deep["standard"]
     stats = plan["stats"]
     queue = [(r, 0.85 if r["name"] == "高阶核心与空位" else 0.55) for r in plan["rows"]]
     pool, used, history = {}, set(), []
@@ -437,7 +446,16 @@ def explore(base, plan, fetch, cap, goal, unavailable, worn):
     partial = False
     limit = plan["limit"]
     shared = plan.get("shared", {})
-    while (pending or queue) and len(history) <= limit:
+    while True:
+        if not (pending or queue) or len(history) > limit:
+            if not deep:
+                break
+            plan, deep = deep, None
+            stats = plan["stats"]
+            limit, shared = plan["limit"], plan.get("shared", {})
+            queue = [(r, 0.85 if r["name"] == "高阶核心与空位" else 0.55) for r in plan["rows"]]
+            if not queue or len(history) > limit:
+                break
         route, factor = (pending or queue).pop(0)
         payload = query(base, route, stats, cap, factor) if route else base
         signature = json.dumps(payload, sort_keys=True)
@@ -489,7 +507,7 @@ def explore(base, plan, fetch, cap, goal, unavailable, worn):
             }.get(route["sort"])
             name = route["name"] + ("·" + axis if axis else "")
             if route in plan["rows"]:
-                covered.add(plan["rows"].index(route))
+                covered.add((tuple(route["ids"]), route["sort"], route["loose"]))
         filters = (payload["query"].get("stats") or [{}])[0].get("filters", [])
         labels = [
             stats[f["id"]]["text"]
@@ -540,7 +558,7 @@ def explore(base, plan, fetch, cap, goal, unavailable, worn):
     out["exploration"] = {
         "history": history,
         "covered": len(covered),
-        "planned": len(plan["rows"]),
+        "planned": len(covered | {(tuple(r["ids"]), r["sort"], r["loose"]) for r in plan["rows"]}),
         "eligible": len(eligible),
         "unique": len(pool),
         "upgrades": len(upgrades),

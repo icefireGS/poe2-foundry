@@ -148,7 +148,11 @@ def skill_check(xml, actual):
     return bool(
         actual
         and any(
-            g.get("nameSpec") == actual
+            (
+                g.get("nameSpec") == actual
+                or (g.get("nameSpec"), actual) == ("Demon Magus", "Summon Demon Magus")
+            )
+            and "SupportGem" not in g.get("gemId", "")
             and g.get("enabled") != "false"
             and not g.get("skillId", "").startswith("Support")
             for g in group.findall("Gem")
@@ -397,7 +401,7 @@ def evaluate(directory, swaps=False):
         matrix = all_slots(xml.read_text("utf8"))
         if [r["depth"] for r in data["runs"]] != ["low", "high"]:
             raise ValueError("Incomplete low/high pair: " + f.stem)
-        actual = actual_panel(xml.read_text("utf8")) if skill_ok and swaps else None
+        actual = actual_panel(xml.read_text("utf8")) if skill_ok and swaps and data.get("dps") else None
         for run in data["runs"]:
             if set(run["slots"]) != set(SLOTS) or any("error" in v for v in run["slots"].values()):
                 raise ValueError(f"Missing routes in {f.name}")
@@ -422,7 +426,7 @@ def evaluate(directory, swaps=False):
                 "eligible": sum(v["eligible"] for v in run["slots"].values()),
                 "cases": rows,
             }
-            if skill_ok and swaps:
+            if skill_ok and swaps and data.get("dps") and data["dps"] > 0:
                 result["swaps"] = compare_swaps(
                     xml.read_text("utf8"),
                     fixture(run, pool, int(data["overview"]["level"]), run["depth"]),

@@ -270,7 +270,9 @@ def solve(s, rescue=False, allow_shortfall=False):
         if not len(objective):
             return True
         model.setObjective(objective)
-        status = model.solve(lp.PULP_CBC_CMD(msg=False, timeLimit=12, threads=1))
+        # CBC on Windows can deadlock joining a single worker past the elapsed limit.
+        # Zero runs serial branch-and-bound in the main thread.
+        status = model.solve(lp.PULP_CBC_CMD(msg=False, timeLimit=12, threads=0))
         if status == lp.LpStatusInfeasible:
             return False
         if status != lp.LpStatusOptimal or model.sol_status != lp.LpSolutionOptimal:

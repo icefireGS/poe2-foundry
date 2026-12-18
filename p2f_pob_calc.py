@@ -753,13 +753,38 @@ local function extract_snapshot(build)
     return mainName, '{{' .. table.concat(parts, ", ") .. '}}', tdps, cdps, idps, ddps, avg, spd, mcost, '['..table.concat(supports,',')..']'
 end
 
+-- Granted skills can move the exported group when a weapon is swapped.
+-- For procurement only, use an unambiguous active gem, never a support or a DPS fallback.
+local function purchase_group(build, xml, fallback)
+    local wanted = xml:match('p2fActiveGem="([^"]+)"')
+    if not PIN_GROUP or not wanted or not build.skillsTab then return fallback end
+    local found
+    for i, group in ipairs(build.skillsTab.socketGroupList or {{}}) do
+        if group.enabled then
+            for _, gem in ipairs(group.gemList or {{}}) do
+                if gem.enabled ~= false and gem.nameSpec and gem.nameSpec:lower() == wanted then
+                    if i == fallback then return i end
+                    if found and found ~= i then return fallback end
+                    found = i
+                end
+            end
+        end
+    end
+    return found or fallback
+end
+
 local function calc_file(p, sweep_all)
     local xml = read_xml(p)
     __mainObject__.main:SetMode("BUILD", false, "P2FCalc", xml)
     runCallback("OnFrame")
     runCallback("OnFrame")
     local build = __mainObject__.main.modes["BUILD"]
-    local initGrp = (build and build.mainSocketGroup) or 1
+    local initGrp = purchase_group(build, xml, build.mainSocketGroup or 1)
+    if initGrp ~= build.mainSocketGroup then
+        build.mainSocketGroup = initGrp
+        build.buildFlag = true
+        runCallback("OnFrame")
+    end
     local mainName, statsJson, tdps0, cdps0 = extract_snapshot(build)
     local chosenGrp = initGrp
 
@@ -820,8 +845,9 @@ if #batch_list > 0 then
         __mainObject__.main:SetMode("BUILD", false, "P2FCalc", xml)
         runCallback("OnFrame")
         local b = __mainObject__.main.modes["BUILD"]
-        if b and base_grp and b.mainSocketGroup ~= base_grp then
-            b.mainSocketGroup = base_grp
+        local selected_grp = purchase_group(b, xml, base_grp)
+        if b.mainSocketGroup ~= selected_grp then
+            b.mainSocketGroup = selected_grp
             b.buildFlag = true
         end
         runCallback("OnFrame")

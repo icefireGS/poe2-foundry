@@ -552,7 +552,7 @@ def simulate(s, plan, alternatives=()):
             return {}
         return {
             key: {
-                **{k: result["batch"][key].get(k) for k in ("dps_after", "ehp_after", "main_skill")},
+                **{k: result["batch"][key].get(k) for k in ("dps_after", "ehp_after", "main_skill", "unverified_skill")},
                 "attributes": {k: result["batch"][key].get("stats", {}).get(k)
                                for k in ("Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt")},
                 "metrics": {
@@ -978,13 +978,33 @@ def replan(s, failed=None, retry=False, refresh=False):
             s["notice"] += p["verification_warning"]
 
 
+def prefer_worn(s, candidate, plans):
+    """Reject discretionary spending dominated by a verified, feasible keep plan."""
+    if s.get("goal") not in ("balanced","offense","defense","value"):
+        return candidate
+    def keep(p):
+        return all(not k or k == b["lock"] for k,b in zip(p["ids"],s["bundles"]))
+    if keep(candidate) or any(b["required"] and b["lock"] is None for b in s["bundles"]):
+        return candidate
+    if candidate.get("utility_score") or candidate.get("preference_hits"):
+        return candidate
+    for other in plans:
+        if not keep(other) or other["total"]>candidate["total"] or other.get("res_gaps"):
+            continue
+        delta = evidence.gain(other["pob"].get("after",{}),candidate["pob"].get("after",{}))
+        if delta and max(delta)<=0:
+            s["notice"] += "可选换装未提升 DPS 或 EHP，已保留现穿和已购装备。"
+            return other
+    return candidate
+
+
 def verified_plan(s, p):
     # Enumerate only a small local shortlist. Never unlock a purchase on a failed PoB check.
     plans = [p]
     seed = (s.get("tree_context") or {}).get("seed")
     compare_jewels = any(b["options"][""].get("worn_jewel") and b["lock"] is None for b in s["bundles"])
     if seed and s.get("xml") and not (p["changes"] or p["extra"] or p["deferred"]):
-        if s.get("goal") in ("balanced", "offense", "defense"):
+        if s.get("goal") in ("balanced", "offense", "defense","value"):
             optional = [i for i, (b, key) in enumerate(zip(s["bundles"], p["ids"]))
                         if key and b["lock"] is None and not b["required"]
                         and b["slot"] not in ws.SWAPS and not b["entry"].get("swap_role")
@@ -992,6 +1012,12 @@ def verified_plan(s, p):
                         and not (b["slot"] == "项链" and p.get("anoint")
                                  and not oils.eligible(b["options"][""]))]
             # Re-solve socket/attribute constraints, keeping all other item IDs fixed.
+            # Include a genuine no-spend baseline even if the upgrade carries a new oil.
+            if optional and not any(b["required"] and b["lock"] is None for b in s["bundles"]):
+                fixed = [dict(b,lock=b["lock"] or "") for b in s["bundles"]]
+                keep = solve(dict(s,bundles=fixed))
+                if keep and not keep["res_gaps"] and not keep["removed_rune_lines"] and not keep["deferred"]:
+                    plans.append(keep)
             for drop in [[i] for i in optional] + ([optional] if len(optional) > 1 else []):
                 fixed = [dict(b, lock="" if i in drop else key)
                          for i, (b, key) in enumerate(zip(s["bundles"], p["ids"]))]
@@ -1006,7 +1032,14 @@ def verified_plan(s, p):
                     keep["anoint"] = p["anoint"]
                     keep["total"] += p["anoint"]["cost"]
                 if s["budget"] is None or keep["total"] <= s["budget"]:
-                    plans.append(keep)
+                    if not any(v["ids"]==keep["ids"] and v["total"]==keep["total"] for v in plans):
+                        plans.append(keep)
+        # A low-cost feasible set can survive PoB verification when offensive picks fail.
+        if (s.get("goal") != "cost" and len(plans) < depth.budget(s.get("profile")).final_plans
+                and any(b["required"] and b["lock"] is None for b in s["bundles"])):
+            cheap = solve(dict(s, goal="cost"))
+            if cheap and not cheap["deferred"] and not any(r["ids"] == cheap["ids"] for r in plans):
+                plans.append(cheap)
         for _ in range(depth.budget(s.get("profile")).final_plans - len(plans)):
             alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
             if not alt or alt["deferred"]:
@@ -1025,6 +1058,14 @@ def verified_plan(s, p):
             {"before": batch["before"], "after": batch[key]} if key in batch and "before" in batch else {}
         )
         errors = needs.verify(s, plan) + attributes.check(s, plan)
+        if batch and not plan["pob"]:
+            errors.append("缺少该组合的 PoB 复核结果")
+        if any(isinstance(v, dict) and v.get("unverified_skill") for v in plan["pob"].values()):
+            errors.append("PoB 主输出与目标技能组不符，请核对主技能")
+        if plan["pob"] and seed and s.get("goal") in ("balanced","offense","defense"):
+            before, after = plan["pob"]["before"], plan["pob"]["after"]
+            if before.get("main_skill") != after.get("main_skill"):
+                errors.append("换装前后主技能不一致")
         if errors:
             continue
         verified.append(plan)
@@ -1037,14 +1078,16 @@ def verified_plan(s, p):
     if primary or compare_jewels or len(plans) > 1:
         if primary and not batch:
             s["notice"] += "武器尚无可用 PoB 复算，面板 DPS 不代表技能输出。"
-        elif batch and s.get("goal") in ("balanced", "offense", "defense"):
+        elif batch and s.get("goal") in ("balanced", "offense", "defense", "value"):
             for v in verified:
                 v["utility_score"] = sum(roles.score(b["entry"]["swap_role"], b["options"][key], s)
                                          for b, key in zip(s["bundles"], v["ids"]) if b["entry"].get("swap_role"))
             if s.get("preferences"):
                 for v in verified:
                     v["preference_hits"] = sum(min(r["matched"], r["count"]) for r in prefs.progress(s, v))
-            plan = weapons.pob_choice(verified, s["goal"], budget=s.get("budget"))
+            if s["goal"] != "value":
+                plan = weapons.pob_choice(verified, s["goal"], budget=s.get("budget"))
+    plan = prefer_worn(s,plan,verified)
     if p.get("oil_note") and not plan.get("oil_note"):
         plan["oil_note"] = p["oil_note"]
     if plan.get("pob") and seed:
@@ -1144,6 +1187,9 @@ def _plan_order(s, failed, retry, refreshed=False):
             return
     else:
         p["pob"] = simulate(s, p)
+    if any(isinstance(row, dict) and row.get("unverified_skill") for row in p["pob"].values()):
+        p["unverified"] = True
+        s["notice"] += "主技能组未通过 PoB 核验，不能确认输出收益。"
     check_protection(s, p)
     if p.get("goal_risk") and not (p["changes"] or p["extra"] or p.get("unverified")):
         # One local retry, no market fetch or relaxation of purchase locks.
@@ -1159,6 +1205,7 @@ def _plan_order(s, failed, retry, refreshed=False):
             check_protection(s, alt)
             if (
                 not alt.get("goal_notice")
+                and not any(isinstance(row, dict) and row.get("unverified_skill") for row in alt["pob"].values())
                 and not needs.verify(s, alt)
                 and not attributes.check(s, alt)
                 and not any(row["source"] == "估算" for row in alt["checks"])

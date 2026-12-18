@@ -252,9 +252,12 @@ def verify(s, p):
         info.append(dict(key=k, label=LABELS[k], value=value, target=v, source=source))
         if value < v:
             failures.append(f"{LABELS[k]} {value:g} < {v}")
-    if s.get("floors") and not s.get("jewels_only"):
+    if not s.get("jewels_only"):
         for k, v in zip(("fire", "cold", "light"), totals):
-            if v is not None and v < 75 and s["floors"].get(k, 0) < 75:
+            predicted = (p.get("stats") or {}).get(k, 0)
+            if not s.get("floors") and (predicted < 75 or k in (s.get("manualRes") or {})):
+                continue
+            if v is not None and v < 75 and s.get("floors", {}).get(k, 0) < 75:
                 failures.append(f"{LABELS[k]} {v:g} < 75")
     if "spirit" in s.get("floors", {}) and (actual.get("SpiritUnreserved") or 0) < 0:
         failures.append("目标技能精魂不足")

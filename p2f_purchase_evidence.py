@@ -51,11 +51,50 @@ def steady(xml):
     return ET.tostring(root, encoding="unicode") if changed else xml
 
 
+def selected_skills(xml):
+    """Return the exported socket group and its enabled active skills."""
+    if not xml or "<Skills" not in xml:
+        return None, None
+    from p2f_expert_pob import selected
+    try:
+        root = ET.fromstring(xml)
+        index = int(root.find("Build").get("mainSocketGroup", "1"))
+        group = selected(root,index)
+    except (ValueError, AttributeError, ET.ParseError):
+        return None, set()
+    names = {g.get("nameSpec","").strip().casefold() for g in group.findall("Gem")
+             if g.get("enabled") != "false" and not g.get("skillId","").startswith("Support")
+             and "SupportGem" not in g.get("gemId","")}
+    names.discard("")
+    if "demon magus" in names:
+        names.add("summon demon magus")
+    return index,names
+
+
 def batch(xml, scenarios, **kwargs):
     import p2f_pob_calc as pc
 
     rows = [dict(r, xml=steady(r["xml"])) if r.get("xml") else r for r in scenarios]
-    return pc.batch_what_if_pob_xml(steady(xml), rows, **kwargs)
+    index, expected = selected_skills(xml)
+    if index and expected and not kwargs.get("skill_name"):
+        kwargs.setdefault("main_skill_group",index)
+    if expected and not kwargs.get("skill_name") and kwargs.get("main_skill_group")==index:
+        names=expected-{"summon demon magus"}
+        if len(names)==1:
+            name=next(iter(names))
+            if re.fullmatch(r"[a-z0-9 '.-]+",name):
+                def mark(source):
+                    return re.sub(r"<Build(?=[ />])",'<Build p2fActiveGem="'+name+'"',source,count=1)
+                xml=mark(xml)
+                rows=[dict(r,xml=mark(r["xml"])) if r.get("xml") else r for r in rows]
+    result = pc.batch_what_if_pob_xml(steady(xml), rows, **kwargs)
+    if expected is not None and result.get("ok"):
+        for row in result.get("batch",{}).values():
+            actual = (row.get("main_skill") or "").strip().casefold()
+            if actual not in expected:
+                row["unverified_skill"] = actual or "unknown"
+                row["dps_after"] = None
+    return result
 
 
 def gain(ref, row):
