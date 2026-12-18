@@ -10,6 +10,13 @@ import p2f_pob_calc as pc
 
 
 @lru_cache(maxsize=1)
+def class_internal_ids():
+    # PoB resolves classInternalId before classId. Sparse game ids differ from Lua array positions.
+    tree = (pc.POB2_DIR / "TreeData/1_0/tree.lua").read_text(encoding="utf8")
+    return {name: value for value, name in re.findall(r'integerId\s*=\s*(\d+),\s*name="([^"]+)"', tree)}
+
+
+@lru_cache(maxsize=1)
 def classes():
     path = pc.POB2_DIR / "TreeData/1_0/tree.lua"
     data = path.read_text(encoding="utf8")
@@ -103,6 +110,39 @@ def weapon_slot(hand, index):
     return "珠宝(" + ("副手" if str(hand) == "2" else "") + "武器宝石孔" + suffix + ")"
 
 
+def linked_gems(data, group):
+    """Keep active gems socketed inside meta skills and their reported levels."""
+    import p2f_wegame_importer as wg
+
+    raw = (data.get("raw") or {}).get("skills") or []
+    index = group.get("group")
+    if type(index) is not int or not 1 <= index <= len(raw):
+        return {}
+    parent = raw[index - 1]
+    if wg.strip_poe_markup(parent.get("baseType") or parent.get("typeLine") or "") != group["main"]:
+        return {}
+    result = {}
+    for order, child in enumerate(parent.get("socketedItems") or []):
+        if not isinstance(child, dict):
+            continue
+        slot = child.get("socket") if group.get("support_slots") is not None else order
+        name = wg.strip_poe_markup(child.get("baseType") or child.get("typeLine") or "")
+        level, quality = "", 0
+        for prop in child.get("properties") or []:
+            values = prop.get("values") or []
+            if not values or not isinstance(values[0], list) or not values[0]:
+                continue
+            key = wg.strip_poe_markup(prop.get("name") or "")
+            value = wg.strip_poe_markup(str(values[0][0]))
+            if key == "等级":
+                level = wg.skill_level(value)
+            elif "品质" in key and (m := re.search(r"(\d+)%", value)):
+                quality = int(m[1])
+        if type(slot) is int:
+            result[(slot, name)] = (child.get("support"), level, quality)
+    return result
+
+
 def build(data, preferred=""):
     import p2f_tree_optimizer as tree
     import p2f_purchase_panel as panel
@@ -143,11 +183,12 @@ def build(data, preferred=""):
         ET.SubElement(root, "Tree", activeSpec="1"),
         "Spec",
         classId=cid,
-        classInternalId=cid,
         ascendClassId=aid,
         treeVersion="1_0",
         nodes=",".join(sorted(ids)),
     )
+    if stable_id := class_internal_ids().get(cls):
+        spec.set("classInternalId", stable_id)
     if internal:
         spec.set("ascendancyInternalId", internal)
     ET.SubElement(spec, "Sockets")
@@ -158,6 +199,10 @@ def build(data, preferred=""):
     unknown = []
     from p2f_wegame_importer import skill_level
 
+    source = data
+    if not data.get("raw") and data.get("character_snapshot"):
+        import p2f_character_snapshot as snapshots
+        source = snapshots.read(data["character_snapshot"]) or data
     for g in data["skill_groups"]:
         main = g.get("main", "")
         level = skill_level(g.get("level"))
@@ -170,9 +215,12 @@ def build(data, preferred=""):
         sk = ET.Element(
             "Skill", enabled="true", mainActiveSkill="1", set1="true", set2="false", set3="false"
         )
+        linked = linked_gems(source, g)
         for i, label in enumerate(keys):
             rec = gems.get(names.get(label, label or "").casefold())
-            if not rec or (i and "Support" not in rec["skillId"]):
+            support, lv, quality = linked.get((i - 1, label), (None, "", 0))
+            if not rec or (i and "Support" not in rec["skillId"] and
+                           (support is not False or not str(lv).isdigit() or not int(lv))):
                 unknown.append(label or "未回传孔位")
                 if i == 0:
                     break
@@ -184,13 +232,14 @@ def build(data, preferred=""):
                 skillId=rec["skillId"],
                 gemId=rec["gemId"],
                 variantId=rec["variantId"],
-                level="1" if i else str(level),
-                quality="0" if i else str(g.get("quality") or 0),
+                level=str(lv or 1) if i else str(level),
+                quality=str(quality) if i else str(g.get("quality") or 0),
                 enabled="true",
             )
         if len(sk):
             skillset.append(sk)
-            groups.append((main, sk[0].get("nameSpec"), g.get("group"), len(sk)))
+            support_count = sum("Support" in child.get("skillId", "") for child in sk[1:])
+            groups.append((main, sk[0].get("nameSpec"), g.get("group"), 1 + support_count))
     if not groups:
         raise ValueError("没有可识别的技能连线")
     group = (
@@ -250,7 +299,7 @@ def evidence(panel):
 
 
 @lru_cache(maxsize=16)
-def measure(xml, group, observed, version):
+def measure(xml, group, observed, version, *, with_flags=False):
     import p2f_quest_panel as quests
 
     panel = json.loads(observed)
@@ -282,7 +331,26 @@ def measure(xml, group, observed, version):
     if not st or st.get("P2FWeaponSet") != 1:
         raise ValueError("PoB 未匹配第一武器组")
     row = next(v for v in batch.values() if v.get("stats") is st)
-    return row, result.get("all_skills_dps", []), bool(flags)
+    return row, result.get("all_skills_dps", []), flags if with_flags else bool(flags)
+
+
+def calibrated(data, preferred=""):
+    """Produce a standalone reference using only this character's measured quest evidence."""
+    import p2f_quest_panel as quests
+
+    xml, groups, group, unknown = build(dict(data, worn_jewels=jewels(data)), preferred)
+    if not preferred and (not groups or not str((data.get("stats") or {}).get("精魂", "")).isdigit()):
+        return xml, {}, unknown
+    if preferred and preferred not in groups[group - 1][:2]:
+        raise ValueError("所选技能不是独立主动组，不能用其他输出代替")
+    observed = json.dumps(data.get("stats") or {}, sort_keys=True)
+    row, _, flags = measure(xml, group, observed, pc.get_local_pob2_version(), with_flags=True)
+    if preferred and row.get("main_skill") != groups[group - 1][1]:
+        raise ValueError("PoB 技能与国服角色不一致")
+    root = ET.fromstring(xml)
+    root.find("Build").set("mainSocketGroup", str(group))
+    quests.apply(root, flags)
+    return ET.tostring(root, encoding="unicode"), row, unknown
 
 
 def enrich(sheet, data, preferred=""):
@@ -319,8 +387,13 @@ def enrich(sheet, data, preferred=""):
             notes.append("PoB 未匹配有效输出技能，未展示 DPS。")
         if st.get("TotalEHP", 0) > 0 and math.isfinite(st["TotalEHP"]):
             sheet["stats"]["TotalEHP"] = st["TotalEHP"]
-        if inferred:
-            sheet["stats"]["SpiritUnreserved"] = st.get("SpiritUnreserved")
+        observed_spirit = str((data.get("stats") or {}).get("精魂", ""))
+        if observed_spirit.isdigit() and st.get("Spirit") == int(observed_spirit):
+            remaining = st.get("SpiritUnreserved")
+            if remaining is not None:
+                sheet["stats"]["SpiritUnreserved"] = remaining
+                if remaining < 0:
+                    notes.append("总精魂与国服一致，模拟保留超额。请核对持续技能开关、武器组和辅助，不能直接视为采购缺口。")
         sheet["simulation"] = dict(
             skill=name if sheet.get("main") else "", version=version, inferred=inferred
         )

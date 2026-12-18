@@ -73,6 +73,22 @@ SCHEMA["function"]["parameters"]["properties"]["cn_ladder"] = {
 }
 
 
+RANK_TOOL = "find_wegame_builds"
+RANK_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": RANK_TOOL,
+        "description": "按升华在瓦尔克拉斯征服者国服普通天梯查公开分享链接。默认65至75级，毕业参考可查90至100级。",
+        "parameters": {"type": "object", "required": ["ascendancy"], "properties": {
+            "ascendancy": {"type": "string", "description": "升华职业全名，如 Amazon 或 Chronomancer"},
+            "min_level": {"type": "integer", "minimum": 1, "maximum": 100},
+            "max_level": {"type": "integer", "minimum": 1, "maximum": 100},
+            "skill_id": {"type": "string", "description": "可选，WeGame 榜单原始技能 ID，如 ice_shot"},
+        }},
+    },
+}
+
+
 def read(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -344,6 +360,12 @@ def prompt_hint(history):
 def dispatch_wrapper(original):
     @wraps(original)
     def dispatch(db, name, args):
+        if name == RANK_TOOL:
+            import p2f_wegame_ladder as ladder
+            try:
+                return json.dumps(ladder.search(args or {}), ensure_ascii=False)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return json.dumps({"error": "国服天梯查询失败，请核实升华、等级和赛季，或提供公开分享链接。"}, ensure_ascii=False)
         if name == TOOL:
             params = args or {}
             if params.get("cn_ladder") is True:
@@ -365,7 +387,7 @@ def prepare_wrapper(original):
     @wraps(original)
     def prepare(system_text, history, *args, **kwargs):
         ref = prompt_hint(history)
-        note = "\n国服流派热度用 lookup_build_profiles(cn_ladder=true)，仅供参考。" + RULE
+        note = "\n国服公开角色用 find_wegame_builds，仅可作参考目标。国服流派热度用 lookup_build_profiles(cn_ladder=true)，仅供参考。" + RULE
         return original(system_text + note + ("\n" + ref if ref else ""), history, *args, **kwargs)
 
     return prepare
@@ -376,13 +398,14 @@ def install():
 
     if TOOL in multi_agent.TOOLS_BY_NAME:
         return
-    agent_demo.TOOLS.append(SCHEMA)
-    if web_ui.TOOLS is not agent_demo.TOOLS:
-        web_ui.TOOLS.append(SCHEMA)
-    multi_agent.TOOLS_BY_NAME[TOOL] = SCHEMA
-    for expert in multi_agent.EXPERT_META.values():
-        if TOOL not in expert["tools"]:
-            expert["tools"].append(TOOL)
+    for name, schema in ((TOOL, SCHEMA), (RANK_TOOL, RANK_SCHEMA)):
+        agent_demo.TOOLS.append(schema)
+        if web_ui.TOOLS is not agent_demo.TOOLS:
+            web_ui.TOOLS.append(schema)
+        multi_agent.TOOLS_BY_NAME[name] = schema
+        for expert in multi_agent.EXPERT_META.values():
+            if name not in expert["tools"]:
+                expert["tools"].append(name)
     for module in (agent_demo, multi_agent, web_ui):
         module.dispatch_tool = dispatch_wrapper(module.dispatch_tool)
     for module in (multi_agent, web_ui):

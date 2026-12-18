@@ -152,6 +152,10 @@ def special(line):
 def item_effect(line):
     """Item-context effects never count as the wearer's unconditional flat stats."""
     s = re.sub(r"\s+", "", re.sub(r"^\[[^\]]+\]", "", line))
+    if m := re.fullmatch(r"具有([1-3])个咒符位", s):
+        return f"Has {m[1]} Charm Slots"
+    if m := re.fullmatch(r"(?:该装备|此装备|此物品)精魂(提高|降低)(\d+)%", s):
+        return f"{m[2]}% {'increased' if m[1] == '提高' else 'reduced'} Spirit"
     if s == "无法使用咒符":
         return "Charms cannot be Used"
     if s == "根据你的咒符获得荒林强化加成":

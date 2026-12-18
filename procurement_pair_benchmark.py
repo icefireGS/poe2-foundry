@@ -41,6 +41,7 @@ def metrics(row):
         "movement": st.get("EffectiveMovementSpeedMod"),
         "mana": st.get("ManaCost"),
         "life_cost": st.get("LifeCost"),
+        "spirit_total": st.get("Spirit"),
         "spirit": st.get("SpiritUnreserved"),
         "gaps": full.gaps(row),
     }

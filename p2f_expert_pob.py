@@ -105,8 +105,8 @@ def snapshot(messages):
             if not frame or not frame.get("ok"):
                 return None
             try:
-                return worn.build(dict(frame, worn_jewels=worn.jewels(frame)))[0]
-            except (KeyError, TypeError, ValueError, RuntimeError, OSError, IndexError):
+                return worn.calibrated(frame)[0]
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError, IndexError, AttributeError):
                 return None  # Never substitute an earlier ninja build for a missing target.
         tags = re.findall(r"<!--P2F-PoB:([0-9a-f]{20})-->", content)
         if tags:

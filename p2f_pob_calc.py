@@ -43,7 +43,7 @@ STAT_KEYS = [
     "TotalDPS", "CombinedDPS", "FullDPS", "TotalDotDPS", "IgniteDPS", "BleedDPS", "PoisonDPS",
     "AverageDamage", "Speed", "CritChance", "CritMultiplier", "HitChance",
     "ManaCost", "LifeCost", "ManaRegenRecovery", "LifeRegenRecovery", "Accuracy",
-    "Life", "EnergyShield", "Mana", "Spirit", "SpiritUnreserved",
+    "Life", "EnergyShield", "Mana", "Spirit", "SpiritUnreserved", "CharmLimit", "EmptyCharms",
     "Armour", "Evasion", "PhysicalDamageReduction", "EffectiveBlockChance",
     *resistance.FIELDS,
     "TotalEHP", "PhysicalMaximumHitTaken", "FireMaximumHitTaken",
