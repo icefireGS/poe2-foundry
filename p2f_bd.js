@@ -81,6 +81,7 @@
         const tags=String(m.bdRefs||m.content).match(/<!--P2F-(?:PoB|Ninja|WeGame):[0-9a-f]+-->/g);
         const who=String(m.bdRefs||m.content).match(/<!--P2F-Character:([0-9a-f]{24})-->/);
         if(tags||who){ draft=null; latest=tags?'target':'mine'; }
+        if(String(m.bdRefs||m.content).includes('<!--P2F-Self:')) marker='';
         if(tags) marker=tags.join('');
         if(who) character=who[1];
       }
@@ -207,7 +208,7 @@
   const purchaseGoal = $("purchase-goal");
   purchaseGoal.value = localStorage.getItem("p2f_bd_purchase_goal") || "";
   purchaseGoal.onchange = () => localStorage.setItem("p2f_bd_purchase_goal", purchaseGoal.value);
-  let buySlots = null;
+  let buySlots = null, defaults = {};
   try {
     const stored = JSON.parse(localStorage.getItem("p2f_bd_buy_slots") || "null");
     if (Array.isArray(stored)) buySlots = slotNames.filter(s => stored.includes(s));
@@ -223,9 +224,9 @@
   }
   function updateScope(slots) {
     buySlots = slots;
-    for (const box of scopeGrid.querySelectorAll("input")) box.checked = !!slots?.includes(box.value);
+    for (const box of scopeGrid.querySelectorAll("input")) box.checked = !!(slots??defaults.scope)?.includes(box.value);
     $("scope-title").textContent = "采购范围 · " +
-      (slots === null ? "跟随 P2F" : slots.join(" / ") || "按构筑全部");
+      (slots === null ? "跟随 P2F · "+(defaults.scope?.join(" / ")||"按构筑全部") : slots.join(" / ") || "按构筑全部");
     localStorage.setItem("p2f_bd_buy_slots",JSON.stringify(slots));
   }
   scopeGrid.onchange = () => updateScope(Array.from(scopeGrid.querySelectorAll("input:checked"),x=>x.value));
@@ -244,12 +245,13 @@
   function savePrefs() {
     localStorage.setItem("p2f_bd_preferences", JSON.stringify(preferences));
     $("pref-title").textContent = "词条偏好 · " +
-      (preferences === null ? "跟随 P2F" : preferences.length+" / 12");
+      (preferences === null ? "跟随 P2F · "+(defaults.nextPreferences?.length||0)+" / 12" : preferences.length+" / 12");
   }
   function drawPrefs() {
     savePrefs();
     prefList.replaceChildren();
-    for (const row of preferences || []) {
+    const rows = preferences ?? structuredClone(defaults.nextPreferences || []);
+    for (const row of rows) {
       const line = document.createElement("div");
       const title = document.createElement("strong");
       title.textContent = row.source+" · "+row.text;
@@ -257,7 +259,7 @@
       slot.add(new Option("自动分配", ""));
       for (const name of slotNames) slot.add(new Option(name,name));
       slot.value = row.slot;
-      slot.onchange = () => { row.slot = slot.value; savePrefs(); };
+      slot.onchange = () => { preferences=rows; row.slot = slot.value; savePrefs(); };
       line.append(title,slot);
       for (const key of row.text.includes("#") ? ["min","count"] : ["count"]) {
         const input = document.createElement("input");
@@ -267,12 +269,12 @@
         input.setAttribute("aria-label", key==="min" ? "最低值" : "期望件数");
         if (key==="min") input.step = "any";
         else { input.required = true; input.min = 1; input.max = 20; }
-        input.oninput = () => { row[key] = input.value==="" ? null : Number(input.value); savePrefs(); };
+        input.oninput = () => { preferences=rows; row[key] = input.value==="" ? null : Number(input.value); savePrefs(); };
         line.append(input);
       }
       const remove = document.createElement("button");
       remove.type="button"; remove.textContent = "删除";
-      remove.onclick = () => { preferences = preferences.filter(r=>r!==row); drawPrefs(); };
+      remove.onclick = () => { preferences = rows.filter(r=>r!==row); drawPrefs(); };
       line.append("件",remove);
       prefList.append(line);
     }
@@ -298,7 +300,8 @@
           const button = document.createElement("button");
           button.type="button"; button.textContent = row.source+" · "+row.text;
           button.onclick = () => {
-            if (preferences?.length>=12) { prefResults.textContent="最多添加 12 条"; return; }
+            preferences ??= structuredClone(defaults.nextPreferences || []);
+            if (preferences.length>=12) { prefResults.textContent="最多添加 12 条"; return; }
             preferences = [...(preferences || []), {...row,slot:"",min:null,count:1}];
             drawPrefs();
             prefResults.replaceChildren();
@@ -371,10 +374,49 @@
   bind.onsubmit=e=>{e.preventDefault();refreshCharacter('save')};
   $('resync').onclick=()=>refreshCharacter('refresh');
   $('settings').onclick=()=>{openSettings(true);switchSettingsPane('character')};
+  const trade=$('trade');
+  async function tradeSettings(action='status'){
+    const status=$('trade-status'), {cookie,league}=trade.elements;
+    const payload=action==='save'?{action,cookie:cookie.value,league:league.value.trim()}:{action};
+    if(action==='clear'&&!confirm('清除 P2F 本机保存的市集 Cookie？'))return;
+    cookie.value='';
+    const controls=Array.from(trade.elements);
+    controls.forEach(el=>el.disabled=true);
+    status.textContent='正在读取市集设置…';
+    let clearable=false;
+    try{
+      const data=await request('trade_settings',payload);
+      league.value=data.league;
+      clearable=data.local&&data.configured;
+      status.textContent=(data.local?'P2F 本机配置':'共享配置')+' · '+(data.configured?'已配置，未验证登录状态':'未配置 Cookie');
+    }catch(err){status.textContent=err.message}
+    finally{controls.forEach(el=>el.disabled=false);$('trade-clear').disabled=!clearable}
+  }
+  trade.onsubmit=e=>{e.preventDefault();tradeSettings('save')};
+  $('trade-clear').onclick=()=>tradeSettings('clear');
+  function updateMode(){
+    const hasTarget=!!fields.url.value.trim();
+    $('mode').textContent=hasTarget?'参考构筑 · 分析 WeGame 目标角色':'自身优化 · 使用已绑定的国服角色';
+    $('compare-option').hidden=$('supplement').hidden=!hasTarget;
+  }
+  fields.url.oninput=updateMode;
+  async function loadDefaults(){
+    try{
+      const res=await fetch('/api/purchase');
+      if(!res.ok)return;
+      defaults=await res.json();
+      for(const [select,val] of [[purchaseGoal,defaults.preference],[purchaseDepth,defaults.nextDepth]]){
+        const label=Array.from(select.options).find(o=>o.value&&o.value===val)?.textContent;
+        if(label)select.options[0].textContent='跟随 P2F · '+label;
+      }
+      if(buySlots===null)updateScope(null);
+      if(preferences===null)drawPrefs();
+    }catch{}
+  }
   function showImport(open){
     wgForm.hidden=!open;
     displayPane();
-    if(open){refreshCharacter();fields.url.focus()}
+    if(open){refreshCharacter();updateMode();loadDefaults();fields.url.focus()}
   }
   wgButton.onclick=()=>showImport(wgForm.hidden);
   for(const val of ['','200E','2D','2D（除主手外）','5D','10D','25D','50D','100D','150D','200D']){
@@ -385,7 +427,8 @@
   }
   function updateBudget(){
     const value=fields.budget.value.trim();
-    $('options').hidden=$('options').disabled=!value;
+    wgForm.noValidate=!value;
+    $('options-hint').textContent=value?'将按以下条件查价，允许保留现穿或空位。':'可提前配置采购条件。预算留空时只分析，不查价。';
     for(const b of $('chips').children)b.setAttribute('aria-pressed',b.dataset.val===value);
     $('start').textContent=fields.auto_send.checked?(value?'生成方案并查价':'生成 BD 方案'):'导入聊天草稿';
   }
@@ -402,7 +445,7 @@
     const occupied=()=>isBusy||document.getElementById('chat-input').value.trim();
     if(occupied()){status.textContent='请先等待当前分析结束并清空聊天草稿。';return}
     const payload={url:fields.url.value.trim(),budget:fields.budget.value.trim(),question:fields.question.value.trim(),
-      compare_my_char:fields.compare.checked,pob_code:fields.pob_code.value.trim(),
+      compare_my_char:!!fields.url.value.trim()&&fields.compare.checked,pob_code:fields.url.value.trim()?fields.pob_code.value.trim():"",
       new_chat:fields.new_chat.checked,auto_send:fields.auto_send.checked};
     if(payload.budget){
       Object.assign(payload,{optimization_goal:purchaseGoal.value||null,search_depth:purchaseDepth.value||null,buy_slots:buySlots,preferences});
@@ -443,7 +486,7 @@
     if(b.id==='bd-tree') window.p2fShowPurchaseTree(sheet.tree);
   };
   window.bdPanel={
-    load,refreshCharacter,
+    load,refreshCharacter,tradeSettings,
     openPurchase(){
       wgForm.hidden=true;kind='purchase';shopMode='plan';
       switchLeftTab('bd');

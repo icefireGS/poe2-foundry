@@ -4961,7 +4961,9 @@ def install_into_p2f() -> None:
     def _extract_user_intent_text(msgs: list) -> str:
         """只提取用户真正输入的提问正文，剥离网页扩展自动拼接的 PoB/WeGame 档案与天赋预算提示（防止误触发采购流水线！）。"""
         raw = str((msgs[-1].get("content") if msgs else "") or "")
-        for sep in ("<!--P2F-WeGame:", "\n### 【已由 P2F", "\n### 【已绑定", "\n- **来源页面**", "### 【已由 P2F", "### 【已绑定"):
+        if "<!--P2F-Self:" in raw and "<!--P2F-AnalysisOnly-->" in raw:
+            return "多专家分析当前角色核心机制、技能连线、装备和天赋路线"
+        for sep in ("<!--P2F-Self:", "<!--P2F-WeGame:", "\n### 【已由 P2F", "\n### 【已绑定", "\n- **来源页面**", "### 【已由 P2F", "### 【已绑定"):
             idx = raw.find(sep)
             if idx >= 0:
                 raw = raw[:idx]

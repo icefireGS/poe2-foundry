@@ -98,7 +98,7 @@ def snapshot(messages):
         if m.get("role") != "user":
             continue
         content = str(m.get("content", ""))
-        if "<!--P2F-WeGame:" in content:
+        if "<!--P2F-WeGame:" in content or "<!--P2F-Self:" in content:
             import p2f_character_snapshot as cs
             import p2f_worn_pob as worn
             frame = cs.wegame_reference([m])

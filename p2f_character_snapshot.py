@@ -31,6 +31,7 @@ SECTIONS = (
     "target_equipment",
     "target_passives",
 )
+SELF_PLAN = re.compile(r"<!--P2F-Self:([a-f0-9]{24})-->")
 WEGAME = re.compile(r"<!--P2F-WeGame:([a-f0-9]{24})-->")
 TAG = re.compile(r"<!--P2F-Character:([a-f0-9]{24})-->")
 PRIVATE = {
@@ -257,6 +258,13 @@ def wegame_reference(messages):
         if msg.get("role") != "user":
             continue
         content = str(msg.get("content", ""))
+        if "<!--P2F-Self:" in content:
+            keys = set(SELF_PLAN.findall(content))
+            if len(keys) == 1 and keys == set(TAG.findall(content)) and not WEGAME.search(content):
+                frame = read(next(iter(keys)))
+                if frame:
+                    return frame
+            return {"ok": False, "error": "自身优化快照缺失或冲突，请重新生成。"}
         if "<!--P2F-WeGame:" in content:
             keys = set(WEGAME.findall(content))
             frame = read(next(iter(keys))) if len(keys) == 1 else None

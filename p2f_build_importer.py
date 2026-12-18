@@ -1065,6 +1065,9 @@ def preprocess_user_messages(
             continue
 
         content = m["content"]
+        if "<!--P2F-Self:" in content:
+            out_msgs.append(m)
+            continue
         if "<!--P2F-WeGame:" in content:
             # Restore the local reference for follow-ups without fetching the link again.
             if "【WeGame 国服目标 BD" not in content and character_data.WEGAME.search(content):
@@ -1555,7 +1558,10 @@ def import_with_settings(db, payload, *, direct=False):
             panel.goals.validate_goal(goal)
         if search_depth is not None:
             panel.depth.validate(search_depth)
-    res = wegame_target(db, payload) if direct else build_prompt_from_ext_payload(db, payload)
+    if direct and "url" in payload and not str(payload["url"] or "").strip():
+        res = self_plan(db, payload)
+    else:
+        res = wegame_target(db, payload) if direct else build_prompt_from_ext_payload(db, payload)
     if payload.get("budget"):
         res["purchase_pending"] = True
     if slots is not None or goal is not None or preferences is not None or search_depth is not None:
@@ -1568,6 +1574,42 @@ def import_with_settings(db, payload, *, direct=False):
             panel.save({**settings, "slots": slots if slots is not None else panel.scope(),
                         "goal": goal or panel.preference()}, "scope")
     return res
+
+
+def self_plan(db, payload):
+    """Bind the optimizer and all experts to the same current-character snapshot."""
+    import p2f_wegame_importer as wg
+    import p2f_snapshot_integrity as integrity
+
+    if str(payload.get("pob_code") or "").strip():
+        raise ValueError("自身优化使用已绑定的角色，请清空目标 PoB 码。")
+    mine = wg.load_saved_my_character(db=db, refresh=False)
+    key = mine.get("character_snapshot")
+    if not mine.get("ok") or not key:
+        raise ValueError("请先在设置中心绑定并同步我的国服角色，或填写参考 BD。")
+    frame = character_data.read(key)
+    if not frame:
+        raise ValueError("当前角色快照缺失，请在设置中心重新同步。")
+    integrity.require(integrity.status(frame))
+    budget = str(payload.get("budget") or "").strip()
+    question = str(payload.get("question") or "").strip()
+    prompt = (
+        "请多专家仅按我的国服当前角色优化自身 BD，不沿用历史目标或其他玩家构筑。"
+        "按当前等级保留核心机制，结合现穿、技能连线和天赋做 PoB 实算，给出完整 BD 方案并在方案页展示。"
+        "标注数据缺失、未确认的技能开关及推断。"
+    )
+    if budget:
+        prompt += (f" 按总预算【{budget}】执行权重分析和国服实时比价，允许保留现穿或空位，"
+                   "遵守采购范围、方向、搜索档位及词条偏好，仅在交互面板展示采购清单。")
+    else:
+        prompt += " 仅分析当前角色，不查价、不开单。"
+    if question:
+        prompt += "\n" + question
+    mode = "" if budget else "<!--P2F-AnalysisOnly-->"
+    prompt += f"\n<!--P2F-Self:{key}-->{mode}\n" + wg.format_wegame_character_markdown(frame)
+    return dict(prompt=prompt, summary="我的角色 · 自身优化", self_plan=True,
+                purchase_pending=bool(budget), new_chat=bool(payload.get("new_chat", True)),
+                auto_send=bool(payload.get("auto_send", True)))
 
 
 def panel_character(db, payload):
@@ -3674,11 +3716,11 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
       }
     } catch (e) {}
     inp.value = item.prompt || "";
-    if (item.wegame_target || item.has_pob || item.tree_sync) window.bdPanel?.imported(inp.value);
+    if (item.self_plan || item.wegame_target || item.has_pob || item.tree_sync) window.bdPanel?.imported(inp.value);
     inp.dispatchEvent(new Event("input", { bubbles: true }));
     inp.focus();
     const extra = (item.has_pob ? "（前端数据+PoB天赋已融合）" : "（前端实时数据）");
-    showExtToast(item.wegame_target ? "已导入 " + item.summary : "已从浏览器扩展导入：" + (item.summary || "构筑") + " " + extra);
+    showExtToast(item.self_plan || item.wegame_target ? "已导入 " + item.summary : "已从浏览器扩展导入：" + (item.summary || "构筑") + " " + extra);
     if (!item.purchase_pending && item.tree_sync && item.tree_sync.node_ids && item.tree_sync.node_ids.length) {
       syncImportedPassiveTree(item.tree_sync, false);
     }
@@ -4245,6 +4287,19 @@ def install_into_p2f() -> None:
         def wrapped_do_post(handler_self: Any) -> None:
             global _EXT_LATEST, _EXT_SEQ
             path_only = handler_self.path.split("?", 1)[0]
+            if path_only == "/api/trade_settings":
+                headers = handler_self.headers
+                host = headers.get("Host", "")
+                if (headers.get("X-P2F-Panel") != "1" or headers.get("Origin") not in ("http://" + host, "https://" + host)
+                        or not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", host, re.I)):
+                    handler_self._send_json({"ok": False, "error": "请从本机设置中心操作。"}, 403)
+                    return
+                try:
+                    import p2f_trade_settings
+                    handler_self._send_json(p2f_trade_settings.configure(handler_self._read_json()))
+                except Exception:
+                    handler_self._send_json({"ok": False, "error": "请检查赛季、含 POESESSID 的单行 Cookie 和本地配置文件。"}, 400)
+                return
             if path_only in ("/api/wegame_target","/api/wegame_mine") and handler_self.headers.get("X-P2F-Panel") == "1":
                 try:
                     payload = handler_self._read_json()

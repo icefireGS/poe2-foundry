@@ -81,6 +81,7 @@
 .bd-editor details,#bd-mine-info {border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--panel)}
 .bd-editor details[open] summary {margin-bottom:10px}
 .bd-line,#bd-pref-list>div {display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.bd-editor [hidden] {display:none!important}
 #bd-options {padding:0;margin:0;border:0;min-width:0}
 #bd-options>*+* {margin-top:10px}
 .bd-selects,#bd-scope-slots {display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr))}

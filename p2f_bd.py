@@ -226,7 +226,7 @@ def attach_import(result, processed):
         last = processed[-1]
         if last.get("role") == "user":
             refs = re.findall(
-                r"<!--P2F-(?:PoB|Character|Ninja|WeGame):[0-9a-f]{20,24}-->", last.get("content", "")
+                r"<!--P2F-(?:PoB|Character|Ninja|WeGame|Self):[0-9a-f]{20,24}-->", last.get("content", "")
             )
             if refs:
                 result["bd_refs"] = "".join(refs)

@@ -96,7 +96,7 @@ def bound(messages):
         if message.get("role") != "user":
             continue
         content = str(message.get("content", ""))
-        if "<!--P2F-WeGame:" in content:
+        if "<!--P2F-WeGame:" in content or "<!--P2F-Self:" in content:
             break
         if TAG.search(content):
             tags = set(re.findall(r"<!--P2F-PoB:([a-f0-9]{20})-->", content))

@@ -760,15 +760,17 @@
     <section class="left-view" id="view-bd">
       <div class="bd-bar"><button class="btn btn-gold-outline" id="bd-import" aria-expanded="false" aria-controls="bd-wegame">一键方案</button><div id="bd-sources"></div><button class="btn" id="bd-reload">刷新</button></div>
       <form id="bd-wegame" class="bd-editor" hidden>
-        <h3>WeGame 一键方案</h3>
-        <label>目标 BD<input name="url" required maxlength="2048" autocomplete="off" placeholder="粘贴目标角色的 WeGame 分享链接或分享码"></label>
-        <div class="bd-line"><label><input name="compare" type="checkbox" disabled> 对比我的角色</label>
+        <h3>一键生成 BD 方案</h3>
+        <small id="bd-mode">自身优化 · 使用已绑定的国服角色</small>
+        <label>参考 BD · 可选<input name="url" maxlength="2048" autocomplete="off" placeholder="留空优化自身，或填写 WeGame 分享链接 / 分享码"></label>
+        <div class="bd-line"><label id="bd-compare-option" hidden><input name="compare" type="checkbox" disabled> 对比我的角色</label>
           <small id="bd-bound"></small><button type="button" id="bd-settings">设置中心</button></div>
         <textarea name="question" rows="2" aria-label="分析要求" placeholder="补充要求（可选），例如保留主手、优先提高生存"></textarea>
-        <details><summary>补充 PoB 码 · 可选</summary><textarea name="pob_code" aria-label="补充 PoB 码" placeholder="与分享信息冲突时以 WeGame 为准"></textarea></details>
+        <details id="bd-supplement" hidden><summary>补充 PoB 码 · 可选</summary><textarea name="pob_code" aria-label="补充 PoB 码" placeholder="与分享信息冲突时以 WeGame 为准"></textarea></details>
         <label>采购预算<input name="budget" maxlength="40" placeholder="留空仅分析，填写预算后启用国服查价"></label>
         <div class="bd-line" id="bd-chips"></div>
-        <fieldset id="bd-options" hidden disabled><div class="bd-selects">
+        <small id="bd-options-hint">可提前配置采购条件，填写预算后生效。</small>
+        <fieldset id="bd-options"><div class="bd-selects">
   <label>采购方向
     <select id="bd-purchase-goal">
       <option value="">跟随 P2F</option><option value="auto">专家建议</option>
@@ -782,13 +784,13 @@
     </select>
   </label>
   </div>
-  <details id="bd-scope-box">
+  <details id="bd-scope-box" open>
     <summary id="bd-scope-title">采购范围 · 跟随 P2F</summary>
     <div id="bd-scope-slots"></div>
     <div><button type="button" id="bd-scope-all">按构筑全部</button><button type="button" id="bd-scope-follow">跟随 P2F</button></div>
     <p>勾选允许采购的部位，按机制和预算择优购买，可保留现穿或空位。填写预算后生效。</p>
   </details>
-  <details id="bd-prefs">
+  <details id="bd-prefs" open>
     <summary id="bd-pref-title">词条偏好 · 跟随 P2F</summary>
     <p>可添加 12 条。填写预算后生效，自动给能出现该词条的部位加权。备用武器请单独指定。</p>
     <div id="bd-pref-list"></div>
@@ -1199,6 +1201,7 @@
       <nav class="settings-nav">
         <button class="settings-nav-btn active" id="snav-api" onclick="switchSettingsPane('api')">模型与 API</button>
         <button class="settings-nav-btn" id="snav-character" onclick="switchSettingsPane('character')">我的国服角色</button>
+        <button class="settings-nav-btn" id="snav-market" onclick="switchSettingsPane('market')">市集 Cookie</button>
         <button class="settings-nav-btn" id="snav-limits" onclick="switchSettingsPane('limits')">检索与返回上限</button>
         <button class="settings-nav-btn" id="snav-stats" onclick="switchSettingsPane('stats')">数据与版本更新</button>
       </nav>
@@ -1213,6 +1216,17 @@
           <div class="bd-line"><button type="submit" class="btn btn-primary">保存并同步</button>
             <button type="button" class="btn" id="bd-resync" disabled>刷新已绑定角色</button></div>
           <small role="status" id="bd-bind-status"></small>
+        </form>
+      </div>
+      <div class="settings-pane" id="spane-market">
+        <form id="bd-trade" class="bd-editor" autocomplete="off">
+          <h3>配置国服市集 Cookie</h3>
+          <small id="bd-trade-status" role="status"></small>
+          <label>国服赛季<input name="league" required maxlength="100"></label>
+          <label>市集 Cookie<input name="cookie" type="password" autocomplete="new-password" required maxlength="16384" placeholder="POESESSID=… 或完整 Cookie"></label>
+          <small>登录 <a href="https://poe.game.qq.com/trade2" target="_blank" rel="noopener noreferrer">国服市集</a>，从浏览器开发者工具的网络请求头复制 Cookie。凭据仅保存在本机 .purchase_data/trade.json，优先于 P2V，勿发到聊天中。</small>
+          <div class="bd-line"><button class="btn btn-primary" type="submit">保存市集 Cookie</button>
+            <button class="btn" type="button" id="bd-trade-clear" disabled>清除本地 Cookie</button></div>
         </form>
       </div>
       <div class="settings-pane active" id="spane-api">
@@ -2746,7 +2760,8 @@ const RS_KEYS = [
 
 function switchSettingsPane(pane) {
   if (pane === "character") window.bdPanel?.refreshCharacter();
-  ["api", "character", "limits", "stats"].forEach(p => {
+  if (pane === "market") window.bdPanel?.tradeSettings();
+  ["api", "character", "market", "limits", "stats"].forEach(p => {
     document.getElementById("snav-" + p).classList.toggle("active", p === pane);
     document.getElementById("spane-" + p).classList.toggle("active", p === pane);
   });
@@ -2814,7 +2829,9 @@ async function resetRuntimeSettings() {
 
 function openSettings(open) {
   document.getElementById("settings-modal").classList.toggle("open", open);
+  if (!open) document.getElementById("bd-trade").elements.cookie.value = "";
   if (open) {
+    if (document.getElementById("spane-market").classList.contains("active")) window.bdPanel?.tradeSettings();
     document.getElementById("rs-status").textContent = "";
     loadRuntimeSettingsUI();
     if (document.getElementById("spane-character").classList.contains("active")) window.bdPanel?.refreshCharacter();
@@ -4233,7 +4250,7 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   bubble.className = "bubble" + (role === "assistant" ? " md" : "");
   bubble.innerHTML = role === "assistant" ? renderMarkdown(content, mentioned, mentionedSkills, mentionedBases, mentionedPassives) : escHtml(content).replace(/\n/g, "<br/>");
   if (role === "user" && /<!--P2F-(PoB|Character|Ninja|WeGame):/.test(content)) {
-    const pos = content.search(/### 【已由 P2F|<!--P2F-(?:Character|WeGame):|### 【我的国服/);
+    const pos = content.search(/### 【已由 P2F|<!--P2F-(?:Character|WeGame|Self):|### 【我的国服/);
     if (pos >= 0) {
       const detail = document.createElement("details");
       const summary = document.createElement("summary");
@@ -4381,7 +4398,7 @@ async function sendChat() {
         fast_model: elFastModel.value.trim(),
         concise: CONCISE_MODE,
         request_id: currentRequestId,
-        mode: /<!--P2F-WeGame:[a-f0-9]{24}-->/.test(text) ? "multi" : document.getElementById("agent-mode").value,
+        mode: /<!--P2F-(?:WeGame|Self):[a-f0-9]{24}-->/.test(text) ? "multi" : document.getElementById("agent-mode").value,
       }),
     });
     const data = await resp.json();
