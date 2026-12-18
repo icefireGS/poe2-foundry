@@ -185,6 +185,12 @@ def solve_live(root, out, key, label, *, transition=False, fallback=False):
             ):
                 optional.add(slot)
         locked -= optional
+    prior = {}
+    if label == "final" and (folder / "baseline.json").exists():
+        control = read(folder / "baseline.json")
+        for c in control["cases"]:
+            if c.get("selection"):
+                prior[f"{c['budget']}/{c['goal']}"] = c["selection"]
     start = time.monotonic()
     result = pair.evaluate(
         lo,
@@ -200,6 +206,7 @@ def solve_live(root, out, key, label, *, transition=False, fallback=False):
         protected_slots=locked,
         transition=transition,
         optional_uniques=optional,
+        controls_by_case=prior,
     )
     result["review_only_uniques"] = sorted(optional)
     result["seconds"] = time.monotonic() - start

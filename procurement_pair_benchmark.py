@@ -484,6 +484,9 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             for plan in controls:
                 if not any(all(plan.get(k) == q.get(k) for k in ("ids", "runes", "transfers")) for q in plans):
                     plans.append(plan)
+            previous=report.get("prior_controls",{}).get(f"{amount}/{goal}")
+            if previous:
+                full.panel.previous_control(guided,plans,previous)
             for plan in plans:
                 ids = [k for k in plan["ids"] if k]
                 if len(ids) != len(set(ids)) or plan["total"] > s["budget"]:
@@ -594,6 +597,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                     standalone[p["token"]] = (fitted(original[0], s, p), p["total"])
                 record.update(
                     status="upgrade", token=p["token"],
+                    selection={b["slot"]:k for b,k in zip(s["bundles"],p["ids"],strict=True)},
                     gain=gain,
                     spent=p["total"] / 10,
                     slots=slots,
@@ -669,6 +673,7 @@ def evaluate(
     protected_slots=(),
     transition=False,
     optional_uniques=(),
+    controls_by_case=None,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -792,6 +797,8 @@ def evaluate(
             raise ValueError("Reservation preview did not reproduce")
         report["reservation_preview"] = {"disabled": choice, "baseline": metrics(changed)}
         base = changed
+    if controls_by_case:
+        report["prior_controls"]=controls_by_case
     report["bd_eligible"] = eligible(base)
     procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only, budgets=budgets)
     return report

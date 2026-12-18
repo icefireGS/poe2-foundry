@@ -119,3 +119,34 @@ class EntrySafety(unittest.TestCase):
             self.assertFalse(panel.optional_unique(s, dict(b, **delta)))
         b["options"][""]["mods"] = ["获得技能：专属"]
         self.assertFalse(panel.optional_unique(s, b))
+
+    def test_previous_selection_needs_surviving_listing_and_fresh_solve(self):
+        before = {"头盔": "old"}
+        b = {"slot": "头盔", "lock": None, "required": False, "options": {"": {}, "old": {"price_ex": 9}}}
+        s = {"bundles": [b], "excluded": [], "paid": {}, "budget": 100}
+        alt = {
+            "ids": ["old"],
+            "deferred": [],
+            "removed_rune_lines": [],
+            "res_gaps": {},
+            "changes": [],
+            "extra": 0,
+            "total": 90,
+        }
+        with patch.object(panel, "solve", return_value=alt) as solve:
+            plans = []
+            panel.previous_control(s, plans, before)
+            self.assertEqual(plans, [alt])
+            self.assertEqual(solve.call_args.args[0]["bundles"][0]["lock"], "old")
+            self.assertIsNone(b["lock"])
+            panel.previous_control(s, plans, before)
+            solve.assert_called_once()
+            for changes in (
+                {"excluded": ["old"]},
+                {"budget": 89},
+                {"bundles": [dict(b, lock="")]},
+                {"bundles": [dict(b, options={"": {}})]},
+            ):
+                trial = []
+                panel.previous_control(dict(s, **changes), trial, before)
+                self.assertEqual(trial, [])

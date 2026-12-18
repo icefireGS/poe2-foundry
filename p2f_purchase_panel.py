@@ -1090,6 +1090,9 @@ def replan(s, failed=None, retry=False, refresh=False):
                 b["required"] = False
         s["required_slots"] = []
     # Only keep the market snapshot in the order, never persist transient LP inputs.
+    prior_plan=s.get("current") or {}
+    prior_ids=prior_plan.get("ids") or []
+    previous={b["slot"]:k for b,k in zip(s["bundles"],prior_ids)} if len(prior_ids)==len(s["bundles"]) else {}
     s.update(notice="", proposal=None, blocked=True)
     s.pop("reservation_candidate", None)
     s.pop("augment_info", None)
@@ -1192,7 +1195,9 @@ def replan(s, failed=None, retry=False, refresh=False):
         except (ValueError, KeyError, OSError, TypeError, RuntimeError, ET.ParseError) as exc:
             print(f"[采购] 确定性加工跳过 {exc}", flush=True)
             local["notice"] += "加工报价或实算不可用，已跳过。"
+    local["_previous_selection"]=previous
     _plan_order(local, failed, retry and not refresh, attempted, refreshed=refresh)
+    local.pop("_previous_selection",None)
     if (local.get("blocked") and local.get("xml") and not local.get("confirmed_reservation")
             and 1 <= (local.get("level") or 0) <= 80 and (local.get("tree_context") or {}).get("seed")
             and not local.get("_entry_reviewed")):
@@ -1234,6 +1239,38 @@ def prefer_worn(s, candidate, plans):
             s["notice"] += "可选换装未提升 DPS 或 EHP，已保留现穿和已购装备。"
             return other
     return candidate
+
+
+def previous_control(s, plans, prior):
+    """Reprice a surviving selection and recalculate its runes and attribute choices."""
+    if not prior or not any(prior.values()) or not set(prior).issubset(b["slot"] for b in s["bundles"]):
+        return
+    fixed = []
+    for b in s["bundles"]:
+        key = prior.get(b["slot"], "")
+        if b["lock"] is not None and b["lock"] != key:
+            return
+        if key not in b["options"] or b["options"][key].get("stale_reserved"):
+            return
+        if key and (key in s["excluded"] or (key in s["paid"] and key != b["lock"])):
+            return
+        if not key and b["required"] and b["lock"] is None:
+            return
+        fixed.append(dict(b, lock=key))
+    ids = [b["lock"] for b in fixed]
+    if any(list(p["ids"]) == ids for p in plans):
+        return
+    alt = solve(dict(s, bundles=fixed))
+    if (
+        alt
+        and not alt["deferred"]
+        and not alt["removed_rune_lines"]
+        and not alt["res_gaps"]
+        and not alt["changes"]
+        and not alt["extra"]
+        and (s["budget"] is None or alt["total"] <= s["budget"])
+    ):
+        plans.append(alt)
 
 
 def regular_control(s, plans):
@@ -1380,6 +1417,7 @@ def verified_plan(s, p):
                 if s["budget"] is None or keep["total"] <= s["budget"]:
                     if not any(v["ids"]==keep["ids"] and v["total"]==keep["total"] for v in plans):
                         plans.append(keep)
+        previous_control(s,plans,s.get("_previous_selection"))
         regular_control(s, plans)
         single_upgrades(s, plans)
         # A low-cost feasible set can survive PoB verification when offensive picks fail.
