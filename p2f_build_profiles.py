@@ -52,7 +52,7 @@ SCHEMA = {
     "type": "function",
     "function": {
         "name": TOOL,
-        "description": "查 P2V 的国际服 BD 参考画像、分部位候选词缀及来源。可只给技能或升华，空参数浏览流派。没有匹配时不要套用其他 BD。",
+        "description": "查国际服 BD 画像与部位词缀。cn_ladder=true 单独查 52BD 国服天梯统计，技能和升华用中文全名，不能查部位。可只给技能或升华，空参数浏览流派。没有匹配时不要套用其他 BD。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -65,6 +65,11 @@ SCHEMA = {
             },
         },
     },
+}
+
+
+SCHEMA["function"]["parameters"]["properties"]["cn_ladder"] = {
+    "type": "boolean", "description": "仅查国服 WeGame 普通天梯的升华与主技能分布"
 }
 
 
@@ -341,6 +346,12 @@ def dispatch_wrapper(original):
     def dispatch(db, name, args):
         if name == TOOL:
             params = args or {}
+            if params.get("cn_ladder") is True:
+                from p2f_cn_ladder import lookup as cn_lookup
+                info = ({"error": "国服天梯不提供装备词缀，请移除 slot"}
+                        if params.get("slot") else cn_lookup(
+                            str(params.get("skill") or "").strip(), str(params.get("ascendancy") or "").strip()))
+                return json.dumps(info, ensure_ascii=False)
             return json.dumps(
                 lookup(**{k: str(params.get(k) or "").strip() for k in ("skill", "ascendancy", "slot")}),
                 ensure_ascii=False,
@@ -354,7 +365,7 @@ def prepare_wrapper(original):
     @wraps(original)
     def prepare(system_text, history, *args, **kwargs):
         ref = prompt_hint(history)
-        note = "\n需要参考 BD 时可调用 lookup_build_profiles，" + RULE
+        note = "\n国服流派热度用 lookup_build_profiles(cn_ladder=true)，仅供参考。" + RULE
         return original(system_text + note + ("\n" + ref if ref else ""), history, *args, **kwargs)
 
     return prepare
