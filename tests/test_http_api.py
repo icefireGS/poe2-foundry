@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -25,9 +26,14 @@ from tests import fixtures  # noqa: E402
 class HttpApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        import agent_demo
         import web_ui
 
+        cls.agent_demo = agent_demo
         cls.web_ui = web_ui
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        cls._orig_settings_path = agent_demo.SETTINGS_PATH
+        agent_demo.SETTINGS_PATH = Path(cls._tmpdir.name) / "runtime_settings.json"
         cls._orig_log_message = web_ui.Handler.log_message
         web_ui.Handler.log_message = lambda *a, **k: None  # 静音请求日志
         cls.server, _ = web_ui.create_http_server(0)  # 0 = 让系统分配空闲端口
@@ -46,6 +52,8 @@ class HttpApiTests(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join(timeout=5)
         cls.web_ui.Handler.log_message = cls._orig_log_message
+        cls.agent_demo.SETTINGS_PATH = cls._orig_settings_path
+        cls._tmpdir.cleanup()
 
     # ------------------------------------------------------------------
     # 请求助手

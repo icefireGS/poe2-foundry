@@ -1066,7 +1066,7 @@ def install_into_p2f() -> None:
     if not getattr(multi_agent.build_expert_prompt, "_p2f_wa_wrapped", False):
         orig_bep = multi_agent.build_expert_prompt
 
-        def wrapped_bep_wa(expert_key: str, concise: bool = True, for_multi: bool = False) -> str:
+        def wrapped_bep_wa(expert_key: str, concise: bool = True, for_multi: bool = False, **kwargs) -> str:
             if expert_key == "weight_architect":
                 return (
                     "你是《流放之路2》（PoE2 1.0）**⚖️ BD 权重拆解专家**（第 6 位专职专家）。\n"
@@ -1077,7 +1077,7 @@ def install_into_p2f() -> None:
                     "完整输出权重蓝图中的核心高权重词缀、已屏蔽的 0× 无效词缀及原因、功能底线，告知用户随时可一句话微调。\n"
                     "3. 严禁提及 PoE1，严禁编造数据。"
                 )
-            return orig_bep(expert_key, concise=concise, for_multi=for_multi)
+            return orig_bep(expert_key, concise=concise, for_multi=for_multi, **kwargs)
 
         wrapped_bep_wa._p2f_wa_wrapped = True  # type: ignore[attr-defined]
         multi_agent.build_expert_prompt = wrapped_bep_wa

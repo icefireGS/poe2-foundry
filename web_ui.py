@@ -15,12 +15,15 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import p2f_model_context as model_context
 from agent_demo import (
+    CUSTOM_LOGIC_EN_PATH,
     CUSTOM_LOGIC_PATH,
     DATA_PATH,
     DEFAULT_RUNTIME_SETTINGS,
@@ -28,13 +31,17 @@ from agent_demo import (
     TOOLS,
     UNIQUES_PATH,
     ModDatabase,
+    build_api_headers,
     build_system_prompt,
     call_chat_api,
     clip_tool_result,
     context_budget,
     dispatch_tool,
+    get_data_paths,
+    get_tools,
     load_dotenv,
     load_runtime_settings,
+    normalize_lang,
     prepare_messages,
     save_runtime_settings,
     shrink_messages_to_budget,
@@ -56,14 +63,37 @@ BASE_IMG_DIR = ROOT / "output" / "bases" / "images"
 CRAFTING_IMG_DIR = ROOT / "output" / "crafting" / "images"
 
 load_dotenv(ENV_PATH)
-DB = ModDatabase(DATA_PATH, UNIQUES_PATH)
+DB_LOCK = threading.Lock()
+DB_POOL: dict[str, ModDatabase] = {}
+
+
+def available_langs() -> list[str]:
+    langs = ["zh"]
+    if get_data_paths("en")["mods"].exists():
+        langs.append("en")
+    return langs
+
+
+def get_db(lang: str | None = None) -> ModDatabase:
+    lg = normalize_lang(lang if lang is not None else load_runtime_settings().get("lang", "zh"))
+    if lg == "en" and not get_data_paths("en")["mods"].exists():
+        lg = "zh"
+    if lg in DB_POOL:
+        return DB_POOL[lg]
+    with DB_LOCK:
+        if lg not in DB_POOL:
+            DB_POOL[lg] = ModDatabase(lang=lg)
+        return DB_POOL[lg]
+
+
+DB = get_db("zh")
 CANCELLED_REQUESTS: set[str] = set()
 PROGRESS_LOCK = threading.Lock()
 REQUEST_PROGRESS: dict[str, list[str]] = {}
 
-# 天赋规划器：节点图只在第一次请求时构建一次（5,000+ 节点，逐请求重建太浪费）
-PASSIVE_SKIP_TYPES = {"专精"}  # 专精节点没有独立图标且不可穿行，规划器不画
-PASSIVE_PAYLOAD: dict | None = None
+# 天赋规划器：节点图按语言懒加载缓存（5,000+ 节点，逐请求重建太浪费）
+PASSIVE_SKIP_TYPES = {"专精", "Mastery"}
+PASSIVE_PAYLOAD_BY_LANG: dict[str, dict] = {}
 PASSIVE_PAYLOAD_LOCK = threading.Lock()
 
 
@@ -77,17 +107,18 @@ def _load_passive_atlas() -> dict:
 PASSIVE_ATLAS = _load_passive_atlas()
 
 
-def get_passive_payload() -> dict:
+def get_passive_payload(lang: str | None = None) -> dict:
     """把离线天赋图压成前端直接可用的一份载荷（节点/边/职业组/点数/圆心/图集索引）。"""
-    global PASSIVE_PAYLOAD
-    if PASSIVE_PAYLOAD is not None:
-        return PASSIVE_PAYLOAD
+    db = get_db(lang)
+    lg = db.lang
+    if lg in PASSIVE_PAYLOAD_BY_LANG:
+        return PASSIVE_PAYLOAD_BY_LANG[lg]
     with PASSIVE_PAYLOAD_LOCK:
-        if PASSIVE_PAYLOAD is not None:
-            return PASSIVE_PAYLOAD
+        if lg in PASSIVE_PAYLOAD_BY_LANG:
+            return PASSIVE_PAYLOAD_BY_LANG[lg]
 
         nodes_out: dict[str, dict] = {}
-        for nid, n in DB.passive_nodes.items():
+        for nid, n in db.passive_nodes.items():
             if n.get("is_dnt") or n.get("node_type") in PASSIVE_SKIP_TYPES:
                 continue
             if n.get("x") == 0.0 and n.get("y") == 0.0 and not n.get("neighbors"):
@@ -95,7 +126,7 @@ def get_passive_payload() -> dict:
             item = {
                 "id": nid,
                 "n": n.get("name", ""),
-                "t": n.get("node_type", "小天赋"),
+                "t": n.get("node_type", "Small" if lg == "en" else "小天赋"),
                 "s": n.get("stats") or [],
                 "x": n.get("x", 0.0),
                 "y": n.get("y", 0.0),
@@ -119,10 +150,10 @@ def get_passive_payload() -> dict:
             if flavour:
                 item["f"] = flavour
             node_name = n.get("name", "")
-            anoint = DB.anoints_by_name.get(node_name)
+            anoint = db.anoints_by_name.get(node_name)
             if not anoint and "(" in node_name and node_name.endswith(")"):
-                cn_part = node_name.rsplit("(", 1)[-1][:-1].strip()
-                anoint = DB.anoints_by_name.get(cn_part)
+                cn_part = node_name.rsplit("(", 1)[1][:-1].strip()
+                anoint = db.anoints_by_name.get(cn_part)
             if anoint:
                 item["a"] = anoint["recipe_str"]
             nodes_out[nid] = item
@@ -130,7 +161,7 @@ def get_passive_payload() -> dict:
         edges_out = []
         seen_edges = set()
         for nid in nodes_out:
-            for nb in (DB.passive_nodes[nid].get("neighbors") or []):
+            for nb in (db.passive_nodes[nid].get("neighbors") or []):
                 if nb in nodes_out:
                     pair = (nid, nb) if nid < nb else (nb, nid)
                     if pair not in seen_edges:
@@ -152,45 +183,46 @@ def get_passive_payload() -> dict:
             else:
                 nodes_out.pop(nid, None)
 
-        PASSIVE_PAYLOAD = {
+        payload = {
             "nodes": nodes_out,
             "edges": edges_out,
-            "meta": DB.passive_meta,
-            "class_starts": DB.passive_class_starts,
-            "class_groups": DB.passive_class_groups,
-            "ascendancy_starts": DB.passive_ascendancy_starts,
-            "points": DB.passive_points,
-            "constants": DB.passive_constants,
-            "group_centers": DB.passive_group_centers,
+            "meta": db.passive_meta,
+            "class_starts": db.passive_class_starts,
+            "class_groups": db.passive_class_groups,
+            "ascendancy_starts": db.passive_ascendancy_starts,
+            "points": db.passive_points,
+            "constants": db.passive_constants,
+            "group_centers": db.passive_group_centers,
             "atlas": {
                 "version": PASSIVE_ATLAS.get("version", ""),
                 "images": PASSIVE_ATLAS.get("images", {}),
                 "icon_count": len(PASSIVE_ATLAS.get("icons") or []),
             },
         }
-        return PASSIVE_PAYLOAD
+        PASSIVE_PAYLOAD_BY_LANG[lg] = payload
+        return payload
 
 
-PASSIVE_INDEX_CACHE: list[dict] | None = None
+PASSIVE_INDEX_BY_LANG: dict[str, list[dict]] = {}
 
 
-def get_passive_index() -> list[dict]:
+def get_passive_index(lang: str | None = None) -> list[dict]:
     """构建供前端 AI 回复超链接使用的核心/基石/升华天赋索引（按优先级去重）。"""
-    global PASSIVE_INDEX_CACHE
-    if PASSIVE_INDEX_CACHE is not None:
-        return PASSIVE_INDEX_CACHE
+    db = get_db(lang)
+    lg = db.lang
+    if lg in PASSIVE_INDEX_BY_LANG:
+        return PASSIVE_INDEX_BY_LANG[lg]
 
-    # 优先级：主树基石 > 主树核心 > 升华大点 > 其余升华节点（跳过零散小属性点）
     candidates = []
-    for n in DB.passive_valid_list:
+    for n in db.passive_valid_list:
         nid = str(n.get("id") or "")
         name = (n.get("name") or "").strip()
         if not nid or not name or n.get("is_dnt"):
             continue
         ntype = n.get("node_type") or ""
-        is_keystone = bool(n.get("is_keystone")) or ntype == "基石天赋"
-        is_notable = bool(n.get("is_notable")) or ntype == "核心天赋"
-        is_asc = ntype == "升华天赋"
+        is_keystone = bool(n.get("is_keystone")) or ntype in ("基石天赋", "Keystone")
+        is_notable = bool(n.get("is_notable")) or ntype in ("核心天赋", "Notable", "Ascendancy Notable")
+        is_asc = ntype in ("升华天赋", "Ascendancy", "Ascendancy Notable", "Ascendancy Small")
         if not (is_keystone or is_notable or (is_asc and is_notable)):
             if not (is_asc and len(n.get("stats") or []) >= 2):
                 continue
@@ -198,6 +230,8 @@ def get_passive_index() -> list[dict]:
         if "(" in name and name.endswith(")"):
             en_part = name.rsplit("(", 1)[0].strip()
             cn_part = name.rsplit("(", 1)[1][:-1].strip()
+        elif lg == "en":
+            en_part = name
         else:
             cn_part = name
         prio = 0 if (is_keystone and not is_asc) else (1 if (is_notable and not is_asc) else (2 if is_notable else 3))
@@ -219,7 +253,7 @@ def get_passive_index() -> list[dict]:
             continue
         seen_name.add(key)
         out.append(item)
-    PASSIVE_INDEX_CACHE = out
+    PASSIVE_INDEX_BY_LANG[lg] = out
     return out
 
 
@@ -241,14 +275,17 @@ def run_chat(
     request_id: str = "",
     concise: bool = True,
     max_steps: int | None = None,
+    lang: str | None = None,
 ) -> dict:
-    # 每次对话动态读取最新 custom_logic.md 与 runtime_settings，修改后立即生效
+    # 每次对话动态读取最新 custom_logic 与 runtime_settings，修改后立即生效
     rs = load_runtime_settings()
+    db = get_db(lang if lang is not None else rs.get("lang", "zh"))
+    lg = db.lang
     if max_steps is None:
         max_steps = rs["single_max_steps"]
     context_window = model_context.window(rs, base_url, model, api_key)
     messages, _dropped = prepare_messages(
-        build_system_prompt(concise=concise) + p2f_bd.PROMPT,
+        build_system_prompt(concise=concise, lang=lg) + p2f_bd.PROMPT,
         user_messages,
         context_window=context_window,
         reserve_tokens=rs["max_output_tokens"],
@@ -256,15 +293,15 @@ def run_chat(
     tool_trace = []
     tool_skills = {}
     last_passive_path = None
-    turn_budget = model_context.budget(context_window, rs["max_output_tokens"], TOOLS)
+    active_tools = get_tools(lg)
+    turn_budget = model_context.budget(context_window, rs["max_output_tokens"], active_tools)
     for step in range(max_steps):
         if request_id and request_id in CANCELLED_REQUESTS:
             CANCELLED_REQUESTS.discard(request_id)
             return {"reply": "", "tool_trace": tool_trace, "cancelled": True}
         tc_mode = "required" if (step == 0 and rs["require_tool_first"]) else "auto"
-        # 12 步工具循环自己也能把窗口撑爆（一步一条大结果），超了就丢旧工具结果正文、保配对
         messages = shrink_messages_to_budget(messages, turn_budget)
-        data = model_context.request(call_chat_api, base_url, api_key, model, messages, TOOLS,
+        data = model_context.request(call_chat_api, base_url, api_key, model, messages, active_tools,
                                      tc_mode, context_window, rs["max_output_tokens"])
         if request_id and request_id in CANCELLED_REQUESTS:
             CANCELLED_REQUESTS.discard(request_id)
@@ -285,8 +322,8 @@ def run_chat(
                 return {"reply": "", "tool_trace": tool_trace, "cancelled": True}
             fn_name = tc["function"]["name"]
             fn_args = json.loads(tc["function"].get("arguments") or "{}")
-            push_progress(request_id, f"[单 Agent] 调用 {fn_name}…")
-            result_str = dispatch_tool(DB, fn_name, fn_args)
+            push_progress(request_id, f"[Single Agent] Calling {fn_name}..." if lg == "en" else f"[单 Agent] 调用 {fn_name}…")
+            result_str = dispatch_tool(db, fn_name, fn_args)
             result_obj = json.loads(result_str)
             if fn_name == "shortest_passive_path" and not result_obj.get("error"):
                 last_passive_path = result_obj
@@ -434,69 +471,76 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        path_only, _, query_str = self.path.partition("?")
+        query = urllib.parse.parse_qs(query_str)
+        req_lang = (query.get("lang", [""])[0] or "").strip() or None
+        db = get_db(req_lang)
+        lang = db.lang
+
+        if path_only in ("/", "/index.html"):
             self._send_body(HTML_PATH.read_bytes(), "text/html; charset=utf-8")
-        elif self.path in ("/p2f_bd.js", "/p2f_bd.css"):
-            mime = "text/javascript" if self.path.endswith(".js") else "text/css"
-            self._send_body((ROOT / self.path[1:]).read_bytes(), mime + "; charset=utf-8")
-        elif self.path == "/api/config":
+        elif path_only in ("/p2f_bd.js", "/p2f_bd.css"):
+            mime = "text/javascript" if path_only.endswith(".js") else "text/css"
+            self._send_body((ROOT / path_only[1:]).read_bytes(), mime + "; charset=utf-8")
+        elif path_only == "/api/config":
             env_key = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
             self._send_json({
                 "version": get_local_version(),
+                "lang": lang,
+                "available_langs": available_langs(),
                 "default_base_url": os.environ.get("BASE_URL") or os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com/v1"),
                 "default_model": os.environ.get("MODEL", "deepseek-chat"),
                 "has_env_key": bool(env_key),
                 "stats": {
-                    "total_records": len(DB.mods),
-                    "category_count": len(DB.categories),
-                    "categories": DB.categories,
-                    "sources": DB.sources,
-                    "unique_count": len(DB.uniques),
-                    "unique_tabs": DB.unique_tabs,
-                    "unique_classes": DB.unique_classes,
-                    "unique_custom_tags": DB.all_custom_unique_tags(),
-                    "skill_count": len(DB.skills),
-                    "keyword_count": len(DB.keywords),
-                    "passive_count": len(DB.passive_valid_list),
-                    "anoint_count": len(DB.anoints),
-                    "base_count": len(DB.bases),
-                    "base_groups": DB.base_groups,
-                    "base_categories": DB.base_categories,
-                    "vaal_enchant_count": len(DB.vaal_enchants),
-                    "crafting_count": len(DB.crafting),
+                    "total_records": len(db.mods),
+                    "category_count": len(db.categories),
+                    "categories": db.categories,
+                    "sources": db.sources,
+                    "unique_count": len(db.uniques),
+                    "unique_tabs": db.unique_tabs,
+                    "unique_classes": db.unique_classes,
+                    "unique_custom_tags": db.all_custom_unique_tags(),
+                    "skill_count": len(db.skills),
+                    "keyword_count": len(db.keywords),
+                    "passive_count": len(db.passive_valid_list),
+                    "anoint_count": len(db.anoints),
+                    "base_count": len(db.bases),
+                    "base_groups": db.base_groups,
+                    "base_categories": db.base_categories,
+                    "vaal_enchant_count": len(db.vaal_enchants),
+                    "crafting_count": len(db.crafting),
                 },
                 "unique_index": [
                     {"name": u.get("name", ""), "slug": u.get("slug", ""), "item_class": u.get("item_class", "")}
-                    for u in DB.uniques
+                    for u in db.uniques
                     if u.get("name") and u.get("slug")
                 ],
                 "skill_index": [
                     {"name": s.get("name", ""), "slug": s.get("slug", ""), "category": s.get("category", "")}
-                    for s in DB.skills
+                    for s in db.skills
                     if s.get("name") and s.get("slug")
                 ],
                 "base_index": [
                     {"name": b.get("name", ""), "slug": b.get("slug", ""), "category": b.get("category", "")}
-                    for b in DB.bases
+                    for b in db.bases
                     if b.get("name") and len(b.get("name", "")) >= 3
                 ],
-                "passive_index": get_passive_index(),
+                "passive_index": get_passive_index(lang),
             })
-        elif self.path.split("?", 1)[0] == "/api/hover_data":
+        elif path_only == "/api/hover_data":
             # 首屏只需要关键词（~0.5MB）；全量技能悬浮数据（~4MB）对当前 UI 无用，
             # 改为按需拉取：?scope=keywords|skills|all，或 ?scope=skill&slug=xxx 取单个。
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             scope = (query.get("scope", ["keywords"])[0] or "keywords").strip().lower()
             payload: dict = {}
 
             if scope in ("keywords", "all"):
                 payload["keywords"] = {
                     alias: {"name": kw["name"], "description": kw["description"]}
-                    for alias, kw in DB.keywords_by_alias.items()
+                    for alias, kw in db.keywords_by_alias.items()
                 }
             if scope in ("skills", "all"):
                 skills_map = {}
-                for s in DB.skills:
+                for s in db.skills:
                     icon_f = s.get("icon_file") or ""
                     item = dict(s)
                     item["icon_web_path"] = f"/skill-icons/{Path(icon_f).name}" if icon_f else ""
@@ -504,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload["skills"] = skills_map
             if scope == "skill":
                 slug = (query.get("slug", [""])[0] or "").strip()
-                skill = DB.skills_by_slug.get(slug)
+                skill = db.skills_by_slug.get(slug)
                 if not skill:
                     self._send_json({"error": f"未找到技能: {slug}"}, 404)
                     return
@@ -529,9 +573,9 @@ class Handler(BaseHTTPRequestHandler):
             with PROGRESS_LOCK:
                 steps = list(REQUEST_PROGRESS.get(req_id, []))
             self._send_json({"steps": steps})
-        elif self.path == "/api/crafting":
+        elif path_only == "/api/crafting":
             items = []
-            for c in DB.crafting:
+            for c in db.crafting:
                 obj = dict(c)
                 img_f = c.get("image_file") or ""
                 if img_f and (CRAFTING_IMG_DIR / Path(img_f).name).exists():
@@ -539,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     obj["icon_web_path"] = c.get("image_url") or ""
                 items.append(obj)
-            self._send_json({"total": len(items), "categories": DB.crafting_categories, "items": items})
+            self._send_json({"total": len(items), "categories": db.crafting_categories, "items": items})
         elif self.path.startswith("/crafting-images/"):
             fname = Path(urllib.parse.unquote(self.path[len("/crafting-images/"):])).name
             img_path = CRAFTING_IMG_DIR / fname
@@ -554,13 +598,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-        elif self.path == "/api/anoints":
+        elif path_only == "/api/anoints":
             emos = []
-            for e in DB.emotions:
+            for e in db.emotions:
                 obj = dict(e)
                 obj["icon_web_path"] = f"/emotion-images/{Path(e['icon_file']).name}" if e.get("icon_file") else ""
                 emos.append(obj)
-            self._send_json({"emotions": emos, "anoints": DB.anoints})
+            self._send_json({"emotions": emos, "anoints": db.anoints})
         elif self.path.startswith("/emotion-images/"):
             fname = Path(urllib.parse.unquote(self.path[len("/emotion-images/"):])).name
             img_path = EMO_IMG_DIR / fname
@@ -575,9 +619,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-        elif self.path == "/api/ascendancies":
+        elif path_only == "/api/ascendancies":
             items = []
-            for a in DB.ascendancies:
+            for a in db.ascendancies:
                 obj = dict(a)
                 obj["icon_web_path"] = f"/ascendancy-images/{Path(a['icon_file']).name}" if a.get("icon_file") else ""
                 obj["base_icon_web_path"] = f"/ascendancy-images/{Path(a['base_icon_file']).name}" if a.get("base_icon_file") else ""
@@ -598,8 +642,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-        elif self.path == "/api/passive_graph":
-            self._send_json(get_passive_payload())
+        elif path_only == "/api/passive_graph":
+            self._send_json(get_passive_payload(lang))
         elif self.path == "/api/passive_atlas":
             # 图标/边框图集索引（Art 路径 → webp 裁切矩形），节流后与图一起进浏览器缓存
             self._send_json(PASSIVE_ATLAS)
@@ -617,16 +661,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-        elif self.path.startswith("/api/unique/"):
-            slug = urllib.parse.unquote(self.path[len("/api/unique/"):]).strip("/")
-            item = DB.get_unique_by_slug(slug)
+        elif path_only.startswith("/api/unique/"):
+            slug = urllib.parse.unquote(path_only[len("/api/unique/"):]).strip("/")
+            item = db.get_unique_by_slug(slug)
             if not item:
                 self._send_json({"error": f"未找到暗金: {slug}"}, 404)
             else:
                 self._send_json(item)
-        elif self.path.startswith("/api/skill/"):
-            slug = urllib.parse.unquote(self.path[len("/api/skill/"):]).strip("/")
-            item = DB.get_skill_detail(slug)
+        elif path_only.startswith("/api/skill/"):
+            slug = urllib.parse.unquote(path_only[len("/api/skill/"):]).strip("/")
+            item = db.get_skill_detail(slug)
             if not item:
                 self._send_json({"error": f"未找到技能: {slug}"}, 404)
             else:
@@ -697,12 +741,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
 
-        elif self.path == "/api/custom_logic":
-            content = CUSTOM_LOGIC_PATH.read_text(encoding="utf-8") if CUSTOM_LOGIC_PATH.exists() else ""
+        elif path_only == "/api/custom_logic":
+            logic_path = CUSTOM_LOGIC_EN_PATH if lang == "en" else CUSTOM_LOGIC_PATH
+            content = logic_path.read_text(encoding="utf-8") if logic_path.exists() else ""
             self._send_json({
                 "content": content,
-                "path": str(CUSTOM_LOGIC_PATH),
+                "path": str(logic_path),
+                "lang": lang,
             })
+        elif self.path == "/api/oauth/chatgpt/status":
+            from chatgpt_oauth import get_oauth_status
+            self._send_json(get_oauth_status())
         else:
             self.send_error(404)
 
@@ -713,7 +762,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": f"请求体解析失败: {e}"}, 400)
             return
 
-        if self.path == "/api/bd":
+        path_only, _, query_str = self.path.partition("?")
+        query = urllib.parse.parse_qs(query_str)
+        req_lang = (body.get("lang") or (query.get("lang", [""])[0] or "")).strip() or None
+        db = get_db(req_lang)
+        lang = db.lang
+
+        if path_only == "/api/bd":
             if self.headers.get("X-P2F-Panel") != "1":
                 return self._send_json({"error":"请从 BD 方案页打开"},403)
             try:
@@ -729,7 +784,10 @@ class Handler(BaseHTTPRequestHandler):
                 import traceback
                 traceback.print_exc()
                 return self._send_json({"error":"方案读取失败，请检查导入数据。"},500)
-        if self.path == "/api/chat":
+        if path_only == "/api/chat":
+            from chatgpt_oauth import SIWC_SENTINEL, is_logged_in
+
+            auth_mode = (body.get("auth_mode") or "").strip()
             api_key = (body.get("api_key") or "").strip() or os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
             base_url = (body.get("base_url") or "").strip() or os.environ.get("BASE_URL", "https://api.deepseek.com/v1")
             model = (body.get("model") or "").strip() or os.environ.get("MODEL", "deepseek-chat")
@@ -738,17 +796,36 @@ class Handler(BaseHTTPRequestHandler):
             fast_model = (body.get("fast_model") or "").strip()
             concise = body.get("concise", True) is not False
             user_messages = body.get("messages") or []
-            if not api_key:
-                self._send_json({"error": "请先在左下角「⚙ API 设置」填入 API Key（或在 .env 中配置 API_KEY）"}, 400)
+            if auth_mode == "chatgpt_oauth" or api_key == SIWC_SENTINEL:
+                if not is_logged_in():
+                    err_msg = (
+                        "Not signed in to ChatGPT. Open Settings -> Models & API and click Sign in with ChatGPT."
+                        if lang == "en"
+                        else "尚未登录 ChatGPT，请先在左下角「设置中心 → 模型与 API」点击 Sign in with ChatGPT 登录"
+                    )
+                    self._send_json({"error": err_msg}, 400)
+                    return
+                api_key = SIWC_SENTINEL
+            elif not api_key:
+                err_msg = (
+                    "Please enter an API Key in Settings -> Models & API (or configure API_KEY in .env)."
+                    if lang == "en"
+                    else "请先在左下角「设置中心 → 模型与 API」填入 API Key（或在 .env 中配置 API_KEY）"
+                )
+                self._send_json({"error": err_msg}, 400)
                 return
             t0 = time.time()
             if request_id:
                 with PROGRESS_LOCK:
-                    REQUEST_PROGRESS[request_id] = ["已连接模型，开始处理请求…"]
+                    REQUEST_PROGRESS[request_id] = [
+                        "Connected to model, processing request..."
+                        if lang == "en"
+                        else "已连接模型，开始处理请求…"
+                    ]
             try:
                 if mode in ("auto", "multi"):
                     res = run_multi_agent(
-                        DB,
+                        db,
                         user_messages,
                         base_url,
                         api_key,
@@ -762,8 +839,8 @@ class Handler(BaseHTTPRequestHandler):
                     if res.get("cancelled") and request_id:
                         CANCELLED_REQUESTS.discard(request_id)
                 else:
-                    push_progress(request_id, "[单 Agent] 正在查库…")
-                    res = run_chat(user_messages, base_url, api_key, model, request_id=request_id, concise=concise)
+                    push_progress(request_id, "[Single Agent] Querying database..." if lang == "en" else "[单 Agent] 正在查库…")
+                    res = run_chat(user_messages, base_url, api_key, model, request_id=request_id, concise=concise, lang=lang)
                 p2f_bd.extract(res)
                 res["elapsed_sec"] = round(time.time() - t0, 1)
                 self._send_json(res)
@@ -776,6 +853,21 @@ class Handler(BaseHTTPRequestHandler):
                     with PROGRESS_LOCK:
                         REQUEST_PROGRESS.pop(request_id, None)
 
+        elif self.path == "/api/oauth/chatgpt/start":
+            from chatgpt_oauth import start_oauth_flow
+            try:
+                self._send_json(start_oauth_flow())
+            except Exception as e:
+                self._send_json({"error": f"启动 Sign in with ChatGPT 失败: {e}"}, 500)
+
+        elif self.path == "/api/oauth/chatgpt/logout":
+            from chatgpt_oauth import logout
+            try:
+                logout()
+                self._send_json({"ok": True})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+
         elif self.path == "/api/chat_cancel":
             req_id = (body.get("request_id") or "").strip()
             if req_id:
@@ -783,16 +875,29 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
 
         elif self.path == "/api/models":
+            from chatgpt_oauth import SIWC_SENTINEL, list_siwc_models
+
+            auth_mode = (body.get("auth_mode") or "").strip()
             api_key = (body.get("api_key") or "").strip() or os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
             base_url = (body.get("base_url") or "").strip() or os.environ.get("BASE_URL", "https://api.deepseek.com/v1")
+            if auth_mode == "chatgpt_oauth" or api_key == SIWC_SENTINEL:
+                try:
+                    self._send_json({"models": list_siwc_models()})
+                except Exception as e:
+                    self._send_json({"error": f"拉取模型列表失败: {e}"}, 500)
+                return
             if not api_key:
-                self._send_json({"error": "请先填入 API Key 再拉取模型列表"}, 400)
+                err_msg = (
+                    "Please enter an API Key before fetching models."
+                    if lang == "en"
+                    else "请先填入 API Key 再拉取模型列表"
+                )
+                self._send_json({"error": err_msg}, 400)
                 return
             try:
-                import urllib.request
                 req = urllib.request.Request(
                     base_url.rstrip("/") + "/models",
-                    headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                    headers=build_api_headers(api_key, {"Accept": "application/json"}),
                     method="GET",
                 )
                 with urllib.request.urlopen(req, timeout=20) as resp:
@@ -800,6 +905,9 @@ class Handler(BaseHTTPRequestHandler):
                 ids = sorted({m["id"] for m in (raw.get("data") or []) if isinstance(m, dict) and m.get("id")})
                 model_context.remember(base_url, api_key, raw.get("data") or [])
                 self._send_json({"models": ids})
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="replace")
+                self._send_json({"error": f"拉取模型列表失败: HTTP {e.code}: {err_body}"}, 500)
             except Exception as e:
                 self._send_json({"error": f"拉取模型列表失败: {e}"}, 500)
 
@@ -809,7 +917,7 @@ class Handler(BaseHTTPRequestHandler):
                 keywords = [k for k in kw_str.split() if k] if kw_str else None
                 min_num = body.get("min_number")
                 min_num = float(min_num) if min_num not in (None, "") else None
-                res = DB.search_mods(
+                res = db.search_mods(
                     keywords=keywords,
                     category=(body.get("category") or "").strip() or None,
                     source=(body.get("source") or "").strip() or None,
@@ -829,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 kw_str = (body.get("keywords") or "").strip()
                 keywords = [k for k in kw_str.split() if k] if kw_str else None
-                res = DB.search_uniques(
+                res = db.search_uniques(
                     keywords=keywords,
                     item_class=(body.get("item_class") or "").strip() or None,
                     tab=(body.get("tab") or "").strip() or None,
@@ -848,7 +956,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not start or not isinstance(targets, list) or not targets:
                     self._send_json({"error": "需要提供起点 start 和至少一个目标 targets"}, 400)
                     return
-                self._send_json(DB.shortest_passive_path(start, targets))
+                self._send_json(db.shortest_passive_path(start, targets))
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
 
@@ -856,7 +964,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 kw_str = (body.get("keywords") or "").strip()
                 keywords = [k for k in kw_str.split() if k] if kw_str else None
-                res = DB.search_skills(
+                res = db.search_skills(
                     keywords=keywords,
                     category=(body.get("category") or "").strip() or None,
                     gem_color=(body.get("gem_color") or "").strip() or None,
@@ -865,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
                     limit=0,  # 技能页一次铺完整个库，不再只给前 80 个
                 )
                 # 标签词表与出现次数保持全库口径，选中标签后筛选条不会跟着塌掉
-                res["facets"] = DB.skill_facets
+                res["facets"] = db.skill_facets
                 self._send_json(res)
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
@@ -874,7 +982,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 kw_str = (body.get("keywords") or "").strip()
                 keywords = [k for k in kw_str.split() if k] if kw_str else None
-                res = DB.search_bases(
+                res = db.search_bases(
                     keywords=keywords,
                     group=(body.get("group") or "").strip() or None,
                     category=(body.get("category") or "").strip() or None,
@@ -896,7 +1004,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 kw_str = (body.get("keywords") or "").strip()
                 keywords = [k for k in kw_str.split() if k] if kw_str else None
-                res = DB.search_vaal_enchants(
+                res = db.search_vaal_enchants(
                     category=(body.get("category") or "").strip() or None,
                     group=(body.get("group") or "").strip() or None,
                     keywords=keywords,
@@ -923,11 +1031,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not slug or not isinstance(tags, list):
                     self._send_json({"error": "需要提供 slug 和 tags 列表"}, 400)
                     return
-                saved = DB.set_unique_tags(slug, tags)
+                saved = db.set_unique_tags(slug, tags)
                 self._send_json({
                     "slug": slug,
                     "tags": saved,
-                    "all_tags": DB.all_custom_unique_tags(),
+                    "all_tags": db.all_custom_unique_tags(),
                 })
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
@@ -942,15 +1050,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
 
-        elif self.path == "/api/custom_logic":
+        elif path_only == "/api/custom_logic":
             try:
                 content = body.get("content")
                 if not isinstance(content, str):
-                    self._send_json({"error": "content 必须是字符串"}, 400)
+                    self._send_json({"error": "content must be a string" if lang == "en" else "content 必须是字符串"}, 400)
                     return
-                CUSTOM_LOGIC_PATH.parent.mkdir(parents=True, exist_ok=True)
-                CUSTOM_LOGIC_PATH.write_text(content, encoding="utf-8")
-                self._send_json({"ok": True, "length": len(content)})
+                logic_path = CUSTOM_LOGIC_EN_PATH if lang == "en" else CUSTOM_LOGIC_PATH
+                logic_path.parent.mkdir(parents=True, exist_ok=True)
+                logic_path.write_text(content, encoding="utf-8")
+                self._send_json({"ok": True, "length": len(content), "lang": lang})
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
         else:

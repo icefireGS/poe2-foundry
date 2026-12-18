@@ -40,8 +40,40 @@ BASES_PATH = ROOT / "output" / "bases" / "poe2_bases.jsonl"
 VAAL_ENCHANTS_PATH = ROOT / "output" / "bases" / "poe2_vaal_enchants.jsonl"
 CRAFTING_PATH = ROOT / "output" / "crafting" / "poe2_crafting.jsonl"
 CUSTOM_LOGIC_PATH = ROOT / "output" / "custom_logic.md"
+CUSTOM_LOGIC_EN_PATH = ROOT / "output" / "custom_logic.en.md"
 SETTINGS_PATH = ROOT / "output" / "runtime_settings.json"
 DOC_PATH = ROOT / "output" / "md" / "00_词缀数据说明.md"
+
+SUPPORTED_LANGS = ("zh", "en")
+
+
+def normalize_lang(lang: str | None) -> str:
+    """将语言标识归一化为 'zh' 或 'en'（同时兼容前端 'cn' / 'us'）。"""
+    s = (lang or "").strip().lower()
+    if s.startswith("en") or s == "us":
+        return "en"
+    return "zh"
+
+
+def get_data_paths(lang: str = "zh") -> dict[str, Path]:
+    """按语言返回各离线数据文件路径（图片与图标目录中英共用，仅文本数据按语言隔离）。"""
+    lg = normalize_lang(lang)
+    base = (ROOT / "output" / "en") if lg == "en" else (ROOT / "output")
+    return {
+        "mods": base / "poe2_mods.jsonl",
+        "uniques": base / "uniques" / "poe2_uniques.jsonl",
+        "unique_tags": ROOT / "output" / "uniques" / "unique_tags.json",
+        "skills": base / "skills" / "poe2_skills.jsonl",
+        "keywords": base / "keywords" / "poe2_keywords.jsonl",
+        "passive_graph": base / "passive_tree" / "poe2_passive_graph.json",
+        "ascendancies": base / "ascendancies" / "poe2_ascendancies.jsonl",
+        "emotions": base / "liquid_emotions" / "poe2_emotions.jsonl",
+        "anoints": base / "liquid_emotions" / "poe2_anoints.jsonl",
+        "bases": base / "bases" / "poe2_bases.jsonl",
+        "vaal_enchants": base / "bases" / "poe2_vaal_enchants.jsonl",
+        "crafting": base / "crafting" / "poe2_crafting.jsonl",
+        "custom_logic": CUSTOM_LOGIC_EN_PATH if lg == "en" else CUSTOM_LOGIC_PATH,
+    }
 
 # 确定性黑话 / 外号 / 简繁同义词归一化（仅精确整词匹配的短词，避免误伤长词）
 SLANG_EXACT_MAP: dict[str, str] = {
@@ -106,29 +138,33 @@ _SLANG_SUBSTR_RE = re.compile(
 )
 
 
-def normalize_query_text(text: str) -> str:
-    """将单个检索词或短语中的玩家黑话、外号及简繁异体归一化为库内标准词。"""
+def normalize_query_text(text: str, lang: str = "zh") -> str:
+    """将单个检索词或短语中的玩家黑话、外号及简繁异体归一化为库内标准词（仅中文模式启用）。"""
     s = (text or "").strip()
     if not s:
         return ""
+    if normalize_lang(lang) != "zh":
+        return s
     exact = SLANG_EXACT_MAP.get(s.lower())
     if exact:
         return exact
     return _SLANG_SUBSTR_RE.sub(lambda m: _SLANG_SUBSTR_LOWER[m.group(0).lower()], s)
 
 
-def normalize_keywords(keywords: list[str] | None) -> list[str]:
-    """对关键词列表逐项执行黑话/外号归一化。"""
+def normalize_keywords(keywords: list[str] | None, lang: str = "zh") -> list[str]:
+    """对关键词列表逐项执行黑话/外号归一化（仅中文模式启用）。"""
     out: list[str] = []
     for kw in keywords or []:
-        norm = normalize_query_text(kw)
+        norm = normalize_query_text(kw, lang=lang)
         if norm:
             out.append(norm)
     return out
 
 
-def format_slang_prompt_block() -> str:
-    """生成注入 System Prompt 的黑话/外号权威映射表，防止模型凭 PoE1 记忆自行猜测。"""
+def format_slang_prompt_block(lang: str = "zh") -> str:
+    """生成注入 System Prompt 的黑话/外号权威映射表（仅中文模式注入）。"""
+    if normalize_lang(lang) != "zh":
+        return ""
     pairs = [f"{k}→{v}" for k, v in SLANG_EXACT_MAP.items()]
     pairs.extend(f"{k}→{v}" for k, v in SLANG_SUBSTR_MAP.items())
     return (
@@ -138,6 +174,8 @@ def format_slang_prompt_block() -> str:
     )
 
 DEFAULT_RUNTIME_SETTINGS = {
+    # —— 界面与数据语言（'zh' / 'en'）——
+    "lang": "zh",
     # —— 模型 / 请求层（设置中心 → 模型与 API）——
     # context_window：模型真实能吃下的 token 数，用来裁剪历史与工具结果（不是 API 参数，只是本地预算）
     "context_window": 64000,
@@ -208,6 +246,7 @@ def load_runtime_settings() -> dict:
                         cfg[k] = v
         except Exception:
             pass
+    cfg["lang"] = normalize_lang(cfg.get("lang"))
     return cfg
 
 
@@ -256,6 +295,9 @@ def save_runtime_settings(updates: dict) -> dict:
                 cfg[k] = max(0.0, min(2.0, round(float(v), 2)))
             except (TypeError, ValueError):
                 pass
+        elif isinstance(default_val, str):
+            if k == "lang":
+                cfg[k] = normalize_lang(str(v))
     SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     return cfg
@@ -433,19 +475,27 @@ def load_dotenv(path: Path):
 # 2. 词缀数据库（内存加载，1.8 万条约 0.1 秒）
 # ---------------------------------------------------------------------------
 class ModDatabase:
-    def __init__(self, jsonl_path: Path, uniques_path: Path | None = None):
-        if not jsonl_path.exists():
-            raise FileNotFoundError(f"未找到词缀数据：{jsonl_path}")
+    def __init__(
+        self,
+        jsonl_path: Path | None = None,
+        uniques_path: Path | None = None,
+        lang: str = "zh",
+    ):
+        self.lang = normalize_lang(lang)
+        paths = get_data_paths(self.lang)
+        mods_path = jsonl_path if jsonl_path is not None else paths["mods"]
+        if not mods_path.exists():
+            raise FileNotFoundError(f"未找到词缀数据：{mods_path}")
         self.mods = [
             json.loads(line)
-            for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+            for line in mods_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         self.categories = sorted({m["category"] for m in self.mods})
         self.groups = sorted({m["category_group"] for m in self.mods})
         self.sources = sorted({m["source"] for m in self.mods})
 
-        u_path = uniques_path or UNIQUES_PATH
+        u_path = uniques_path if uniques_path is not None else paths["uniques"]
         if u_path.exists():
             self.uniques = [
                 json.loads(line)
@@ -456,14 +506,14 @@ class ModDatabase:
             self.uniques = []
         self.unique_classes = sorted({u["item_class"] for u in self.uniques if u.get("item_class")})
         self.unique_tabs = sorted({u["tab"] for u in self.uniques if u.get("tab")})
-        self.unique_tags_path = UNIQUE_TAGS_PATH
+        self.unique_tags_path = paths["unique_tags"]
         self.unique_tags: dict[str, list[str]] = self._load_unique_tags()
 
-        self.skills = self._load_jsonl(SKILLS_PATH)
+        self.skills = self._load_jsonl(paths["skills"])
         self.skills_by_slug = {s["slug"]: s for s in self.skills if s.get("slug")}
         # 标签条词表与每颗宝石的标签集合：启动时算一次，之后每次筛选都只是集合比对
         self.skill_tag_sets, self.skill_facets = self._build_skill_tag_index()
-        self.keywords = self._load_jsonl(KEYWORDS_PATH)
+        self.keywords = self._load_jsonl(paths["keywords"])
         self.keywords_by_alias: dict[str, dict] = {}
         for kw in self.keywords:
             for a in kw.get("aliases") or [kw.get("name", "")]:
@@ -471,8 +521,9 @@ class ModDatabase:
                     self.keywords_by_alias[a] = kw
 
         # 天赋树图结构
-        if PASSIVE_GRAPH_PATH.exists():
-            pg = json.loads(PASSIVE_GRAPH_PATH.read_text(encoding="utf-8"))
+        pg_path = paths["passive_graph"]
+        if pg_path.exists():
+            pg = json.loads(pg_path.read_text(encoding="utf-8"))
             self.passive_nodes: dict[str, dict] = pg.get("nodes", {})
             self.passive_class_starts: dict[str, str] = pg.get("class_starts", {})
             self.passive_valid_list: list[dict] = [
@@ -497,18 +548,18 @@ class ModDatabase:
             self.passive_constants = {}
             self.passive_group_centers = {}
 
-        self.ascendancies = self._load_jsonl(ASCENDANCIES_PATH)
-        self.emotions = self._load_jsonl(EMOTIONS_PATH)
-        self.anoints = self._load_jsonl(ANOINTS_PATH)
+        self.ascendancies = self._load_jsonl(paths["ascendancies"])
+        self.emotions = self._load_jsonl(paths["emotions"])
+        self.anoints = self._load_jsonl(paths["anoints"])
         self.anoints_by_name = {a["name"]: a for a in self.anoints if a.get("name")}
-        self.bases = self._load_jsonl(BASES_PATH)
+        self.bases = self._load_jsonl(paths["bases"])
         for b in self.bases:
             b["_metrics"] = self._parse_base_metrics(b)
         self.base_groups = list(dict.fromkeys(b["group"] for b in self.bases if b.get("group")))
         self.base_categories = list(dict.fromkeys(b["category"] for b in self.bases if b.get("category")))
-        self.vaal_enchants = self._load_jsonl(VAAL_ENCHANTS_PATH)
+        self.vaal_enchants = self._load_jsonl(paths["vaal_enchants"])
         self.vaal_categories = list(dict.fromkeys(v["category"] for v in self.vaal_enchants if v.get("category")))
-        self.crafting = self._load_jsonl(CRAFTING_PATH)
+        self.crafting = self._load_jsonl(paths["crafting"])
         self.crafting_categories = list(dict.fromkeys(c["category"] for c in self.crafting if c.get("category")))
 
     @staticmethod
@@ -590,15 +641,15 @@ class ModDatabase:
                 return 0.0
             return sum(nums) / len(nums) if "-" in str(val) or "—" in str(val) else nums[0]
 
-        phys = _num(stats.get("物理伤害", ""))
-        aps = _num(stats.get("每秒攻击次数", ""))
-        crit = _num(stats.get("暴击率", ""))
-        armour = _num(stats.get("护甲", ""))
-        evasion = _num(stats.get("闪避值", ""))
-        es = _num(stats.get("能量护盾", ""))
-        ward = _num(stats.get("符文结界", ""))
-        block = _num(stats.get("格挡几率", ""))
-        spirit = _num(stats.get("精魂", ""))
+        phys = _num(stats.get("物理伤害") or stats.get("Physical Damage") or "")
+        aps = _num(stats.get("每秒攻击次数") or stats.get("Attacks per Second") or "")
+        crit = _num(stats.get("暴击率") or stats.get("Critical Hit Chance") or "")
+        armour = _num(stats.get("护甲") or stats.get("Armour") or "")
+        evasion = _num(stats.get("闪避值") or stats.get("Evasion Rating") or stats.get("Evasion") or "")
+        es = _num(stats.get("能量护盾") or stats.get("Energy Shield") or "")
+        ward = _num(stats.get("符文结界") or stats.get("Ward") or "")
+        block = _num(stats.get("格挡几率") or stats.get("Chance to Block") or "")
+        spirit = _num(stats.get("精魂") or stats.get("Spirit") or "")
         phys_dps = round(phys * aps, 1) if phys and aps else 0.0
         return {
             "phys_dps": phys_dps,
@@ -624,7 +675,7 @@ class ModDatabase:
         limit: int = 35,
     ) -> dict:
         """检索 1,827 件 PoE2 装备底材，支持按大类/部位/等级/固有词缀筛选，并按物理 DPS/护甲/闪避/护盾/暴击/攻速/需求等级排序。"""
-        kws = [k.lower() for k in normalize_keywords(keywords)]
+        kws = [k.lower() for k in normalize_keywords(keywords, lang=self.lang)]
         g_filter = (group or "").strip()
         c_filter = (category or "").strip()
         matched = []
@@ -685,7 +736,7 @@ class ModDatabase:
         limit: int = 60,
     ) -> dict:
         """检索全量 337 条瓦尔宝珠被腐化附魔（31 个装备与珠宝部位，普通/魔法/稀有/暗金通用）。"""
-        kws = [k.lower() for k in normalize_keywords(keywords)]
+        kws = [k.lower() for k in normalize_keywords(keywords, lang=self.lang)]
         c_filter = (category or "").strip()
         g_filter = (group or "").strip()
         matched = []
@@ -725,7 +776,7 @@ class ModDatabase:
         limit: int = 40,
     ) -> dict:
         """检索 PoE2 常规工艺物品（蜕变/点金/富豪/增幅/崇高/剥离/混沌/亵渎骨头及 27 种做装预兆）。"""
-        kws = [k.lower() for k in normalize_keywords(keywords)]
+        kws = [k.lower() for k in normalize_keywords(keywords, lang=self.lang)]
         c_filter = (category or "").strip()
         matched = []
         for c in self.crafting:
@@ -760,7 +811,7 @@ class ModDatabase:
         limit: int = 30,
     ) -> dict:
         """检索液化情感涂油配方（957 条核心天赋，含 18 条涂油专属天赋），支持按天赋名/效果或按情感材料反查。"""
-        kws = [k.lower() for k in normalize_keywords(keywords)]
+        kws = [k.lower() for k in normalize_keywords(keywords, lang=self.lang)]
         emos = [e.lower() for e in (emotions or []) if e]
         matched = []
         for a in self.anoints:
@@ -838,7 +889,7 @@ class ModDatabase:
         limit: int = 30,
     ) -> dict:
         """检索天赋树节点（基石/核心/小天赋/升华/珠宝插槽），重要大点优先排前。"""
-        kws = [k.lower() for k in normalize_keywords(keywords)]
+        kws = [k.lower() for k in normalize_keywords(keywords, lang=self.lang)]
         type_rank = {"基石天赋": 5, "核心天赋": 4, "升华天赋": 3, "珠宝插槽": 2, "专精": 1, "小天赋": 0}
         hits = []
         for n in self.passive_valid_list:
@@ -1095,7 +1146,7 @@ class ModDatabase:
         limit<=0 表示返回全部命中（技能页一次铺完整个库）；
         compact=True 时只回列表卡片需要的字段（等级表/Supported By 交给详情接口）。
         """
-        kws = [k.lower() for k in normalize_keywords(keywords)]
+        kws = [k.lower() for k in normalize_keywords(keywords, lang=self.lang)]
         if isinstance(tags, str):
             tag_list = [t for t in re.split(r"[,，\s]+", tags) if t]
         else:
@@ -1199,12 +1250,16 @@ class ModDatabase:
         """
         lv_str = str(level)
         ranked = []
-        skip_cols = {"等级", "Requires 等级", "力量", "敏捷", "智慧", "魔力"}
+        skip_cols = {
+            "等级", "Requires 等级", "力量", "敏捷", "智慧", "魔力",
+            "Level", "Requires Level", "Str", "Dex", "Int", "Mana", "Cost",
+        }
+        tf_low = (tag_filter or "").strip().lower()
 
         for g in self.skills:
-            if tag_filter:
-                blob = f"{g.get('type_line', '')} {g.get('tags', '')} {g.get('active_types', '')} {g.get('category', '')}"
-                if tag_filter not in blob:
+            if tf_low:
+                blob = f"{g.get('type_line', '')} {g.get('tags', '')} {g.get('active_types', '')} {g.get('category', '')}".lower()
+                if tf_low not in blob:
                     continue
             lv = g.get("level_effect") or {}
             headers = lv.get("headers") or []
@@ -1227,7 +1282,7 @@ class ModDatabase:
                     continue
                 all_cols[h] = val
                 if metric == "mana":
-                    if h == "魔力":
+                    if h in ("魔力", "Mana", "Cost"):
                         nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", val)]
                         if nums:
                             best_score, best_col, best_val = max(nums), h, val
@@ -1240,8 +1295,8 @@ class ModDatabase:
                 elif metric == "spell_damage":
                     if h in skip_cols or "%" in val:
                         continue
-                    # 优先匹配带「伤害」的列（如 '造成 1 - 10 闪电伤害'）
-                    if "伤害" not in h and "Damage" not in h:
+                    # 优先匹配带「伤害」或「Damage」的列
+                    if "伤害" not in h and "damage" not in h.lower():
                         continue
                     nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", val.replace(",", " "))]
                     if nums:
@@ -1274,7 +1329,7 @@ class ModDatabase:
         }
 
     def search_keywords(self, query: str, limit: int = 15) -> dict:
-        q = normalize_query_text(query).lower()
+        q = normalize_query_text(query, lang=self.lang).lower()
         exact, partial = [], []
         for kw in self.keywords:
             aliases = [a.lower() for a in (kw.get("aliases") or [kw.get("name", "")])]
@@ -1307,10 +1362,25 @@ class ModDatabase:
         "施法速度": ["施法速度", "技能速度"],
     }
 
+    SYNONYM_MAP_EN = {
+        "life": ["maximum life", "life"],
+        "hp": ["maximum life", "life"],
+        "mana": ["maximum mana", "mana"],
+        "es": ["energy shield"],
+        "energy shield": ["energy shield"],
+        "crit": ["critical hit chance", "critical damage", "critical"],
+        "damage": ["damage", "thorns", "ignite", "bleed", "poison"],
+        "dps": ["damage", "critical", "attack speed", "cast speed"],
+        "leech": ["life leech", "leech"],
+        "thorns": ["thorns"],
+        "attack speed": ["attack speed", "skill speed"],
+        "cast speed": ["cast speed", "skill speed"],
+    }
+
     def search_mechanism(
         self,
         core_stat: str,
-        goal: str = "伤害",
+        goal: str | None = None,
         scope: str = "all",
         limit_uniques: int | None = None,
         limit_mods: int | None = None,
@@ -1320,19 +1390,34 @@ class ModDatabase:
         limit_uniques = limit_uniques if limit_uniques is not None else rs["limit_mech_uniques"]
         limit_mods = limit_mods if limit_mods is not None else rs["limit_mech_mods"]
         limit_skills = limit_skills if limit_skills is not None else rs["limit_mech_skills"]
-        stat_key = normalize_query_text(core_stat)
-        goal_key = normalize_query_text(goal) if goal else ""
-        stat_terms = self.SYNONYM_MAP.get(stat_key, [stat_key])
-        goal_terms = self.SYNONYM_MAP.get(goal_key, [goal_key]) if goal_key else []
-        mech_patterns = [
-            ("缩放型", ["每"]),
-            ("转化/附加型", ["相当于", "等同", "转化为", "附加", "造成"]),
-            ("消耗/献祭型", ["消耗", "献祭"]),
-        ]
-        noise_phrases = (
-            "生命偷取", "魔力偷取", "每秒再生", "每秒回复",
-            "每击败", "每击中一名敌人获得", "吸纳为生命", "每秒失去",
-        )
+        if goal is None:
+            goal = "damage" if self.lang == "en" else "伤害"
+        stat_key = normalize_query_text(core_stat, lang=self.lang)
+        goal_key = normalize_query_text(goal, lang=self.lang) if goal else ""
+        if self.lang == "en":
+            stat_terms = self.SYNONYM_MAP_EN.get(stat_key.lower(), [stat_key.lower()])
+            goal_terms = self.SYNONYM_MAP_EN.get(goal_key.lower(), [goal_key.lower()]) if goal_key else []
+            mech_patterns = [
+                ("Scaling", ["per "]),
+                ("Conversion/Extra", ["as extra", "converted", "added", "gain "]),
+                ("Cost/Sacrifice", ["cost", "sacrifice"]),
+            ]
+            noise_phrases = (
+                "life leech", "mana leech", "regenerated per second", "regenerate ",
+                "life on kill", "life on hit", "recouped as life", "lose ",
+            )
+        else:
+            stat_terms = self.SYNONYM_MAP.get(stat_key, [stat_key])
+            goal_terms = self.SYNONYM_MAP.get(goal_key, [goal_key]) if goal_key else []
+            mech_patterns = [
+                ("缩放型", ["每"]),
+                ("转化/附加型", ["相当于", "等同", "转化为", "附加", "造成"]),
+                ("消耗/献祭型", ["消耗", "献祭"]),
+            ]
+            noise_phrases = (
+                "生命偷取", "魔力偷取", "每秒再生", "每秒回复",
+                "每击败", "每击中一名敌人获得", "吸纳为生命", "每秒失去",
+            )
 
         out = {
             "core_stat": core_stat,
@@ -1355,20 +1440,21 @@ class ModDatabase:
                 matched_lines = []
                 has_goal = False
                 for ln in mod_lines:
-                    if not any(st in ln for st in stat_terms):
+                    ln_cmp = ln.lower() if self.lang == "en" else ln
+                    if not any(st in ln_cmp for st in stat_terms):
                         continue
-                    if any(np in ln for np in noise_phrases):
+                    if any(np in ln_cmp for np in noise_phrases):
                         continue
                     for mtype, mwords in mech_patterns:
-                        if any(mw in ln for mw in mwords):
+                        if any(mw in ln_cmp for mw in mwords):
                             if mtype not in matched_types:
                                 matched_types.append(mtype)
                             if ln not in matched_lines:
                                 matched_lines.append(ln)
-                            if not goal_terms or any(gt in ln for gt in goal_terms):
+                            if not goal_terms or any(gt in ln_cmp for gt in goal_terms):
                                 has_goal = True
                 if matched_lines:
-                    score = (10 if has_goal else 0) + (3 if any(stat_terms[0] in l for l in matched_lines) else 0) + len(matched_lines)
+                    score = (10 if has_goal else 0) + (3 if any(stat_terms[0] in (l.lower() if self.lang == "en" else l) for l in matched_lines) else 0) + len(matched_lines)
                     fmt = self.format_unique_item(u)
                     unique_hits.append((score, {
                         "name": fmt["name"],
@@ -1389,18 +1475,19 @@ class ModDatabase:
             mod_grouped = defaultdict(list)
             for m in self.mods:
                 txt = m["text"]
-                if not any(st in txt for st in stat_terms):
+                txt_cmp = txt.lower() if self.lang == "en" else txt
+                if not any(st in txt_cmp for st in stat_terms):
                     continue
-                if any(np in txt for np in noise_phrases):
+                if any(np in txt_cmp for np in noise_phrases):
                     continue
                 hit_type = None
                 for mtype, mwords in mech_patterns:
-                    if any(mw in txt for mw in mwords):
+                    if any(mw in txt_cmp for mw in mwords):
                         hit_type = mtype
                         break
                 if not hit_type:
                     continue
-                if goal_terms and not any(gt in txt for gt in goal_terms) and hit_type != "消耗/献祭型":
+                if goal_terms and not any(gt in txt_cmp for gt in goal_terms) and hit_type not in ("消耗/献祭型", "Cost/Sacrifice"):
                     continue
                 key = (
                     hit_type,
@@ -1499,7 +1586,7 @@ class ModDatabase:
     ) -> dict:
         """检索传奇（暗金）装备，优先把所有关键词命中在同一条词缀内的装备排在最前面。"""
         matched = []
-        kws_lower = [kw.lower() for kw in normalize_keywords(keywords)]
+        kws_lower = [kw.lower() for kw in normalize_keywords(keywords, lang=self.lang)]
         ex_lower = [kw.lower() for kw in (exclude_keywords or []) if kw]
 
         for u in self.uniques:
@@ -1582,24 +1669,30 @@ class ModDatabase:
         max_ilvl = bound(max_ilvl, "max_ilvl")
         if min_ilvl is not None and max_ilvl is not None and min_ilvl > max_ilvl:
             raise ValueError("min_ilvl 不能大于 max_ilvl")
-        norm_kws = normalize_keywords(keywords)
+        norm_kws = [kw.lower() for kw in normalize_keywords(keywords, lang=self.lang)]
+        excl_kws = [kw.lower() for kw in (exclude_keywords or []) if kw]
+        cat_low = (category or "").strip().lower()
+        src_low = (source or "").strip().lower()
+        at_low = (affix_type or "").strip().lower()
+        tag_low = (tag or "").strip().lower()
         results = []
         for m in self.mods:
             text = m["text"]
-            searchable = f"{text} {m['name']} {' '.join(m['mod_family'])} {' '.join(m['tags'])}"
+            text_low = text.lower()
+            searchable = f"{text} {m['name']} {' '.join(m['mod_family'])} {' '.join(m['tags'])}".lower()
             if norm_kws and not all(kw in searchable for kw in norm_kws):
                 continue
-            if exclude_keywords and any(kw in text for kw in exclude_keywords):
+            if excl_kws and any(kw in text_low for kw in excl_kws):
                 continue
-            if category and category not in m["category"]:
+            if cat_low and cat_low not in m["category"].lower() and cat_low != (m.get("category_slug") or "").lower():
                 continue
-            if category_group and category_group != m["category_group"]:
+            if category_group and category_group.lower() != m["category_group"].lower():
                 continue
-            if source and source not in m["source"]:
+            if src_low and src_low not in m["source"].lower() and src_low != (m.get("source_key") or "").lower():
                 continue
-            if affix_type and affix_type != m["affix_type"]:
+            if at_low and at_low != m["affix_type"].lower():
                 continue
-            if tag and tag not in m["tags"]:
+            if tag_low and not any(tag_low == t.lower() for t in m["tags"]):
                 continue
             if mod_family and not any(mod_family.lower() in f.lower() for f in m["mod_family"]):
                 continue
@@ -1655,39 +1748,65 @@ class ModDatabase:
         self,
         category: str,
         item_level: int,
-        affix_type: str = "前缀",
-        source: str = "基础",
+        affix_type: str | None = None,
+        source: str | None = None,
         target_keywords: list[str] | None = None,
         existing_families: list[str] | None = None,
     ) -> dict:
         """
         计算指定装备、物品等级、词缀池下，目标词缀的精确出现概率。
         自动处理规则：
-        - 渎灵词缀与异界的合并在同一权重池
+        - 渎灵词缀与异界的合并在同一权重池（按 source_key 判定，中英通用）
         - 排除已有词缀族（互斥）
         - 过滤物品等级 > item_level 的词缀
         """
-        if category not in self.categories:
-            fuzzy = [c for c in self.categories if category in c]
+        if affix_type is None:
+            affix_type = "Prefix" if self.lang == "en" else "前缀"
+        elif self.lang == "en":
+            affix_type = {"前缀": "Prefix", "后缀": "Suffix"}.get(affix_type, affix_type)
+        else:
+            affix_type = {"prefix": "前缀", "suffix": "后缀"}.get(affix_type.lower(), affix_type)
+
+        if source is None:
+            source = "Base" if self.lang == "en" else "基础"
+
+        # 大小写无关匹配分类名或 category_slug
+        resolved_cat = None
+        cat_low = category.strip().lower()
+        for c in self.categories:
+            if c.lower() == cat_low:
+                resolved_cat = c
+                break
+        if not resolved_cat:
+            for m in self.mods:
+                if (m.get("category_slug") or "").lower() == cat_low:
+                    resolved_cat = m["category"]
+                    break
+        if not resolved_cat:
+            fuzzy = [c for c in self.categories if cat_low in c.lower()]
             return {
-                "error": f"未找到精确分类 '{category}'",
+                "error": f"Category not found: '{category}'" if self.lang == "en" else f"未找到精确分类 '{category}'",
                 "suggestions": fuzzy[:10],
             }
+        category = resolved_cat
 
-        # 渎灵词缀与异界的合并计算权重
-        if source in ("渎灵词缀", "异界的"):
-            valid_sources = {"渎灵词缀", "异界的"}
-        else:
-            valid_sources = {source}
+        # 渎灵词缀与异界的合并计算权重（同时兼容 source 名称与 source_key）
+        src_low = source.strip().lower()
+        desecrated_pool = src_low in ("渎灵词缀", "异界的", "desecrated", "otherworldly", "breach_otherworldly")
 
         existing = set(existing_families or [])
         pool = []
         for m in self.mods:
             if m["category"] != category:
                 continue
-            if m["source"] not in valid_sources:
-                continue
-            if m["affix_type"] != affix_type:
+            if desecrated_pool:
+                if m.get("source_key") not in ("desecrated", "breach_otherworldly") and m["source"] not in ("渎灵词缀", "异界的"):
+                    continue
+            else:
+                if m["source"].lower() != src_low and (m.get("source_key") or "").lower() != src_low:
+                    if not (src_low in ("base", "normal", "基础") and m.get("source_key") == "normal"):
+                        continue
+            if m["affix_type"].lower() != affix_type.lower():
                 continue
             if isinstance(m["level"], int) and m["level"] > item_level:
                 continue
@@ -1698,30 +1817,34 @@ class ModDatabase:
                 continue
             pool.append(m)
 
+        used_sources = sorted({m["source"] for m in pool}) or [source]
         total_weight = sum(m["weight"] for m in pool)
         if total_weight == 0:
             return {
                 "category": category,
                 "item_level": item_level,
-                "sources_used": sorted(valid_sources),
+                "sources_used": used_sources,
                 "affix_type": affix_type,
                 "total_weight": 0,
                 "pool_size": 0,
-                "message": "该条件下没有可随机生成的词缀（权重总和为 0）",
+                "message": "No rollable modifiers match these conditions (total weight = 0)"
+                if self.lang == "en"
+                else "该条件下没有可随机生成的词缀（权重总和为 0）",
             }
 
         targets = pool
         if target_keywords:
+            tkws = [kw.lower() for kw in normalize_keywords(target_keywords, lang=self.lang)]
             targets = [
                 m for m in pool
-                if all(kw in f"{m['text']} {m['name']} {' '.join(m['mod_family'])}" for kw in target_keywords)
+                if all(kw in f"{m['text']} {m['name']} {' '.join(m['mod_family'])}".lower() for kw in tkws)
             ]
 
         target_weight = sum(m["weight"] for m in targets)
         return {
             "category": category,
             "item_level": item_level,
-            "sources_used": sorted(valid_sources),
+            "sources_used": used_sources,
             "affix_type": affix_type,
             "excluded_families": sorted(existing),
             "pool_mod_count": len(pool),
@@ -2149,12 +2272,47 @@ TOOLS = [
 # ---------------------------------------------------------------------------
 # 4. OpenAI 兼容 API 调用与 Agent 循环
 # ---------------------------------------------------------------------------
+DEFAULT_API_USER_AGENT = "PoE2-Foundry/1.0"
+
+
+def build_api_headers(
+    api_key: str,
+    base_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """构造 OpenAI 兼容接口请求头，默认附带 User-Agent 并合并 EXTRA_HEADERS。"""
+    headers: dict[str, str] = {
+        "User-Agent": DEFAULT_API_USER_AGENT,
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    def _set_ci(k: str, v: str) -> None:
+        for existing in list(headers.keys()):
+            if existing.lower() == k.lower():
+                del headers[existing]
+        headers[k] = v
+
+    if base_headers:
+        for k, v in base_headers.items():
+            _set_ci(str(k), str(v))
+
+    raw_extra = os.environ.get("EXTRA_HEADERS", "").strip()
+    if raw_extra:
+        try:
+            extra = json.loads(raw_extra)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    _set_ci(str(k), str(v))
+        except Exception:
+            pass
+    return headers
+
+
 def call_chat_api(
     base_url: str,
     api_key: str,
     model: str,
     messages: list,
-    tools: list,
+    tools: list | None = None,
     tool_choice: str = "auto",
     max_tokens: int | None = None,
     temperature: float | None = None,
@@ -2169,22 +2327,32 @@ def call_chat_api(
         max_tokens = rs["max_output_tokens"] or None
     if timeout is None:
         timeout = rs["request_timeout_sec"]
+    from chatgpt_oauth import SIWC_SENTINEL, call_responses_api
+
+    if api_key == SIWC_SENTINEL:
+        return call_responses_api(
+            model=model,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            max_tokens=max_tokens,
+            temperature=temp,
+            timeout=timeout,
+        )
     payload = {
         "model": model,
         "messages": messages,
-        "tools": tools,
-        "tool_choice": tool_choice,
         "temperature": temp,
     }
+    if tools is not None:
+        payload["tools"] = tools
+        payload["tool_choice"] = tool_choice
     if max_tokens:
         payload["max_tokens"] = max_tokens
     req = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
+        headers=build_api_headers(api_key, {"Content-Type": "application/json"}),
         method="POST",
     )
     try:
@@ -2208,7 +2376,81 @@ def call_chat_api(
         raise
 
 
-def build_system_prompt(concise: bool = True) -> str:
+def get_tools(lang: str = "zh") -> list[dict]:
+    """返回指定语言的 OpenAI Function Calling 工具定义列表。"""
+    if normalize_lang(lang) != "en":
+        return TOOLS
+    en_desc = {
+        "list_metadata": "List all available PoE2 equipment groups, categories, modifier sources, unique tabs/classes, and dataset counts.",
+        "search_mods": "Search PoE2 item modifiers by keywords, category, category_group, source, affix_type ('Prefix'/'Suffix'/etc.), tag, mod_family, max_ilvl, or min_number.",
+        "calc_mod_probability": "Calculate exact roll probability for target modifiers on a given PoE2 item category, item_level, affix_type ('Prefix'/'Suffix'), and source ('Base'/'Desecrated'/etc.), handling mutually exclusive mod families and Desecrated+Otherworldly shared pools.",
+        "search_uniques": "Search PoE2 Unique items by keywords, tab ('Weapon Uniques'/'Armour Uniques'/'Other Uniques'), item_class, or custom_tag.",
+        "search_skills": "Search PoE2 Skill Gems, Support Gems, Spirit/Buff Gems, and Item Skills by keywords, category, gem_color, or tag.",
+        "get_skill_detail": "Get full detail for a single PoE2 skill/support gem by slug, including 1-40 Level Effect table, Recommended Supports, and Supported By / Supported Gems lists.",
+        "rank_skills_by_level": "Scan all PoE2 skill gems at a specific level (e.g., 20 or 40) and rank by attack_multiplier, spell_damage, or mana cost.",
+        "search_mechanism": "Deterministic multi-pattern mechanic search across Uniques, Modifiers, and Skills for stat stacking, conversion, gain-as-extra, or cost/sacrifice mechanics.",
+        "search_anoints": "Search PoE2 Liquid Emotion Anoint recipes for Notable passives by keywords, emotion name, or anoint_only flag.",
+        "get_ascendancy": "Get PoE2 Ascendancy class details and all Ascendancy passive nodes by class/ascendancy name or keyword.",
+        "search_passives": "Search PoE2 Passive Skill Tree nodes (Keystones, Notables, Smalls, Ascendancy nodes) by keywords, node_type, or ascendancy.",
+        "shortest_passive_path": "Compute shortest BFS path and passive point cost from a class start (e.g. 'Ranger', 'Deadeye', 'Witch') to target passive node names or IDs.",
+        "search_bases": "Search PoE2 base item types with sorting by req_level, phys_dps, armour, evasion, es, ward, crit, aps, block, or spirit.",
+        "search_vaal_enchants": "Search PoE2 Vaal Orb Corrupted Enchantment pools for any equipment or jewel category.",
+        "search_crafting": "Search PoE2 Crafting currencies, Omens, and Desecration bones by keywords or category.",
+        "search_keywords": "Look up official PoE2 game mechanic keyword definitions (e.g., Withered, Exposure, Presence, Surrounded, Blind, Energy Shield).",
+    }
+    en_tools = []
+    for item in TOOLS:
+        cp = json.loads(json.dumps(item))
+        fn = cp["function"]
+        name = fn["name"]
+        if name in en_desc:
+            fn["description"] = en_desc[name]
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        if name == "search_uniques" and "tab" in props:
+            props["tab"]["enum"] = ["Weapon Uniques", "Armour Uniques", "Other Uniques"]
+            props["tab"]["description"] = "Unique category tab"
+        if name == "search_skills" and "category" in props:
+            props["category"]["enum"] = ["Skill Gem", "Support Gem", "Spirit/Buff Gem", "Item Skill"]
+            props["category"]["description"] = "Gem category"
+        en_tools.append(cp)
+    return en_tools
+
+
+def build_system_prompt(concise: bool = True, lang: str = "zh") -> str:
+    lg = normalize_lang(lang)
+    if lg == "en":
+        custom_logic = (
+            CUSTOM_LOGIC_EN_PATH.read_text(encoding="utf-8").strip()
+            if CUSTOM_LOGIC_EN_PATH.exists()
+            else ""
+        )
+        logic_block = (
+            "\n\n## Custom Build & Crafting Reasoning Guide (Follow strictly)\n"
+            f"{custom_logic}\n"
+            if custom_logic
+            else ""
+        )
+        style_rule = (
+            "5. **Concise Mode (Default)**: Lead with conclusions and a compact list (exact item/skill name + 1 short line of key numbers/mechanics). "
+            "The right-hand Atlas automatically renders full item cards, 1-40 gem tables, and the passive tree — **never copy entire item cards or write filler transitions**.\n"
+            if concise
+            else "5. **Detailed Mode**: Provide a thorough breakdown, key numeric comparisons, and practical gearing/crafting advice.\n"
+        )
+        return (
+            "You are a Path of Exile 2 (PoE2) build, crafting, modifiers, skills, and uniques specialist.\n"
+            "[CORE RULES] Answer strictly based on verified results from the local PoE2 database tools:\n"
+            "- Never fabricate modifier values, slots, item levels, weights, probabilities, or unique effects from memory;\n"
+            "- **NEVER mention, compare, or reference Path of Exile 1 (PoE1)** — PoE2 is a completely separate game;\n"
+            "- If the local database has no matching record, state plainly that no matching record was found in the local PoE2 database.\n"
+            "Guidelines:\n"
+            "1. **Stay strictly within user scope**: if the user asks only about skills, query and answer only skills/supports (`scope='skills'`); if only about gear, query and answer only gear/uniques (`scope='equipment'`).\n"
+            "2. For stat stacking / conversion / gain-as-extra mechanic questions, prioritize `search_mechanism` first.\n"
+            "3. Use `search_mods` for rare/magic modifiers, `calc_mod_probability` for roll odds, `search_uniques` for Uniques, `search_bases` for base types, `search_vaal_enchants` for Vaal Orb Corrupted Enchantments, `search_skills`/`get_skill_detail`/`rank_skills_by_level` for gems, `search_keywords` for mechanic definitions, and `search_passives`/`shortest_passive_path`/`get_ascendancy`/`search_anoints` for tree/ascendancies/anoints.\n"
+            "4. **Never output Markdown image syntax (`![...](...)`)** — the right panel auto-links exact PoE2 item and skill names to interactive cards.\n"
+            f"{style_rule}"
+            f"{logic_block}\n"
+        )
+
     doc = DOC_PATH.read_text(encoding="utf-8") if DOC_PATH.exists() else ""
     custom_logic = CUSTOM_LOGIC_PATH.read_text(encoding="utf-8").strip() if CUSTOM_LOGIC_PATH.exists() else ""
     logic_block = (
@@ -2235,7 +2477,7 @@ def build_system_prompt(concise: bool = True) -> str:
         "3. 查常规词缀用 search_mods，算概率用 calc_mod_probability，查特定暗金用 search_uniques，查装备底材/面板/基底词缀用 search_bases，查瓦尔宝珠腐化附魔（普通/魔法/稀有/暗金通用）用 search_vaal_enchants，查技能用 search_skills / get_skill_detail，全量等级排行用 rank_skills_by_level，查机制定义用 search_keywords，查天赋/升华/涂油用 search_passives / shortest_passive_path / get_ascendancy / search_anoints。\n"
         "4. **禁止在回复中输出任何 Markdown 图片语法（`![...](...)`）**——右侧图鉴面板会自动联动展示高清装备/技能卡片和图标，正文只需写准确的中文装备名/技能名即可（前端会自动把名称渲染成可点击跳转链接）。\n"
         f"{style_rule}"
-        f"{format_slang_prompt_block()}"
+        f"{format_slang_prompt_block(lg)}"
         f"{logic_block}\n"
         "以下是普通/稀有装备词缀数据库的完整规则说明：\n"
         "---\n"
@@ -2442,7 +2684,8 @@ def run_agent_turn(
         max_steps = rs["single_max_steps"]
     import p2f_model_context as model_context
     context_window = model_context.window(rs, base_url, model, api_key)
-    turn_budget = model_context.budget(context_window, rs["max_output_tokens"], TOOLS)
+    active_tools = get_tools(getattr(db, "lang", "zh"))
+    turn_budget = model_context.budget(context_window, rs["max_output_tokens"], active_tools)
     for _ in range(max_steps):
         # 真实窗口只有 context_window 时，历史必须每步重新裁一次：工具结果一步就能涨几万 token
         system_text = messages[0].get("content", "") if messages else ""
@@ -2451,7 +2694,7 @@ def run_agent_turn(
             reserve_tokens=rs["max_output_tokens"],
         )
         trimmed = shrink_messages_to_budget(trimmed, turn_budget)
-        data = model_context.request(call_chat_api, base_url, api_key, model, trimmed, TOOLS,
+        data = model_context.request(call_chat_api, base_url, api_key, model, trimmed, active_tools,
                                      "auto", context_window, rs["max_output_tokens"])
         msg = data["choices"][0]["message"]
         messages.append(msg)

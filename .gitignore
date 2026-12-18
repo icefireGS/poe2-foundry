@@ -17,6 +17,11 @@ last_chat_audit.json
 chat_audit_log.jsonl
 last_build_weight_profile.json
 output/runtime_settings.json
+.env.local
+.env.*.local
+output/chatgpt_oauth.json
+
+# Python
 __pycache__/
 *.pyc
 .DS_Store

@@ -409,8 +409,6 @@
 
   /* Passive Tree Planner */
   .tree-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 12px 16px; gap: 8px; }
-  .tree-mt-notice { display: flex; align-items: center; gap: 8px; padding: 7px 11px; background: rgba(194, 155, 97, 0.1); border: 1px solid var(--gold-border); border-radius: var(--radius-lg); font-size: 12px; line-height: 1.45; color: var(--gold-strong); flex-shrink: 0; }
-  .tree-mt-notice svg { width: 15px; height: 15px; flex-shrink: 0; stroke: currentColor; fill: none; stroke-width: 1.5; }
   .tree-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 8px 10px; }
   .tree-toolbar select { width: 132px; padding: 6px 9px; font-size: 12.5px; }
   .tree-toolbar input { flex: 1; min-width: 140px; padding: 6px 10px; font-size: 12.5px; }
@@ -520,6 +518,19 @@
   .expert-card summary { cursor: pointer; color: var(--gem-teal); font-weight: 600; font-size: 12px; }
   .expert-report { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-subtle); font-size: 12px; color: var(--text); white-space: pre-wrap; max-height: 220px; overflow-y: auto; line-height: 1.55; }
   .mode-sel { width: auto !important; padding: 5px 10px !important; font-size: 12px !important; font-weight: 500; background: var(--panel-2) !important; color: var(--text) !important; border-color: var(--border) !important; cursor: pointer; }
+  .lang-switch {
+    display: inline-flex; align-items: center; height: 30px; padding: 2px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    gap: 2px; flex-shrink: 0;
+  }
+  .lang-btn {
+    height: 24px; padding: 0 8px; border: none; border-radius: 6px;
+    background: transparent; color: var(--muted); font-size: 11.5px;
+    font-family: var(--font-mono); font-weight: 600; letter-spacing: 0.02em;
+    cursor: pointer; transition: background 0.14s, color 0.14s;
+  }
+  .lang-btn:hover { color: var(--text); }
+  .lang-btn.active { background: var(--gold); color: var(--bg); }
 
   /* Live Timer & Compact Progress Card */
   .progress-card { width: 100%; background: var(--panel); border: 1px solid var(--gold-border); border-radius: var(--radius-lg); padding: 12px 15px; display: flex; flex-direction: column; gap: 8px; }
@@ -654,7 +665,7 @@
     <div class="conv-new-wrap">
       <button class="btn btn-gold-outline" style="width:100%;padding:8px 12px;font-weight:600" onclick="createNewConversation()">
         <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        新建对话
+        <span id="new-conv-btn-text">新建对话</span>
       </button>
     </div>
     <div class="conv-list" id="conv-list"></div>
@@ -664,7 +675,7 @@
       </button>
       <button class="btn" style="width:100%" onclick="openSettings(true)">
         <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        设置中心
+        <span id="settings-btn-text">设置中心</span>
       </button>
       <div id="model-badge"></div>
     </div>
@@ -680,12 +691,16 @@
         <span id="active-conv-title" style="font-weight:600;color:var(--text);letter-spacing:-0.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer" title="点击重命名当前对话" onclick="renameConversation(activeConvId)">新对话</span>
       </div>
       <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+        <div class="lang-switch" role="group" aria-label="Language" title="Switch language / 切换语言">
+          <button type="button" class="lang-btn active" id="lang-btn-cn" onclick="switchGlobalLang('cn')">中</button>
+          <button type="button" class="lang-btn" id="lang-btn-us" onclick="switchGlobalLang('us')">EN</button>
+        </div>
         <select id="agent-mode" class="mode-sel" title="切换协作模式" onchange="localStorage.setItem('poe2_agent_mode', this.value)">
           <option value="single">经典单 Agent</option>
           <option value="multi">多专家深度构筑</option>
         </select>
         <button class="btn btn-gold-outline" id="concise-btn" onclick="toggleConcise()" title="切换简洁/详细回答风格">简洁</button>
-        <button class="btn" onclick="clearCurrentChat()" title="清空当前对话内容">清空</button>
+        <button class="btn" id="clear-chat-btn" onclick="clearCurrentChat()" title="清空当前对话内容">清空</button>
         <button class="btn btn-gold-outline mobile-switch" onclick="switchMobilePane('atlas')">图鉴</button>
       </div>
     </header>
@@ -797,27 +812,27 @@
       <div class="search-wrap" id="uniques-list-mode">
         <div class="filters" style="grid-template-columns: 1.6fr 1fr 1fr 1fr auto">
           <div>
-            <label>关键词（装备名/底子/词缀）</label>
+            <label id="u-kw-label">关键词（装备名/底子/词缀）</label>
             <input id="u-kw" placeholder="如：献祭之心 或 每 生命上限" />
           </div>
           <div>
-            <label>大类</label>
+            <label id="u-tab-label">大类</label>
             <select id="u-tab"><option value="">全部</option></select>
           </div>
           <div>
-            <label>子分类</label>
+            <label id="u-cls-label">子分类</label>
             <select id="u-cls"><option value="">全部</option></select>
           </div>
           <div>
-            <label>自定义标签</label>
+            <label id="u-tag-label">自定义标签</label>
             <select id="u-tag"><option value="">全部</option></select>
           </div>
-          <button class="btn btn-primary" style="height:33px" onclick="runUniqueSearch()">搜索</button>
+          <button class="btn btn-primary" id="u-search-btn" style="height:33px" onclick="runUniqueSearch()">搜索</button>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)">
           <span id="u-meta">加载中…</span>
           <label style="display:flex;align-items:center;gap:5px;margin:0;cursor:pointer">
-            <input id="u-cult" type="checkbox" style="width:auto" onchange="runUniqueSearch()" /> 仅 Cultivated
+            <input id="u-cult" type="checkbox" style="width:auto" onchange="runUniqueSearch()" /> <span id="u-cult-label">仅 Cultivated</span>
           </label>
         </div>
         <div class="results-wrap">
@@ -833,8 +848,8 @@
       <!-- 单件暗金详情模式（PoE2 游戏内卡片 + 悬浮窗 + 打标签） -->
       <div class="detail-wrap" id="uniques-detail-mode" style="display:none">
         <div class="detail-topbar">
-          <button class="btn" onclick="showUniqueList()">← 返回暗金列表</button>
-          <span style="font-size:12px;color:var(--muted)">鼠标悬停在带下划线的技能/机制词上可查看详情</span>
+          <button class="btn" onclick="showUniqueList()" data-i18n="backUniquesBtn">← 返回暗金列表</button>
+          <span style="font-size:12px;color:var(--muted)" data-i18n="uniqueHoverHint">鼠标悬停在带下划线的技能/机制词上可查看详情</span>
         </div>
         <div id="unique-detail-container" style="width:100%;display:flex;flex-direction:column;align-items:center;gap:12px"></div>
       </div>
@@ -845,46 +860,46 @@
       <div class="search-wrap">
         <div class="filters" style="grid-template-columns: 1.6fr 1fr 1fr 0.8fr 0.7fr auto">
           <div>
-            <label>关键词（空格分隔）</label>
-            <input id="s-kw" placeholder="如：暴击率 提高" />
+            <label data-i18n="modsKwLabel">关键词（空格分隔）</label>
+            <input id="s-kw" data-i18n-ph="modsKwPh" placeholder="如：暴击率 提高" />
           </div>
           <div>
-            <label>部位</label>
+            <label data-i18n="modsCatLabel">部位</label>
             <select id="s-cat"><option value="">全部</option></select>
           </div>
           <div>
-            <label>来源</label>
+            <label data-i18n="modsSrcLabel">来源</label>
             <select id="s-src"><option value="">全部</option></select>
           </div>
           <div>
-            <label>前后缀</label>
+            <label data-i18n="modsTypeLabel">前后缀</label>
             <select id="s-type">
               <option value="">全部</option>
-              <option value="前缀">前缀</option>
-              <option value="后缀">后缀</option>
-              <option value="被腐化">被腐化</option>
-              <option value="增幅器">增幅器</option>
-              <option value="绑定词缀">绑定词缀</option>
+              <option value="前缀" data-i18n="affixPrefix">前缀</option>
+              <option value="后缀" data-i18n="affixSuffix">后缀</option>
+              <option value="被腐化" data-i18n="affixCorrupted">被腐化</option>
+              <option value="增幅器" data-i18n="affixAugment">增幅器</option>
+              <option value="绑定词缀" data-i18n="affixBonded">绑定词缀</option>
             </select>
           </div>
           <div>
-            <label>数值 ≥</label>
+            <label data-i18n="modsMinLabel">数值 ≥</label>
             <input id="s-min" type="number" step="any" placeholder="30" />
           </div>
-          <button class="btn btn-primary" style="height:33px" onclick="runModSearch()">查询</button>
+          <button class="btn btn-primary" style="height:33px" onclick="runModSearch()" data-i18n="queryBtn">查询</button>
         </div>
-        <div style="font-size:12px;color:var(--muted)" id="s-meta">输入关键词筛选词缀。</div>
+        <div style="font-size:12px;color:var(--muted)" id="s-meta" data-i18n="modsMetaInit">输入关键词筛选词缀。</div>
         <div class="results-wrap">
           <table class="results-table">
             <thead>
               <tr>
-                <th style="width:90px">来源</th>
-                <th style="width:55px">类型</th>
-                <th style="width:90px">词缀名</th>
-                <th style="width:45px">物等</th>
-                <th>词条效果</th>
-                <th style="width:50px">权重</th>
-                <th style="width:170px">可出装备</th>
+                <th style="width:90px" data-i18n="thSource">来源</th>
+                <th style="width:55px" data-i18n="thType">类型</th>
+                <th style="width:90px" data-i18n="thModName">词缀名</th>
+                <th style="width:45px" data-i18n="thIlvl">物等</th>
+                <th data-i18n="thEffect">词条效果</th>
+                <th style="width:50px" data-i18n="thWeight">权重</th>
+                <th style="width:170px" data-i18n="thItems">可出装备</th>
               </tr>
             </thead>
             <tbody id="s-tbody"></tbody>
@@ -898,51 +913,51 @@
       <div class="search-wrap">
         <div class="filters" style="grid-template-columns: 1.5fr 0.9fr 1fr 1.1fr auto">
           <div>
-            <label>关键词（底材名 / 基底词缀 / 自带技能）</label>
-            <input id="b-kw" placeholder="如：投射物、裂隙戒指、混沌箭、符文结界…" onkeydown="if(event.key==='Enter')runBaseSearch()" />
+            <label data-i18n="basesKwLabel">关键词（底材名 / 基底词缀 / 自带技能）</label>
+            <input id="b-kw" data-i18n-ph="basesKwPh" placeholder="如：投射物、裂隙戒指、混沌箭、符文结界…" onkeydown="if(event.key==='Enter')runBaseSearch()" />
           </div>
           <div>
-            <label>大类</label>
+            <label data-i18n="uTabLabel">大类</label>
             <select id="b-group" onchange="runBaseSearch()"><option value="">全部</option></select>
           </div>
           <div>
-            <label>具体部位</label>
+            <label data-i18n="basesCatLabel">具体部位</label>
             <select id="b-cat" onchange="runBaseSearch()"><option value="">全部</option></select>
           </div>
           <div>
-            <label>排序方式</label>
+            <label data-i18n="basesSortLabel">排序方式</label>
             <select id="b-sort" onchange="runBaseSearch()">
-              <option value="req_level">需求等级 ↓</option>
-              <option value="req_level_asc">需求等级 ↑</option>
-              <option value="phys_dps">基础物理 DPS ↓</option>
-              <option value="armour">护甲 ↓</option>
-              <option value="evasion">闪避值 ↓</option>
-              <option value="es">能量护盾 ↓</option>
-              <option value="ward">符文结界 ↓</option>
-              <option value="crit">暴击率 ↓</option>
-              <option value="aps">攻速 ↓</option>
-              <option value="block">格挡几率 ↓</option>
-              <option value="spirit">精魂 ↓</option>
+              <option value="req_level" data-i18n="sortReqDesc">需求等级 ↓</option>
+              <option value="req_level_asc" data-i18n="sortReqAsc">需求等级 ↑</option>
+              <option value="phys_dps" data-i18n="sortDps">基础物理 DPS ↓</option>
+              <option value="armour" data-i18n="sortArmour">护甲 ↓</option>
+              <option value="evasion" data-i18n="sortEvasion">闪避值 ↓</option>
+              <option value="es" data-i18n="sortEs">能量护盾 ↓</option>
+              <option value="ward" data-i18n="sortWard">符文结界 ↓</option>
+              <option value="crit" data-i18n="sortCrit">暴击率 ↓</option>
+              <option value="aps" data-i18n="sortAps">攻速 ↓</option>
+              <option value="block" data-i18n="sortBlock">格挡几率 ↓</option>
+              <option value="spirit" data-i18n="sortSpirit">精魂 ↓</option>
             </select>
           </div>
-          <button class="btn btn-primary" style="height:33px" onclick="runBaseSearch()">查询</button>
+          <button class="btn btn-primary" style="height:33px" onclick="runBaseSearch()" data-i18n="queryBtn">查询</button>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);gap:8px;flex-wrap:wrap">
-          <span id="b-meta">共 1,764 件装备底材（33 个分类）。</span>
+          <span id="b-meta"></span>
           <div style="display:flex;align-items:center;gap:10px">
             <label style="display:flex;align-items:center;gap:5px;margin:0;cursor:pointer">
-              <input id="b-imp" type="checkbox" style="width:auto" onchange="runBaseSearch()" /> 仅看带固有词缀 / 自带技能
+              <input id="b-imp" type="checkbox" style="width:auto" onchange="runBaseSearch()" /> <span data-i18n="basesImpOnly">仅看带固有词缀 / 自带技能</span>
             </label>
-            <button class="btn btn-gold-outline" id="vaal-toggle-btn" style="padding:3px 10px;font-size:11.5px" onclick="toggleVaalPanel()">瓦尔腐化附魔池 ▾</button>
+            <button class="btn btn-gold-outline" id="vaal-toggle-btn" style="padding:3px 10px;font-size:11.5px" onclick="toggleVaalPanel()" data-i18n="vaalToggle">瓦尔腐化附魔池 ▾</button>
           </div>
         </div>
         <div id="vaal-panel" style="display:none;background:var(--panel);border:1px solid var(--gold-border);border-radius:var(--radius-lg);overflow:hidden;flex-shrink:0">
           <div onclick="toggleVaalPanel()" style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--panel-2);border-bottom:1px solid var(--border);cursor:pointer;gap:8px;user-select:none" title="点击折叠收起">
             <div style="display:flex;align-items:center;gap:8px;min-width:0">
-              <strong style="color:var(--gold-strong);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="vaal-panel-title">瓦尔宝珠被腐化附魔</strong>
-              <span style="font-size:11px;color:var(--muted);white-space:nowrap">普通/魔法/稀有/暗金共用</span>
+              <strong style="color:var(--gold-strong);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="vaal-panel-title" data-i18n="vaalTitle">瓦尔宝珠被腐化附魔</strong>
+              <span style="font-size:11px;color:var(--muted);white-space:nowrap" data-i18n="vaalSub">普通/魔法/稀有/暗金共用</span>
             </div>
-            <span style="font-size:11.5px;color:var(--gold-strong);white-space:nowrap;flex-shrink:0">收起 ▴</span>
+            <span style="font-size:11.5px;color:var(--gold-strong);white-space:nowrap;flex-shrink:0" data-i18n="collapseBtn">收起 ▴</span>
           </div>
           <div id="vaal-panel-body" style="max-height:165px;overflow-y:auto;padding:8px 12px;display:flex;flex-direction:column;gap:4px;font-size:12px"></div>
         </div>
@@ -950,11 +965,11 @@
           <table class="results-table">
             <thead>
               <tr>
-                <th style="min-width:155px;white-space:nowrap">底材名</th>
-                <th style="width:68px;white-space:nowrap">部位</th>
-                <th style="width:48px;white-space:nowrap">等级</th>
-                <th style="min-width:165px;white-space:nowrap">基础面板属性</th>
-                <th style="white-space:nowrap">固有词缀 / 自带技能</th>
+                <th style="min-width:155px;white-space:nowrap" data-i18n="thBaseName">底材名</th>
+                <th style="width:68px;white-space:nowrap" data-i18n="thSlot">部位</th>
+                <th style="width:48px;white-space:nowrap" data-i18n="thLevel">等级</th>
+                <th style="min-width:165px;white-space:nowrap" data-i18n="thBaseProps">基础面板属性</th>
+                <th style="white-space:nowrap" data-i18n="thImplicit">固有词缀 / 自带技能</th>
               </tr>
             </thead>
             <tbody id="b-tbody"></tbody>
@@ -968,11 +983,11 @@
       <div class="search-wrap">
         <div class="filters" style="grid-template-columns: 1.8fr 1fr auto">
           <div>
-            <label>关键词（工艺名 / 预兆 / 效果）</label>
-            <input id="cr-kw" placeholder="如：崇高、预兆、左旋、同质化、剥离、亵渎…" oninput="renderCrafting()" />
+            <label data-i18n="craftKwLabel">关键词（工艺名 / 预兆 / 效果）</label>
+            <input id="cr-kw" data-i18n-ph="craftKwPh" placeholder="如：崇高、预兆、左旋、同质化、剥离、亵渎…" oninput="renderCrafting()" />
           </div>
           <div>
-            <label>工艺分类</label>
+            <label data-i18n="craftCatLabel">工艺分类</label>
             <select id="cr-cat" onchange="renderCrafting()">
               <option value="">全部</option>
               <option value="提升稀有度">提升稀有度</option>
@@ -981,17 +996,17 @@
               <option value="亵渎">亵渎</option>
             </select>
           </div>
-          <button class="btn btn-primary" style="height:33px" onclick="renderCrafting()">筛选</button>
+          <button class="btn btn-primary" style="height:33px" onclick="renderCrafting()" data-i18n="filterBtn">筛选</button>
         </div>
-        <div style="font-size:12px;color:var(--muted)" id="cr-meta">加载常规工艺物品中…</div>
+        <div style="font-size:12px;color:var(--muted)" id="cr-meta" data-i18n="craftLoading">加载常规工艺物品中…</div>
         <div class="results-wrap">
           <table class="results-table">
             <thead>
               <tr>
-                <th style="min-width:165px;white-space:nowrap">工艺物品</th>
-                <th style="width:92px;white-space:nowrap">分类</th>
-                <th style="min-width:120px;white-space:nowrap">适用限制</th>
-                <th style="white-space:nowrap">官方效果与说明</th>
+                <th style="min-width:165px;white-space:nowrap" data-i18n="thCraftItem">工艺物品</th>
+                <th style="width:92px;white-space:nowrap" data-i18n="thCategory">分类</th>
+                <th style="min-width:120px;white-space:nowrap" data-i18n="thRestrict">适用限制</th>
+                <th style="white-space:nowrap" data-i18n="thOfficialDesc">官方效果与说明</th>
               </tr>
             </thead>
             <tbody id="cr-tbody"></tbody>
@@ -1005,40 +1020,40 @@
       <div class="search-wrap" id="skills-list-mode">
         <div class="filters" style="grid-template-columns: 1.6fr 1fr 0.9fr auto">
           <div>
-            <label>技能/辅助宝石关键词（空格分隔）</label>
-            <input id="sk-kw" placeholder="如：电球、混沌箭、暴击、投射物 连锁…" />
+            <label data-i18n="skillsKwLabel">技能/辅助宝石关键词（空格分隔）</label>
+            <input id="sk-kw" data-i18n-ph="skillsKwPh" placeholder="如：电球、混沌箭、暴击、投射物 连锁…" />
           </div>
           <div>
-            <label>宝石大类</label>
+            <label data-i18n="skillsCatLabel">宝石大类</label>
             <select id="sk-cat" onchange="runSkillSearch()">
               <option value="">全部</option>
-              <option value="技能宝石">技能宝石</option>
-              <option value="辅助宝石">辅助宝石</option>
-              <option value="精神/增益宝石">精神/增益宝石</option>
+              <option value="技能宝石" data-i18n="skCatSkill">技能宝石</option>
+              <option value="辅助宝石" data-i18n="skCatSup">辅助宝石</option>
+              <option value="精神/增益宝石" data-i18n="skCatSpirit">精神/增益宝石</option>
             </select>
           </div>
           <div>
-            <label>颜色属性</label>
+            <label data-i18n="skillsColLabel">颜色属性</label>
             <select id="sk-col" onchange="runSkillSearch()">
               <option value="">全部</option>
-              <option value="力量">力量(红)</option>
-              <option value="敏捷">敏捷(绿)</option>
-              <option value="智慧">智慧(蓝)</option>
+              <option value="力量" data-i18n="skColStr">力量(红)</option>
+              <option value="敏捷" data-i18n="skColDex">敏捷(绿)</option>
+              <option value="智慧" data-i18n="skColInt">智慧(蓝)</option>
             </select>
           </div>
-          <button class="btn btn-primary" style="height:33px" onclick="runSkillSearch()">查询</button>
+          <button class="btn btn-primary" style="height:33px" onclick="runSkillSearch()" data-i18n="queryBtn">查询</button>
         </div>
         <div class="tagbar" id="sk-tagbar">
           <div class="tagbar-head">
-            <span class="tagbar-title">关键词标签</span>
-            <span class="tagbar-selected" id="sk-tag-selected">未选择标签 · 可多选，同时命中才算数</span>
+            <span class="tagbar-title" data-i18n="tagbarTitle">关键词标签</span>
+            <span class="tagbar-selected" id="sk-tag-selected" data-i18n="tagbarNone">未选择标签 · 可多选，同时命中才算数</span>
             <span style="flex:1"></span>
             <button class="tagbar-btn" id="sk-tag-more" style="display:none" onclick="toggleSkillTagMore()"></button>
-            <button class="tagbar-btn" onclick="resetSkillFilters()">重置筛选</button>
+            <button class="tagbar-btn" onclick="resetSkillFilters()" data-i18n="resetFilterBtn">重置筛选</button>
           </div>
           <div class="tag-cloud" id="sk-tagcloud"></div>
         </div>
-        <div style="font-size:12px;color:var(--muted)" id="sk-meta">点击任意技能/宝石卡片进入详情页（含 1—40 级数值表与 Supported By）。</div>
+        <div style="font-size:12px;color:var(--muted)" id="sk-meta" data-i18n="skillsMetaInit">点击任意技能/宝石卡片进入详情页（含 1—40 级数值表与 Supported By）。</div>
         <div class="results-wrap">
           <div class="unique-grid" id="sk-grid"></div>
         </div>
@@ -1047,8 +1062,8 @@
       <!-- 技能完整详情页 -->
       <div class="detail-wrap" id="skills-detail-mode" style="display:none">
         <div class="detail-topbar" style="max-width:680px">
-          <button class="btn" onclick="showSkillList()">← 返回技能列表</button>
-          <span style="font-size:12px;color:var(--muted)">包含完整等级数值表、推荐辅助与 Supported By</span>
+          <button class="btn" onclick="showSkillList()" data-i18n="backSkillsBtn">← 返回技能列表</button>
+          <span style="font-size:12px;color:var(--muted)" data-i18n="skillDetailHint">包含完整等级数值表、推荐辅助与 Supported By</span>
         </div>
         <div id="skill-detail-container" style="width:100%;display:flex;flex-direction:column;align-items:center;gap:12px"></div>
       </div>
@@ -1057,16 +1072,15 @@
     <!-- 4. 交互式天赋规划器（加点 / 点数 / 搜索 / 详情 / 构筑导出） -->
     <div class="left-view" id="view-tree">
       <div class="tree-wrap">
-        <div class="tree-mt-notice" id="tree-mt-notice" style="display:none"></div>
         <div class="tree-toolbar">
           <select id="tree-class-sel" onchange="onTreeClassChange()" title="选择基础职业（决定天赋起点）"></select>
           <select id="tree-asc-sel" onchange="onTreeAscChange()" title="选择升华职业（8 点升华天赋）"></select>
-          <input id="tree-search-input" placeholder="搜天赋名 / 词条（如 火之化身、异能魔力、暴击）" oninput="onTreeSearchInput()" onkeydown="onTreeSearchKey(event)" />
+          <input id="tree-search-input" data-i18n-ph="treeSearchPh" placeholder="搜天赋名 / 词条（如 火之化身、异能魔力、暴击）" oninput="onTreeSearchInput()" onkeydown="onTreeSearchKey(event)" />
           <button class="btn tree-zoom-btn" onclick="zoomTree(0.8)" title="缩小">−</button>
           <button class="btn tree-zoom-btn" onclick="zoomTree(1.25)" title="放大">+</button>
-          <button class="btn" onclick="resetTreeView()" title="缩放到整棵树">重置视角</button>
-          <button class="btn" onclick="focusTreeClass()" title="聚焦当前职业起点">回到起点</button>
-          <button class="btn" id="tree-fs-btn" onclick="toggleTreeFullscreen()" title="把天赋树铺满整个窗口">全屏</button>
+          <button class="btn" onclick="resetTreeView()" data-i18n="treeResetBtn">重置视角</button>
+          <button class="btn" onclick="focusTreeClass()" data-i18n="treeFocusBtn">回到起点</button>
+          <button class="btn" id="tree-fs-btn" onclick="toggleTreeFullscreen()" data-i18n="treeFsBtn">全屏</button>
         </div>
         <div class="tree-status-bar" id="tree-status-bar"></div>
         <div class="tree-canvas-box" id="tree-canvas-box">
@@ -1076,12 +1090,12 @@
           <div class="tree-tip" id="tree-tip"></div>
           <div class="tree-toast" id="tree-toast"></div>
           <div class="tree-legend">
-            <span><strong style="color:#f2c579">●</strong> 已加点</span>
-            <span><strong style="color:#fb923c">━</strong> 路径预览</span>
-            <span><strong style="color:#5ad3e0">○</strong> 搜索命中</span>
-            <span><strong style="color:#7be3db">◇</strong> 涂油专属</span>
-            <span><strong style="color:#8f9bb3">●</strong> 可加点</span>
-            <span class="tree-legend-hint">滚轮缩放 · 拖拽平移 · 点击加点/退点</span>
+            <span><strong style="color:#f2c579">●</strong> <span data-i18n="legendAllocated">已加点</span></span>
+            <span><strong style="color:#fb923c">━</strong> <span data-i18n="legendPath">路径预览</span></span>
+            <span><strong style="color:#5ad3e0">○</strong> <span data-i18n="legendSearch">搜索命中</span></span>
+            <span><strong style="color:#7be3db">◇</strong> <span data-i18n="legendAnoint">涂油专属</span></span>
+            <span><strong style="color:#8f9bb3">●</strong> <span data-i18n="legendAvail">可加点</span></span>
+            <span class="tree-legend-hint" data-i18n="legendHint">滚轮缩放 · 拖拽平移 · 点击加点/退点</span>
           </div>
         </div>
       </div>
@@ -1092,12 +1106,12 @@
       <div class="search-wrap" id="asc-list-mode">
         <div class="filters" style="grid-template-columns: 1fr auto">
           <div>
-            <label>搜索升华职业 / 基础职业 / 升华天赋词条</label>
-            <input id="asc-kw" placeholder="如：风暴编织者、泰坦、大法师、暴击、精魂…" oninput="renderAscList()" />
+            <label data-i18n="ascKwLabel">搜索升华职业 / 基础职业 / 升华天赋词条</label>
+            <input id="asc-kw" data-i18n-ph="ascKwPh" placeholder="如：风暴编织者、泰坦、大法师、暴击、精魂…" oninput="renderAscList()" />
           </div>
-          <button class="btn btn-primary" style="height:33px" onclick="renderAscList()">筛选</button>
+          <button class="btn btn-primary" style="height:33px" onclick="renderAscList()" data-i18n="filterBtn">筛选</button>
         </div>
-        <div style="font-size:12px;color:var(--muted)" id="asc-meta">共 27 个升华职业（点击卡片查看完整升华节点与前置依赖链）。</div>
+        <div style="font-size:12px;color:var(--muted)" id="asc-meta"></div>
         <div class="results-wrap">
           <div class="unique-grid" id="asc-grid"></div>
         </div>
@@ -1105,8 +1119,8 @@
 
       <div class="detail-wrap" id="asc-detail-mode" style="display:none">
         <div class="detail-topbar" style="max-width:980px">
-          <button class="btn" onclick="showAscList()">← 返回升华列表</button>
-          <span style="font-size:12px;color:var(--muted)">按升华起点 BFS 深度与前置依赖排列</span>
+          <button class="btn" onclick="showAscList()" data-i18n="backAscBtn">← 返回升华列表</button>
+          <span style="font-size:12px;color:var(--muted)" data-i18n="ascDetailHint">按升华起点 BFS 深度与前置依赖排列</span>
         </div>
         <div id="asc-detail-container" style="width:100%;display:flex;flex-direction:column;align-items:center;gap:20px"></div>
       </div>
@@ -1123,27 +1137,27 @@
       <div class="search-wrap">
         <div class="filters" style="grid-template-columns: 1.5fr 1.2fr auto auto">
           <div>
-            <label>搜索核心天赋名 / 词条效果</label>
-            <input id="an-kw" placeholder="如：暴击伤害、魔力上限、移动速度…" oninput="renderAnoints()" />
+            <label data-i18n="anKwLabel">搜索核心天赋名 / 词条效果</label>
+            <input id="an-kw" data-i18n-ph="anKwPh" placeholder="如：暴击伤害、魔力上限、移动速度…" oninput="renderAnoints()" />
           </div>
           <div>
-            <label>按液化情感材料筛选（空格分隔）</label>
-            <input id="an-emo" placeholder="如：愤怒 内疚 或 孤立" oninput="renderAnoints()" />
+            <label data-i18n="anEmoLabel">按液化情感材料筛选（空格分隔）</label>
+            <input id="an-emo" data-i18n-ph="anEmoPh" placeholder="如：愤怒 内疚 或 孤立" oninput="renderAnoints()" />
           </div>
           <label style="display:flex;align-items:center;gap:5px;margin:0;height:33px;cursor:pointer;white-space:nowrap">
-            <input id="an-only" type="checkbox" style="width:auto" onchange="renderAnoints()" /> 仅涂油专属(17)
+            <input id="an-only" type="checkbox" style="width:auto" onchange="renderAnoints()" /> <span data-i18n="anOnlyLabel">仅涂油专属(17)</span>
           </label>
-          <button class="btn" style="height:33px" onclick="toggleEmotionItems()">27种情感</button>
+          <button class="btn" style="height:33px" onclick="toggleEmotionItems()" data-i18n="anEmosBtn">27种情感</button>
         </div>
         <div id="an-emotions-box" style="display:none;max-height:220px;overflow-y:auto;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:8px"></div>
-        <div style="font-size:12px;color:var(--muted)" id="an-meta">正在加载液化情感涂油配方…</div>
+        <div style="font-size:12px;color:var(--muted)" id="an-meta" data-i18n="anLoading">正在加载液化情感涂油配方…</div>
         <div class="results-wrap">
           <table class="results-table">
             <thead>
               <tr>
-                <th style="width:120px">核心天赋</th>
-                <th style="width:210px">3 瓶液化情感配方</th>
-                <th>天赋效果</th>
+                <th style="width:120px" data-i18n="thNotable">核心天赋</th>
+                <th style="width:210px" data-i18n="thRecipe">3 瓶液化情感配方</th>
+                <th data-i18n="thPassiveEffect">天赋效果</th>
               </tr>
             </thead>
             <tbody id="an-tbody"></tbody>
@@ -1156,10 +1170,10 @@
     <div class="left-view" id="view-logic">
       <div class="search-wrap">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <span style="font-size:12px;color:var(--muted)">注入 AI System Prompt，保存后下一轮对话生效（<code>output/custom_logic.md</code>）</span>
+          <span style="font-size:12px;color:var(--muted)" data-i18n="logicHint">注入 AI System Prompt，保存后下一轮对话生效（output/custom_logic.md）</span>
           <div style="display:flex;align-items:center;gap:8px">
             <span id="logic-status" style="font-size:12px;color:var(--muted)"></span>
-            <button class="btn btn-primary" onclick="saveCustomLogic()">保存 (⌘S)</button>
+            <button class="btn btn-primary" onclick="saveCustomLogic()" data-i18n="saveShortcutBtn">保存 (⌘S)</button>
           </div>
         </div>
         <textarea id="logic-editor" class="logic-editor"></textarea>
@@ -1174,7 +1188,7 @@
     <div class="modal-hdr">
       <h3>
         <svg class="ic" style="color:var(--gold)" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        设置中心
+        <span data-i18n="settingsBtn">设置中心</span>
       </h3>
       <button class="btn btn-icon" onclick="openSettings(false)" title="关闭">
         <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -1202,40 +1216,40 @@
         </form>
       </div>
       <div class="settings-pane active" id="spane-api">
-        <div class="set-group-title">服务商（每个服务商各自独立保存 API Key，切换不会串用）</div>
+        <div class="set-group-title" data-i18n="providersTitle">服务商（每个服务商各自独立保存 API Key，切换不会串用）</div>
         <div class="presets" id="provider-chips"></div>
 
         <div class="provider-editor" id="provider-editor">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:9px">
-            <strong id="pe-title" style="font-size:12.5px;color:var(--gold-strong);font-weight:600">添加自定义服务商</strong>
-            <button class="btn btn-icon" onclick="closeProviderEditor()" title="取消" style="width:26px;height:26px;padding:4px">
+            <strong id="pe-title" style="font-size:12.5px;color:var(--gold-strong);font-weight:600" data-i18n="peAddTitle">添加自定义服务商</strong>
+            <button class="btn btn-icon" onclick="closeProviderEditor()" style="width:26px;height:26px;padding:4px">
               <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
           </div>
           <div class="set-grid">
             <div>
-              <label>名称（显示在服务商按钮上）</label>
-              <input id="pe-label" type="text" placeholder="例如 我的中转站 / Ollama 本地" />
+              <label data-i18n="peNameLabel">名称（显示在服务商按钮上）</label>
+              <input id="pe-label" type="text" data-i18n-ph="peNamePh" placeholder="例如 我的中转站 / Ollama 本地" />
             </div>
             <div>
               <label>Base URL</label>
               <input id="pe-url" type="text" placeholder="https://api.example.com/v1" />
             </div>
             <div>
-              <label>默认模型（选填，留空取列表首个）</label>
-              <input id="pe-model" type="text" placeholder="例如 gpt-4o-mini / qwen-plus" />
+              <label data-i18n="peDefModelLabel">默认模型（选填，留空取列表首个）</label>
+              <input id="pe-model" type="text" placeholder="gpt-4o-mini / qwen-plus" />
             </div>
             <div>
-              <label>API Key（选填，只绑定这个服务商）</label>
+              <label data-i18n="peKeyLabel">API Key（选填，只绑定这个服务商）</label>
               <input id="pe-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-..." style="font-family:var(--font-mono)" />
             </div>
           </div>
-          <label style="margin-top:10px">模型列表（选填，逗号分隔；留空则切换时自动探测或沿用当前列表）</label>
+          <label style="margin-top:10px" data-i18n="peModelsLabel">模型列表（选填，逗号分隔；留空则切换时自动探测或沿用当前列表）</label>
           <input id="pe-models" type="text" placeholder="gpt-4o-mini, gpt-4o, o3-mini" />
           <div style="display:flex;align-items:center;gap:8px;margin-top:11px;flex-wrap:wrap">
-            <button class="btn btn-primary" onclick="saveProviderEditor()">保存并使用</button>
-            <button class="btn" id="pe-test-btn" onclick="testProviderEditor()">测试连接 / 拉模型</button>
-            <button class="btn" onclick="closeProviderEditor()">取消</button>
+            <button class="btn btn-primary" onclick="saveProviderEditor()" data-i18n="peSaveUseBtn">保存并使用</button>
+            <button class="btn" id="pe-test-btn" onclick="testProviderEditor()" data-i18n="peTestBtn">测试连接 / 拉模型</button>
+            <button class="btn" onclick="closeProviderEditor()" data-i18n="cancelBtn">取消</button>
             <span id="pe-status" style="font-size:11px;color:var(--muted)"></span>
           </div>
         </div>
@@ -1243,42 +1257,64 @@
         <label>Base URL</label>
         <input id="cfg-base-url" type="text" placeholder="https://api.deepseek.com/v1" style="margin-bottom:8px" />
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-          <label style="margin:0">主模型 Model（下拉选择或下方自定义）</label>
-          <button class="btn" style="padding:2px 8px;font-size:11px" id="fetch-models-btn" onclick="fetchRemoteModels()">↻ 拉取接口可用模型</button>
+          <label style="margin:0" data-i18n="mainModelLabel">主模型 Model（下拉选择或下方自定义）</label>
+          <button class="btn" style="padding:2px 8px;font-size:11px" id="fetch-models-btn" onclick="fetchRemoteModels()" data-i18n="fetchModelsBtn">↻ 拉取接口可用模型</button>
         </div>
         <select id="cfg-model-select" style="margin-bottom:6px" onchange="onModelSelectChange()"></select>
-        <input id="cfg-model" type="text" placeholder="deepseek-v4-pro（也可手动输入任意模型名）" style="margin-bottom:8px" />
+        <input id="cfg-model" data-i18n-ph="mainModelPh" type="text" placeholder="deepseek-v4-pro（也可手动输入任意模型名）" style="margin-bottom:8px" />
         <div id="models-status" style="font-size:11px;color:var(--muted);margin:-4px 0 8px"></div>
-        <label>快速模型 Fast Model（选填，多专家查库提速用，留空则全部用主模型）</label>
-        <input id="cfg-fast-model" type="text" placeholder="留空复用主模型（如 deepseek-flash / gpt-4o-mini / qwen-turbo）" style="margin-bottom:8px" />
-        <label id="cfg-key-label">API Key（仅保存在本地浏览器）</label>
-        <div style="display:flex;gap:6px;align-items:center">
-          <input id="cfg-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-..." style="flex:1;font-family:var(--font-mono)" />
-          <button class="btn btn-icon" style="flex-shrink:0" onclick="toggleKeyVis()" title="显示/隐藏 API Key">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-          </button>
+        <label data-i18n="fastModelLabel">快速模型 Fast Model（选填，多专家查库提速用，留空则全部用主模型）</label>
+        <input id="cfg-fast-model" data-i18n-ph="fastModelPh" type="text" placeholder="留空复用主模型（如 deepseek-flash / gpt-4o-mini / qwen-turbo）" style="margin-bottom:8px" />
+        <div id="api-key-block">
+          <label id="cfg-key-label">API Key（仅保存在本地浏览器）</label>
+          <div style="display:flex;gap:6px;align-items:center">
+            <input id="cfg-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-..." style="flex:1;font-family:var(--font-mono)" />
+            <button class="btn btn-icon" style="flex-shrink:0" onclick="toggleKeyVis()" title="显示/隐藏 API Key">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <div id="key-hint" style="font-size:11px;color:var(--muted);margin-top:6px"></div>
+          <div id="env-hint" style="font-size:11px;color:var(--muted);margin-top:6px"></div>
         </div>
-        <div id="key-hint" style="font-size:11px;color:var(--muted);margin-top:6px"></div>
-        <div id="env-hint" style="font-size:11px;color:var(--muted);margin-top:6px"></div>
 
-        <div class="set-group-title">模型上下文与输出（本地预算，改完点底部「保存参数并关闭」立即生效）</div>
+        <div id="chatgpt-oauth-block" style="display:none;border:1px solid var(--border);border-radius:8px;padding:12px;margin-top:6px;background:var(--bg-deep)">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <div>
+              <div id="oauth-title" style="font-size:12.5px;font-weight:600;color:var(--gold-strong)">Sign in with ChatGPT（官方 OAuth）</div>
+              <div id="oauth-acct-text" style="font-size:11.5px;color:var(--muted);margin-top:3px">未登录 ChatGPT 账号</div>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button class="btn btn-primary" id="oauth-login-btn" onclick="startChatGptOAuth()">Sign in with ChatGPT</button>
+              <button class="btn" id="oauth-logout-btn" style="display:none" onclick="logoutChatGptOAuth()">退出登录</button>
+            </div>
+          </div>
+          <div id="oauth-status" style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.5"></div>
+          <div id="oauth-desc" style="font-size:11px;color:var(--muted);margin-top:6px;line-height:1.5">
+            基于 OpenAI 官方动态注册 OAuth Client ID + 公开 Responses API（<code>store=false, stream=true</code>），Plus / Pro 订阅用户可直接使用现有订阅额度；与 API Key 及 MCP Server 方案完全并存。
+          </div>
+        </div>
+
+        <div class="set-group-title" data-i18n="ctxGroupTitle">模型上下文与输出（本地预算，改完点底部「保存参数并关闭」立即生效）</div>
         <div class="set-grid">
           <div>
-            <label>上下文窗口 context_window（tokens）</label>
+            <label data-i18n="ctxWindowLabel">上下文窗口 context_window（tokens）</label>
             <input id="rs-context_window" type="number" min="2000" max="2000000" step="1000" placeholder="64000" />
           </div>
           <div>
-            <label>单次最大输出 max_output_tokens（0 = 交给服务商）</label>
+            <label data-i18n="maxOutLabel">单次最大输出 max_output_tokens（0 = 交给服务商）</label>
             <input id="rs-max_output_tokens" type="number" min="0" max="200000" step="256" placeholder="0" />
           </div>
           <div>
-            <label>请求超时 request_timeout_sec（秒）</label>
+            <label data-i18n="reqTimeoutLabel">请求超时 request_timeout_sec（秒）</label>
             <input id="rs-request_timeout_sec" type="number" min="10" max="1800" step="10" placeholder="120" />
           </div>
         </div>
         <div class="set-note">
           <label>专家窗口（0 自动） <input id="rs-expert_context_window" type="number" min="0" max="2000000" step="1000" placeholder="0" /></label><br>
           自动按已拉取的模型窗口或已知官方规格分配，未知时沿用上下文窗口。可按服务商上限独立设置，长上下文会增加费用。<br>
+        </div>
+        <div class="set-note" id="ctx-window-note">
+          上下文窗口 = <b>这个模型真实能吃下的 token 数</b>（deepseek 128K、常见中转 64K～128K、qwen-plus 1M、o3-mini 200K）。
           它不改变模型能力，只决定<b>每轮带多少历史、单条工具结果最多留多长</b>：填小更快更省但长对话会被裁掉最早几轮（模型会收到「前文已省略」说明），填超服务商上限会直接 400。
           <br>
           顺带说明：<b>「（工具调用轮次超过上限…）」是本地轮次上限，不是 API 报错</b>，改法在
@@ -1288,81 +1324,78 @@
 
       <!-- Pane 2: 检索与返回上限 / Agent 控制 -->
       <div class="settings-pane" id="spane-limits">
-        <div class="set-group-title">Agent 运行参数（保存到本地 output/runtime_settings.json）</div>
+        <div class="set-group-title" data-i18n="limitsAgentTitle">Agent 运行参数（保存到本地 output/runtime_settings.json）</div>
         <div class="set-grid">
           <div>
-            <label>采样温度 Temperature（0 最稳定）</label>
+            <label data-i18n="tempLabel">采样温度 Temperature（0 最稳定）</label>
             <input id="rs-temperature" type="number" step="0.1" min="0" max="2" />
           </div>
           <div style="display:flex;align-items:flex-end;padding-bottom:6px">
             <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text);font-size:12.5px">
-              <input id="rs-require_tool_first" type="checkbox" style="width:auto" /> 首步强制查库（防幻觉）
+              <input id="rs-require_tool_first" type="checkbox" style="width:auto" /> <span data-i18n="reqToolFirstLabel">首步强制查库（防幻觉）</span>
             </label>
           </div>
           <div>
-            <label>单 Agent 最大轮次 (single_max_steps)</label>
+            <label data-i18n="singleMaxStepsLabel">单 Agent 最大轮次 (single_max_steps)</label>
             <input id="rs-single_max_steps" type="number" min="1" max="60" />
           </div>
           <div>
-            <label>多专家单人最大轮次 (expert_max_steps)</label>
+            <label data-i18n="expertMaxStepsLabel">多专家单人最大轮次 (expert_max_steps)</label>
             <input id="rs-expert_max_steps" type="number" min="1" max="40" />
           </div>
         </div>
-        <div class="set-note">
-          「工具调用轮次超过上限」就是这两项里较小的那个数到了：模型连续调了这么多步工具还没给结论。
-          调大能救回复杂查询（比如先查暗金再逐个查词缀、或一次问多个部位），代价是更慢更贵；
-          真正吃满窗口时，罪魁祸首往往是一次检索返回的几万字符，那要去
-          <a href="javascript:void(0)" onclick="switchSettingsPane('api')">模型与 API</a> 调上下文窗口，或把返回条数调小。
+        <div class="set-note" data-i18n="limitsStepNote">
+          「工具调用轮次超过上限」就是这两项里较小的那个数到了：模型连续调了这么多步工具还没给结论。调大能救回复杂查询，代价是更慢更贵。
         </div>
 
-        <div class="set-group-title">各数据库工具返回条数上限（调大防漏检，调小省 token）</div>
+        <div class="set-group-title" data-i18n="limitsToolsTitle">各数据库工具返回条数上限（调大防漏检，调小省 token）</div>
         <div class="set-grid">
           <div>
-            <label>暗金检索上限 (search_uniques)</label>
+            <label data-i18n="limUniquesLabel">暗金检索上限 (search_uniques)</label>
             <input id="rs-limit_uniques" type="number" min="5" max="200" />
           </div>
           <div>
-            <label>词缀检索上限 (search_mods)</label>
+            <label data-i18n="limModsLabel">词缀检索上限 (search_mods)</label>
             <input id="rs-limit_mods" type="number" min="10" max="250" />
           </div>
           <div>
-            <label>底材检索上限 (search_bases)</label>
+            <label data-i18n="limBasesLabel">底材检索上限 (search_bases)</label>
             <input id="rs-limit_bases" type="number" min="5" max="200" />
           </div>
           <div>
-            <label>技能检索上限 (search_skills)</label>
+            <label data-i18n="limSkillsLabel">技能检索上限 (search_skills)</label>
             <input id="rs-limit_skills" type="number" min="5" max="200" />
           </div>
           <div>
-            <label>技能等级排行前 N 名 (rank_skills)</label>
+            <label data-i18n="limRankLabel">技能等级排行前 N 名 (rank_skills)</label>
             <input id="rs-limit_rank_top_n" type="number" min="5" max="100" />
           </div>
           <div>
-            <label>天赋树搜索上限 (search_passives)</label>
+            <label data-i18n="limPassivesLabel">天赋树搜索上限 (search_passives)</label>
             <input id="rs-limit_passives" type="number" min="5" max="200" />
           </div>
           <div>
-            <label>涂油配方上限 (search_anoints)</label>
+            <label data-i18n="limAnointsLabel">涂油配方上限 (search_anoints)</label>
             <input id="rs-limit_anoints" type="number" min="5" max="200" />
           </div>
           <div>
-            <label>机制词典上限 (search_keywords)</label>
+            <label data-i18n="limKeywordsLabel">机制词典上限 (search_keywords)</label>
             <input id="rs-limit_keywords" type="number" min="3" max="100" />
           </div>
         </div>
 
-        <div class="set-group-title">确定性机制检索上限 (search_mechanism)</div>
+        <div class="set-group-title" data-i18n="limitsMechTitle">确定性机制检索上限 (search_mechanism)</div>
         <div class="set-grid">
           <div>
-            <label>机制检索 · 暗金上限</label>
+            <label data-i18n="limMechUniquesLabel">机制检索 · 暗金上限</label>
             <input id="rs-limit_mech_uniques" type="number" min="5" max="200" />
           </div>
           <div>
-            <label>机制检索 · 词缀上限</label>
+            <label data-i18n="limMechModsLabel">机制检索 · 词缀上限</label>
             <input id="rs-limit_mech_mods" type="number" min="5" max="200" />
           </div>
           <div>
-            <label>机制检索 · 技能上限</label>
+            <label data-i18n="limMechSkillsLabel">机制检索 · 技能上限</label>
             <input id="rs-limit_mech_skills" type="number" min="5" max="200" />
           </div>
         </div>
@@ -1388,32 +1421,32 @@
           <div id="upd-notes" style="display:none;max-height:110px;overflow-y:auto;padding:8px 10px;background:var(--panel);border:1px solid var(--border-subtle);border-radius:6px;font-size:11.5px;color:var(--muted);white-space:pre-wrap;line-height:1.5"></div>
         </div>
 
-        <div class="set-group-title">桌面快捷启动</div>
+        <div class="set-group-title" data-i18n="shortcutTitle">桌面快捷启动</div>
         <div style="padding:12px 14px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;gap:8px;margin-bottom:4px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-            <div style="font-size:12.5px;color:var(--muted);line-height:1.5">
+            <div style="font-size:12.5px;color:var(--muted);line-height:1.5" data-i18n="shortcutDesc">
               自动识别 macOS / Windows / Linux，在桌面生成带 P2F 图标的启动快捷方式，双击即可打开工作台。
             </div>
-            <button class="btn" id="shortcut-create-btn" onclick="createDesktopShortcut()">在桌面创建启动图标</button>
+            <button class="btn" id="shortcut-create-btn" onclick="createDesktopShortcut()" data-i18n="createShortcutBtn">在桌面创建启动图标</button>
           </div>
           <div id="shortcut-status" style="font-size:12px;color:var(--muted);line-height:1.5"></div>
         </div>
 
-        <div class="set-group-title">已加载本地数据库</div>
+        <div class="set-group-title" data-i18n="statsDbTitle">已加载本地数据库</div>
         <div id="stat-card" style="padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;font-size:13px;color:var(--muted);line-height:1.9"></div>
-        <div style="margin-top:12px;font-size:12px;color:var(--muted);line-height:1.7">
-          所有检索参数保存在 <code>output/runtime_settings.json</code>，修改后点击底部「保存参数」立即对下一轮对话生效，无需重启服务。
+        <div style="margin-top:12px;font-size:12px;color:var(--muted);line-height:1.7" data-i18n="statsBottomNote">
+          所有检索参数保存在 output/runtime_settings.json，修改后点击底部「保存参数」立即对下一轮对话生效，无需重启服务。
         </div>
       </div>
     </div>
 
     <div class="modal-ftr">
       <div style="display:flex;align-items:center;gap:8px">
-        <button class="btn" onclick="resetRuntimeSettings()">恢复默认参数</button>
+        <button class="btn" onclick="resetRuntimeSettings()" data-i18n="resetDefaultsBtn">恢复默认参数</button>
         <span id="rs-status" style="font-size:12px;color:var(--muted)"></span>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
-        <button class="btn btn-primary" onclick="saveRuntimeSettingsUI()">保存参数并关闭</button>
+        <button class="btn btn-primary" onclick="saveRuntimeSettingsUI()" data-i18n="saveCloseBtn">保存参数并关闭</button>
       </div>
     </div>
   </div>
@@ -1432,12 +1465,14 @@ const BUILTIN_PRESETS = {
   },
   qwen: {
     label: "通义千问",
+    label_en: "Qwen",
     url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     model: "qwen-plus",
     models: ["qwen-plus", "qwen-max", "qwen-turbo", "qwen3-235b-a22b", "qwq-32b"],
   },
   silicon: {
     label: "硅基流动",
+    label_en: "SiliconFlow",
     url: "https://api.siliconflow.cn/v1",
     model: "deepseek-ai/DeepSeek-V3",
     models: [
@@ -1453,6 +1488,14 @@ const BUILTIN_PRESETS = {
     model: "gpt-4o-mini",
     models: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o3-mini"],
   },
+  chatgpt_oauth: {
+    label: "ChatGPT 订阅 (OAuth)",
+    label_en: "ChatGPT Plus/Pro (OAuth)",
+    url: "https://api.openai.com/v1",
+    model: "gpt-5.4",
+    models: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.2", "o3", "o4-mini"],
+    isOAuth: true,
+  },
 };
 
 /* ---- 服务商与 API Key 存储模型 ----
@@ -1465,6 +1508,679 @@ const LS_PROVIDER_KEYS = "poe2_provider_keys";
 const LS_CUSTOM_PROVIDERS = "poe2_custom_providers";
 const LS_ACTIVE_PROVIDER = "poe2_active_provider";
 
+const LS_GLOBAL_LANG = "poe2_lang";
+let ACTIVE_LANG = "cn";
+let SLUG_MAP = { uniques: {}, skills: {}, bases: {}, passives: {}, ascendancies: {} };
+let CROSS_UNIQUE_NAME_TO_SLUG = {};
+let CROSS_SKILL_NAME_TO_SLUG = {};
+
+const UI_I18N = {
+  cn: {
+    singleMode: "经典单 Agent", multiMode: "多专家深度构筑",
+    concise: "简洁", detailed: "详细", clear: "清空",
+    newConv: "新建对话", defaultConvTitle: "新对话", settingsBtn: "设置中心",
+    send: "发送", inputPh: "输入 PoE2 问题…（Enter 发送，Shift+Enter 换行）",
+    tabs: { uniques: "暗金", mods: "词缀", bases: "底材", craft: "工艺", skills: "技能", tree: "天赋树", asc: "升华", anoint: "涂油", logic: "逻辑" },
+    welcomeTitle: "装备图鉴与构筑推演工作台",
+    welcomeDesc: "左侧管理多组构筑对话，中间向 AI 发起精确查库与机制推演；回复中提及的暗金、技能宝石与天赋路线将自动联动右侧图鉴与交互式天赋规划器。",
+    examples: [
+      "哪些装备能通过堆叠生命值获得输出？",
+      "什么技能40级时候的伤害倍率最高？",
+      "从魔巫起点同时点出异能魔力和心灵升华需要多少天赋点？",
+      "有什么办法尽可能的获得多的狂怒球并且不消耗狂怒球",
+    ],
+    atlasTitle: "PoE2 图鉴",
+    allOpt: "全部", searchBtn: "搜索",
+    uKwLabel: "关键词（装备名/底子/词缀）", uKwPh: "如：献祭之心 或 每 生命上限",
+    uTabLabel: "大类", uClsLabel: "子分类", uTagLabel: "自定义标签", uCultLabel: "仅 Cultivated",
+    uMetaFmt: (n, tr) => `共 ${n} 件暗金` + (tr ? "（显示前 60 件，点击卡片看详情）" : "（点击卡片看游戏内详情与悬停技能）"),
+    snavApi: "模型与 API", snavLimits: "检索与 Agent 上限", snavStats: "数据与在线更新",
+    queryBtn: "查询", filterBtn: "筛选",
+    modsKwLabel: "关键词（空格分隔）", modsKwPh: "如：暴击率 提高",
+    modsCatLabel: "部位", modsSrcLabel: "来源", modsTypeLabel: "前后缀", modsMinLabel: "数值 ≥",
+    affixPrefix: "前缀", affixSuffix: "后缀", affixCorrupted: "被腐化", affixAugment: "增幅器", affixBonded: "绑定词缀",
+    modsMetaInit: "输入关键词筛选词缀。",
+    modsMetaFmt: (r, g) => `命中 ${r} 条，聚合后 ${g} 条`,
+    thSource: "来源", thType: "类型", thModName: "词缀名", thIlvl: "物等", thEffect: "词条效果", thWeight: "权重", thItems: "可出装备",
+    basesKwLabel: "关键词（底材名 / 基底词缀 / 自带技能）", basesKwPh: "如：投射物、裂隙戒指、混沌箭、符文结界…",
+    basesCatLabel: "具体部位", basesSortLabel: "排序方式", basesImpOnly: "仅看带固有词缀 / 自带技能",
+    sortReqDesc: "需求等级 ↓", sortReqAsc: "需求等级 ↑", sortDps: "基础物理 DPS ↓", sortArmour: "护甲 ↓",
+    sortEvasion: "闪避值 ↓", sortEs: "能量护盾 ↓", sortWard: "符文结界 ↓", sortCrit: "暴击率 ↓",
+    sortAps: "攻速 ↓", sortBlock: "格挡几率 ↓", sortSpirit: "精魂 ↓",
+    vaalToggle: "瓦尔腐化附魔池 ▾", vaalTitle: "瓦尔宝珠被腐化附魔", vaalSub: "普通/魔法/稀有/暗金共用", collapseBtn: "收起 ▴",
+    thBaseName: "底材名", thSlot: "部位", thLevel: "等级", thBaseProps: "基础面板属性", thImplicit: "固有词缀 / 自带技能",
+    basesMetaFmt: (n, tr) => `共命中 ${n} 件底材` + (tr ? "（显示前 120 件，可进一步筛选）" : ""),
+    physDpsLabel: "物理 DPS",
+    craftKwLabel: "关键词（工艺名 / 预兆 / 效果）", craftKwPh: "如：崇高、预兆、左旋、同质化、剥离、亵渎…",
+    craftCatLabel: "工艺分类", craftLoading: "加载常规工艺物品中…",
+    thCraftItem: "工艺物品", thCategory: "分类", thRestrict: "适用限制", thOfficialDesc: "官方效果与说明",
+    craftMetaFmt: (f, tot) => `共 ${f} / ${tot} 件常规工艺物品`,
+    skillsKwLabel: "技能/辅助宝石关键词（空格分隔）", skillsKwPh: "如：电球、混沌箭、暴击、投射物 连锁…",
+    skillsCatLabel: "宝石大类", skillsColLabel: "颜色属性",
+    tagbarTitle: "关键词标签", tagbarNone: "未选择标签 · 可多选，同时命中才算数", resetFilterBtn: "重置筛选",
+    skillsMetaInit: "点击任意技能/宝石卡片进入详情页（含 1—40 级数值表与 Supported By）。",
+    treeSearchPh: "搜天赋名 / 词条（如 火之化身、异能魔力、暴击）", treeResetBtn: "重置视角", treeFocusBtn: "回到起点", treeFsBtn: "全屏",
+    legendAllocated: "已加点", legendPath: "路径预览", legendSearch: "搜索命中", legendAnoint: "涂油专属", legendAvail: "可加点",
+    legendHint: "滚轮缩放 · 拖拽平移 · 点击加点/退点",
+    ascKwLabel: "搜索升华职业 / 基础职业 / 升华天赋词条", ascKwPh: "如：风暴编织者、泰坦、大法师、暴击、精魂…",
+    backAscBtn: "← 返回升华列表", ascDetailHint: "按升华起点 BFS 深度与前置依赖排列",
+    ascMetaFmt: (f, tot) => `共匹配 ${f} / ${tot} 个升华职业（点击卡片查看完整升华节点与前置链）`,
+    anKwLabel: "搜索核心天赋名 / 词条效果", anKwPh: "如：暴击伤害、魔力上限、移动速度…",
+    anEmoLabel: "按液化情感材料筛选（空格分隔）", anEmoPh: "如：愤怒 内疚 或 孤立",
+    anOnlyLabel: "仅涂油专属(17)", anEmosBtn: "27种情感", anLoading: "正在加载液化情感涂油配方…",
+    thNotable: "核心天赋", thRecipe: "3 瓶液化情感配方", thPassiveEffect: "天赋效果",
+    logicHint: "注入 AI System Prompt，保存后下一轮对话生效（output/custom_logic.md）", saveShortcutBtn: "保存 (⌘S)",
+    resetDefaultsBtn: "恢复默认参数", saveCloseBtn: "保存参数并关闭",
+    providersTitle: "服务商（每个服务商各自独立保存 API Key，切换不会串用）",
+    mainModelLabel: "主模型 Model（下拉选择或下方自定义）", fetchModelsBtn: "↻ 拉取接口可用模型",
+    mainModelPh: "deepseek-v4-pro（也可手动输入任意模型名）",
+    fastModelLabel: "快速模型 Fast Model（选填，多专家查库提速用，留空则全部用主模型）",
+    fastModelPh: "留空复用主模型（如 deepseek-flash / gpt-4o-mini / qwen-turbo）",
+    ctxGroupTitle: "模型上下文与输出（本地预算，改完点底部「保存参数并关闭」立即生效）",
+    ctxWindowLabel: "上下文窗口 context_window（tokens）", maxOutLabel: "单次最大输出 max_output_tokens（0 = 交给服务商）",
+    reqTimeoutLabel: "请求超时 request_timeout_sec（秒）",
+    limitsAgentTitle: "Agent 运行参数（保存到本地 output/runtime_settings.json）",
+    tempLabel: "采样温度 Temperature（0 最稳定）", reqToolFirstLabel: "首步强制查库（防幻觉）",
+    singleMaxStepsLabel: "单 Agent 最大轮次 (single_max_steps)", expertMaxStepsLabel: "多专家单人最大轮次 (expert_max_steps)",
+    limitsStepNote: "「工具调用轮次超过上限」就是这两项里较小的那个数到了；调大可救回复杂查询。",
+    limitsToolsTitle: "各数据库工具返回条数上限（调大防漏检，调小省 token）",
+    limUniquesLabel: "暗金检索上限 (search_uniques)", limModsLabel: "词缀检索上限 (search_mods)",
+    limBasesLabel: "底材检索上限 (search_bases)", limSkillsLabel: "技能检索上限 (search_skills)",
+    limRankLabel: "技能等级排行前 N 名 (rank_skills)", limPassivesLabel: "天赋树搜索上限 (search_passives)",
+    limAnointsLabel: "涂油配方上限 (search_anoints)", limKeywordsLabel: "机制词典上限 (search_keywords)",
+    limitsMechTitle: "确定性机制检索上限 (search_mechanism)",
+    limMechUniquesLabel: "机制检索 · 暗金上限", limMechModsLabel: "机制检索 · 词缀上限", limMechSkillsLabel: "机制检索 · 技能上限",
+    statsUpdateTitle: "版本与一键在线更新（GitHub Releases）", curVerLabel: "当前版本：",
+    checkUpdBtn: "检查更新", applyUpdBtn: "一键更新并重启",
+    preserveFilesLabel: "更新时保护我的个人文件（.env / 运行参数 / 暗金标签 / custom_logic.md）",
+    shortcutTitle: "桌面快捷启动", shortcutDesc: "自动识别 macOS / Windows / Linux，在桌面生成带 P2F 图标的启动快捷方式，双击即可打开工作台。",
+    createShortcutBtn: "在桌面创建启动图标", statsDbTitle: "已加载本地数据库",
+    statsBottomNote: "所有检索参数保存在 output/runtime_settings.json，修改后点击底部「保存参数」立即对下一轮对话生效。",
+    docTitle: "P2F · PoE2 Foundry — 装备图鉴 & AI Agent",
+    treeHudPassives: (s, tot, rem) => `天赋 <strong>${s}</strong> / ${tot} · 剩 ${rem}`,
+    treeHudAsc: (s, tot) => `升华 <strong>${s}</strong> / ${tot}`,
+    treePanelBtn: "规划面板", treeStatusHint: "点击节点加点，再点一次退点 · 青色虚线为涂油专属（详情里可标记）· 滚轮缩放",
+    skillsMetaFmt: (m, tot) => `共命中 ${m} / ${tot} 个宝石/技能 ｜ 全部显示（点击卡片进入完整详情页）`,
+    anMetaFmt: (m, tot) => `共命中 ${m} / ${tot} 条涂油配方` + (m > 100 ? "（显示前 100 条，请输入关键词缩小范围）" : ""),
+    anOnlyBadge: "★ 仅涂油专属", nodesUnit: "节点",
+    backUniquesBtn: "← 返回暗金列表", uniqueHoverHint: "鼠标悬停在带下划线的技能/机制词上可查看详情",
+    corruptedBadge: "已腐化", customTagsHint: "手动自定义标签（同步给 AI 检索）", poe2dbOrigLink: "编年史原页 ↗", poe2dbLink: "编年史 ↗",
+    backSkillsBtn: "← 返回技能列表", skillDetailHint: "包含完整等级数值表、推荐辅助与 Supported By",
+    tagsLabel: "标签：", qualityLabel: "品质额外效果：", recSupTitle: "推荐辅助宝石", levelTableTitle: (n) => `等级数值表（共 ${n} 级）`,
+    supByTitle: (n) => `可连辅助宝石（${n}）`, supGemTitle: (n) => `可辅助技能（${n}）`, filterGemPh: "筛选宝石名称…",
+    ascLabel: "升华：", classLabel: "角色：", ascNodesLabel: "升华节点：", ascHoverHint: "鼠标移到节点查看天赋效果", closeEscBtn: "关闭 (Esc)",
+    plannerTitle: "构筑规划", passivesLabel: "天赋点", ascPointsLabel: "升华点", noAscLabel: "未选择升华",
+    allocCompLabel: "已加点构成", noAllocYet: "还没加点", activeBonusesLabel: "已激活加成",
+    bonusesSummaryEmpty: "点天赋后，这里会实时汇总所有已加点提供的属性与词条。",
+    nodeDetailLabel: "节点详情", nodeDetailEmpty: "把鼠标移到节点看词条；点击节点加点，再点一次退点。",
+    exportBuildBtn: "导出构筑", importBuildBtn: "导入构筑", copyLinkBtn: "复制链接", clearAllocBtn: "清空加点",
+    customInputOpt: "自定义输入…",
+    skCatSkill: "技能宝石", skCatSup: "辅助宝石", skCatSpirit: "精神/增益宝石",
+    skColStr: "力量(红)", skColDex: "敏捷(绿)", skColInt: "智慧(蓝)",
+    peAddTitle: "添加自定义服务商", peNameLabel: "名称（显示在服务商按钮上）", peNamePh: "例如 我的中转站 / Ollama 本地",
+    peDefModelLabel: "默认模型（选填，留空取列表首个）", peKeyLabel: "API Key（选填，只绑定这个服务商）",
+    peModelsLabel: "模型列表（选填，逗号分隔）", peSaveUseBtn: "保存并使用", peTestBtn: "测试连接 / 拉模型", cancelBtn: "取消",
+    manualUrlBtn: "手动 URL", addCustomProvBtn: "＋ 自定义服务商",
+    vaadinToggleClose: "收起瓦尔腐化池 ▴", vaalTitlePrefix: "瓦尔宝珠腐化附魔", vaalEmpty: "该部位暂无瓦尔腐化附魔记录。",
+    addTagPh: "+ 输入标签回车", addTagBtn: "+ 添加",
+    logicLoadedFmt: (n) => `已加载（${n} 字）`, upToDateFmt: (v) => `已是最新（线上 v${v}）`,
+    ascStartNode: "起点节点", ascDepthLabel: "深度", ascDirectStart: "直连升华起点", ascPrereqLabel: "前置：",
+    statLinesFmt: (st) =>
+      `装备词缀：<strong style="color:var(--gold)">${st.total_records.toLocaleString()}</strong> 条（${st.category_count} 分类）<br/>` +
+      `装备底材：<strong style="color:var(--gold)">${(st.base_count || 0).toLocaleString()}</strong> 件（${(st.base_categories || []).length} 部位）｜ 瓦尔腐化附魔：<strong style="color:var(--gold)">${st.vaal_enchant_count || 0}</strong> 条 ｜ 常规工艺：<strong style="color:var(--gold)">${st.crafting_count || 0}</strong> 件<br/>` +
+      `传奇暗金：<strong style="color:var(--gold)">${st.unique_count}</strong> 件 ｜ 独立技能库：<strong style="color:var(--gold)">${st.skill_count}</strong> 条 ｜ 天赋树节点：<strong style="color:var(--gold)">${(st.passive_count || 0).toLocaleString()}</strong> 个`,
+  },
+  us: {
+    singleMode: "Single Agent", multiMode: "Multi-Expert",
+    concise: "Concise", detailed: "Detailed", clear: "Clear",
+    newConv: "New Chat", defaultConvTitle: "New Chat", settingsBtn: "Settings",
+    send: "Send", inputPh: "Ask about PoE2… (Enter to send, Shift+Enter for newline)",
+    tabs: { uniques: "Uniques", mods: "Mods", bases: "Bases", craft: "Crafting", skills: "Skills", tree: "Passive Tree", asc: "Ascendancy", anoint: "Anoints", logic: "Logic" },
+    welcomeTitle: "PoE2 Compendium & Build Workbench",
+    welcomeDesc: "Manage build chats on the left, query the local PoE2 database in the center, and jump directly to linked uniques, skill gems, and passive paths on the right.",
+    examples: [
+      "Which unique items grant damage scaling from Maximum Life?",
+      "Which skills have the highest damage effectiveness at level 40?",
+      "How many passive points to reach Eldritch Battery and Mind Over Matter from Witch start?",
+      "How can I generate as many Frenzy Charges as possible without consuming them?",
+    ],
+    atlasTitle: "PoE2 Compendium",
+    allOpt: "All", searchBtn: "Search",
+    uKwLabel: "Keywords (Name / Base / Mod)", uKwPh: "e.g. Winter's Bite or Cold Damage",
+    uTabLabel: "Category", uClsLabel: "Item Class", uTagLabel: "Custom Tag", uCultLabel: "Cultivated Only",
+    uMetaFmt: (n, tr) => `Showing ${n} uniques` + (tr ? " (top 60 shown; click card for details)" : " (click card for details)"),
+    snavApi: "Models & API", snavLimits: "Search & Agent Limits", snavStats: "Data & Updates",
+    queryBtn: "Search", filterBtn: "Filter",
+    modsKwLabel: "Keywords (space-separated)", modsKwPh: "e.g. Critical Strike Chance",
+    modsCatLabel: "Slot / Category", modsSrcLabel: "Source", modsTypeLabel: "Affix Type", modsMinLabel: "Min Value ≥",
+    affixPrefix: "Prefix", affixSuffix: "Suffix", affixCorrupted: "Corrupted", affixAugment: "Augment", affixBonded: "Bonded",
+    modsMetaInit: "Enter keywords to filter modifiers.",
+    modsMetaFmt: (r, g) => `Matched ${r} rows (${g} grouped)`,
+    thSource: "Source", thType: "Type", thModName: "Mod Name", thIlvl: "iLvl", thEffect: "Modifier Effect", thWeight: "Weight", thItems: "Item Classes",
+    basesKwLabel: "Keywords (Base Name / Implicit / Skill)", basesKwPh: "e.g. Projectile, Breach Ring, Ward…",
+    basesCatLabel: "Item Class", basesSortLabel: "Sort By", basesImpOnly: "With Implicit / Granted Skill Only",
+    sortReqDesc: "Req Level ↓", sortReqAsc: "Req Level ↑", sortDps: "Base Phys DPS ↓", sortArmour: "Armour ↓",
+    sortEvasion: "Evasion ↓", sortEs: "Energy Shield ↓", sortWard: "Ward ↓", sortCrit: "Crit Chance ↓",
+    sortAps: "Attack Speed ↓", sortBlock: "Block Chance ↓", sortSpirit: "Spirit ↓",
+    vaalToggle: "Vaal Corrupted Enchants ▾", vaalTitle: "Vaal Orb Corrupted Enchants", vaalSub: "Normal / Magic / Rare / Unique", collapseBtn: "Collapse ▴",
+    thBaseName: "Base Name", thSlot: "Slot", thLevel: "Lvl", thBaseProps: "Base Properties", thImplicit: "Implicit / Granted Skill",
+    basesMetaFmt: (n, tr) => `Matched ${n} base items` + (tr ? " (showing top 120; narrow filters for more)" : ""),
+    physDpsLabel: "Phys DPS",
+    craftKwLabel: "Keywords (Name / Omen / Effect)", craftKwPh: "e.g. Exalted, Omen, Desecrate…",
+    craftCatLabel: "Category", craftLoading: "Loading crafting items…",
+    thCraftItem: "Crafting Item", thCategory: "Category", thRestrict: "Restrictions", thOfficialDesc: "Official Description",
+    craftMetaFmt: (f, tot) => `Showing ${f} / ${tot} crafting items`,
+    skillsKwLabel: "Skill / Support Keywords (space-separated)", skillsKwPh: "e.g. Spark, Projectile, Chain…",
+    skillsCatLabel: "Gem Category", skillsColLabel: "Attribute",
+    tagbarTitle: "Tag Filters", tagbarNone: "No tags selected · Multi-select uses AND", resetFilterBtn: "Reset Filters",
+    skillsMetaInit: "Click any skill/gem card for full 1–40 level scaling and Supported By.",
+    treeSearchPh: "Search passive name / stat (e.g. Avatar of Fire, Crit)", treeResetBtn: "Reset View", treeFocusBtn: "Class Start", treeFsBtn: "Fullscreen",
+    legendAllocated: "Allocated", legendPath: "Path Preview", legendSearch: "Search Hit", legendAnoint: "Anoint Only", legendAvail: "Available",
+    legendHint: "Scroll to zoom · Drag to pan · Click to allocate/refund",
+    ascKwLabel: "Search Ascendancy / Base Class / Notable", ascKwPh: "e.g. Stormweaver, Titan, Archmage…",
+    backAscBtn: "← Back to Ascendancies", ascDetailHint: "Ordered by BFS depth & prerequisites from Ascendancy start",
+    ascMetaFmt: (f, tot) => `Matched ${f} / ${tot} ascendancies (click card for full tree & prerequisites)`,
+    anKwLabel: "Search Notable / Passive Effect", anKwPh: "e.g. Critical Damage, Maximum Mana, Movement Speed…",
+    anEmoLabel: "Filter by Liquid Emotions (space-separated)", anEmoPh: "e.g. Ire Guilt or Isolation",
+    anOnlyLabel: "Anoint-Only (17)", anEmosBtn: "27 Emotions", anLoading: "Loading Liquid Emotion anoint recipes…",
+    thNotable: "Notable", thRecipe: "3-Emotion Recipe", thPassiveEffect: "Passive Effect",
+    logicHint: "Injected into AI System Prompt on next turn after saving (output/custom_logic.md)", saveShortcutBtn: "Save (⌘S)",
+    resetDefaultsBtn: "Reset Defaults", saveCloseBtn: "Save & Close",
+    providersTitle: "Providers (each provider stores its own API Key independently)",
+    mainModelLabel: "Primary Model (select or type custom name)", fetchModelsBtn: "↻ Fetch Models",
+    mainModelPh: "e.g. gpt-5.4 / deepseek-v4-pro (custom name supported)",
+    fastModelLabel: "Fast Model (optional, speeds up multi-expert search; blank = use primary)",
+    fastModelPh: "Leave blank to reuse primary model",
+    ctxGroupTitle: "Context & Output Budget (saved locally, takes effect immediately)",
+    ctxWindowLabel: "Context Window (tokens)", maxOutLabel: "Max Output Tokens (0 = provider default)",
+    reqTimeoutLabel: "Request Timeout (seconds)",
+    limitsAgentTitle: "Agent Runtime Settings (saved to output/runtime_settings.json)",
+    tempLabel: "Temperature (0 = most deterministic)", reqToolFirstLabel: "Require Tool Call on First Step",
+    singleMaxStepsLabel: "Single Agent Max Steps (single_max_steps)", expertMaxStepsLabel: "Expert Max Steps (expert_max_steps)",
+    limitsStepNote: "Tool-step limit is governed by the steps above; increase for complex multi-step queries.",
+    limitsToolsTitle: "Database Tool Result Limits",
+    limUniquesLabel: "Uniques Limit (search_uniques)", limModsLabel: "Modifiers Limit (search_mods)",
+    limBasesLabel: "Bases Limit (search_bases)", limSkillsLabel: "Skills Limit (search_skills)",
+    limRankLabel: "Rank Skills Top N (rank_skills)", limPassivesLabel: "Passives Limit (search_passives)",
+    limAnointsLabel: "Anoints Limit (search_anoints)", limKeywordsLabel: "Keywords Limit (search_keywords)",
+    limitsMechTitle: "Deterministic Mechanism Search Limits (search_mechanism)",
+    limMechUniquesLabel: "Mechanism · Uniques", limMechModsLabel: "Mechanism · Modifiers", limMechSkillsLabel: "Mechanism · Skills",
+    statsUpdateTitle: "Version & One-Click Update (GitHub Releases)", curVerLabel: "Current Version: ",
+    checkUpdBtn: "Check for Updates", applyUpdBtn: "Update & Restart",
+    preserveFilesLabel: "Preserve personal files (.env / runtime settings / unique tags / custom_logic.md)",
+    shortcutTitle: "Desktop Launcher Shortcut", shortcutDesc: "Create a desktop shortcut with the P2F icon for macOS / Windows / Linux.",
+    createShortcutBtn: "Create Desktop Shortcut", statsDbTitle: "Loaded Local Database",
+    statsBottomNote: "All parameters are saved in output/runtime_settings.json and take effect on the next turn.",
+    docTitle: "P2F · PoE2 Foundry — Compendium & AI Agent",
+    treeHudPassives: (s, tot, rem) => `Passives <strong>${s}</strong> / ${tot} · ${rem} left`,
+    treeHudAsc: (s, tot) => `Ascendancy <strong>${s}</strong> / ${tot}`,
+    treePanelBtn: "Planner", treeStatusHint: "Click to allocate/refund · Cyan dashed = Anoint-only · Scroll to zoom",
+    skillsMetaFmt: (m, tot) => `Matched ${m} / ${tot} skills/gems (click card for 1–40 scaling)`,
+    anMetaFmt: (m, tot) => `Matched ${m} / ${tot} anoint recipes` + (m > 100 ? " (top 100 shown)" : ""),
+    anOnlyBadge: "★ Anoint-Only", nodesUnit: "nodes",
+    backUniquesBtn: "← Back to Uniques", uniqueHoverHint: "Hover underlined skills/keywords for details",
+    corruptedBadge: "Corrupted", customTagsHint: "Custom Tags (synced to AI search)", poe2dbOrigLink: "poe2db ↗", poe2dbLink: "poe2db ↗",
+    backSkillsBtn: "← Back to Skills", skillDetailHint: "Full level 1–40 scaling, Recommended Supports & Supported By",
+    tagsLabel: "Tags: ", qualityLabel: "Quality: ", recSupTitle: "Recommended Support Gems", levelTableTitle: (n) => `Level Scaling (${n} levels)`,
+    supByTitle: (n) => `Supported By (${n})`, supGemTitle: (n) => `Supported Skills (${n})`, filterGemPh: "Filter gem name…",
+    ascLabel: "Ascendancy: ", classLabel: "Class: ", ascNodesLabel: "Nodes: ", ascHoverHint: "Hover nodes to view stats", closeEscBtn: "Close (Esc)",
+    plannerTitle: "Build Planner", passivesLabel: "Passives", ascPointsLabel: "Ascendancy", noAscLabel: "No Ascendancy",
+    allocCompLabel: "Allocated Breakdown", noAllocYet: "No nodes allocated", activeBonusesLabel: "Active Bonuses",
+    bonusesSummaryEmpty: "Allocate passives to see combined stats and modifiers in real time.",
+    nodeDetailLabel: "Node Details", nodeDetailEmpty: "Hover a node to inspect stats; click to allocate/refund.",
+    exportBuildBtn: "Export", importBuildBtn: "Import", copyLinkBtn: "Copy Link", clearAllocBtn: "Clear",
+    customInputOpt: "Custom input…",
+    skCatSkill: "Skill Gem", skCatSup: "Support Gem", skCatSpirit: "Spirit / Buff Gem",
+    skColStr: "Strength (Red)", skColDex: "Dexterity (Green)", skColInt: "Intelligence (Blue)",
+    peAddTitle: "Add Custom Provider", peNameLabel: "Name (shown on provider button)", peNamePh: "e.g. My Proxy / Local Ollama",
+    peDefModelLabel: "Default Model (optional)", peKeyLabel: "API Key (optional, bound to this provider)",
+    peModelsLabel: "Model List (optional, comma-separated)", peSaveUseBtn: "Save & Use", peTestBtn: "Test / Fetch Models", cancelBtn: "Cancel",
+    manualUrlBtn: "Manual URL", addCustomProvBtn: "+ Custom Provider",
+    vaadinToggleClose: "Collapse Vaal Enchants ▴", vaalTitlePrefix: "Vaal Corrupted Enchants", vaalEmpty: "No Vaal corrupted enchants for this slot.",
+    addTagPh: "+ Add tag & Enter", addTagBtn: "+ Add",
+    logicLoadedFmt: (n) => `Loaded (${n} chars)`, upToDateFmt: (v) => `Up to date (latest v${v})`,
+    ascStartNode: "Start Node", ascDepthLabel: "Depth", ascDirectStart: "Direct from Ascendancy Start", ascPrereqLabel: "Prereq: ",
+    statLinesFmt: (st) =>
+      `Modifiers: <strong style="color:var(--gold)">${st.total_records.toLocaleString()}</strong> (${st.category_count} categories)<br/>` +
+      `Base Items: <strong style="color:var(--gold)">${(st.base_count || 0).toLocaleString()}</strong> ｜ Vaal Enchants: <strong style="color:var(--gold)">${st.vaal_enchant_count || 0}</strong> ｜ Crafting: <strong style="color:var(--gold)">${st.crafting_count || 0}</strong><br/>` +
+      `Uniques: <strong style="color:var(--gold)">${st.unique_count}</strong> ｜ Skills: <strong style="color:var(--gold)">${st.skill_count}</strong> ｜ Passives: <strong style="color:var(--gold)">${(st.passive_count || 0).toLocaleString()}</strong>`,
+  },
+  tw: {
+    singleMode: "經典單 Agent", multiMode: "多專家深度構築",
+    concise: "精簡", detailed: "詳細", clear: "清空",
+    newConv: "新建對話", defaultConvTitle: "新對話", settingsBtn: "設定中心",
+    send: "發送", inputPh: "輸入 PoE2 問題…（Enter 發送，Shift+Enter 換行）",
+    tabs: { uniques: "傳奇", mods: "詞綴", bases: "底材", craft: "工藝", skills: "技能", tree: "天賦樹", asc: "昇華", anoint: "塗油", logic: "邏輯" },
+    welcomeTitle: "裝備圖鑑與構築推演工作台",
+    welcomeDesc: "左側管理多組構築對話，中間向 AI 發起精確查庫與機制推演；回覆中提及的傳奇、技能寶石與天賦路線將自動聯動右側圖鑑與互動式天賦規劃器。",
+    examples: [
+      "哪些裝備能透過堆疊生命值獲得輸出？",
+      "什麼技能40級時候的傷害倍率最高？",
+      "從女巫起點同時點出異能魔力和心靈昇華需要多少天賦點？",
+      "有什麼辦法盡可能獲得更多狂怒球並且不消耗狂怒球",
+    ],
+    atlasTitle: "PoE2 圖鑑",
+    allOpt: "全部", searchBtn: "搜尋",
+    uKwLabel: "關鍵字（裝備名/底材/詞綴）", uKwPh: "如：寒冬嚙蝕 或 冰霜傷害",
+    uTabLabel: "大類", uClsLabel: "子分類", uTagLabel: "自訂標籤", uCultLabel: "僅 Cultivated",
+    uMetaFmt: (n, tr) => `共 ${n} 件傳奇` + (tr ? "（顯示前 60 件，點擊卡片看詳情）" : "（點擊卡片看遊戲內詳情與懸停技能）"),
+    snavApi: "模型與 API", snavLimits: "檢索與 Agent 上限", snavStats: "資料與線上更新",
+    queryBtn: "查詢", filterBtn: "篩選",
+    modsKwLabel: "關鍵字（空格分隔）", modsKwPh: "如：暴擊率 提高",
+    modsCatLabel: "部位", modsSrcLabel: "來源", modsTypeLabel: "前後綴", modsMinLabel: "數值 ≥",
+    affixPrefix: "前綴", affixSuffix: "後綴", affixCorrupted: "已腐化", affixAugment: "增幅器", affixBonded: "綁定詞綴",
+    modsMetaInit: "輸入關鍵字篩選詞綴。",
+    modsMetaFmt: (r, g) => `命中 ${r} 條，聚合後 ${g} 條`,
+    thSource: "來源", thType: "類型", thModName: "詞綴名", thIlvl: "物等", thEffect: "詞條效果", thWeight: "權重", thItems: "可出裝備",
+    basesKwLabel: "關鍵字（底材名 / 基底詞綴 / 自帶技能）", basesKwPh: "如：投射物、裂隙戒指、符文結界…",
+    basesCatLabel: "具體部位", basesSortLabel: "排序方式", basesImpOnly: "僅看帶固有詞綴 / 自帶技能",
+    sortReqDesc: "需求等級 ↓", sortReqAsc: "需求等級 ↑", sortDps: "基礎物理 DPS ↓", sortArmour: "護甲 ↓",
+    sortEvasion: "閃避值 ↓", sortEs: "能量護盾 ↓", sortWard: "符文結界 ↓", sortCrit: "暴擊率 ↓",
+    sortAps: "攻速 ↓", sortBlock: "格擋機率 ↓", sortSpirit: "精魂 ↓",
+    vaalToggle: "瓦爾腐化附魔池 ▾", vaalTitle: "瓦爾寶珠腐化附魔", vaalSub: "普通/魔法/稀有/傳奇共用", collapseBtn: "收起 ▴",
+    thBaseName: "底材名", thSlot: "部位", thLevel: "等級", thBaseProps: "基礎面板屬性", thImplicit: "固有詞綴 / 自帶技能",
+    basesMetaFmt: (n, tr) => `共命中 ${n} 件底材` + (tr ? "（顯示前 120 件，可進一步篩選）" : ""),
+    physDpsLabel: "物理 DPS",
+    craftKwLabel: "關鍵字（工藝名 / 預兆 / 效果）", craftKwPh: "如：崇高、預兆、褻瀆…",
+    craftCatLabel: "工藝分類", craftLoading: "載入常規工藝物品中…",
+    thCraftItem: "工藝物品", thCategory: "分類", thRestrict: "適用限制", thOfficialDesc: "官方效果與說明",
+    craftMetaFmt: (f, tot) => `共 ${f} / ${tot} 件常規工藝物品`,
+    skillsKwLabel: "技能/輔助寶石關鍵字（空格分隔）", skillsKwPh: "如：電球、暴擊、投射物 連鎖…",
+    skillsCatLabel: "寶石大類", skillsColLabel: "顏色屬性",
+    tagbarTitle: "關鍵字標籤", tagbarNone: "未選擇標籤 · 可多選，同時命中才算數", resetFilterBtn: "重置篩選",
+    skillsMetaInit: "點擊任意技能/寶石卡片進入詳情頁（含 1—40 級數值表與 Supported By）。",
+    treeSearchPh: "搜天賦名 / 詞條（如 火之化身、異能魔力、暴擊）", treeResetBtn: "重置視角", treeFocusBtn: "回到起點", treeFsBtn: "全螢幕",
+    legendAllocated: "已加點", legendPath: "路徑預覽", legendSearch: "搜尋命中", legendAnoint: "塗油專屬", legendAvail: "可加點",
+    legendHint: "滾輪縮放 · 拖曳平移 · 點擊加點/退點",
+    ascKwLabel: "搜尋昇華職業 / 基礎職業 / 昇華天賦詞條", ascKwPh: "如：風暴編織者、泰坦、大法師…",
+    backAscBtn: "← 返回昇華列表", ascDetailHint: "按昇華起點 BFS 深度與前置依賴排列",
+    ascMetaFmt: (f, tot) => `共匹配 ${f} / ${tot} 個昇華職業（點擊卡片查看完整天賦與前置鏈）`,
+    anKwLabel: "搜尋核心天賦名 / 詞條效果", anKwPh: "如：暴擊傷害、魔力上限、移動速度…",
+    anEmoLabel: "按液態情感材料篩選（空格分隔）", anEmoPh: "如：憤怒 內疚 或 孤立",
+    anOnlyLabel: "僅塗油專屬(17)", anEmosBtn: "27種情感", anLoading: "正在載入液態情感塗油配方…",
+    thNotable: "核心天賦", thRecipe: "3 瓶液態情感配方", thPassiveEffect: "天賦效果",
+    logicHint: "注入 AI System Prompt，儲存後下一輪對話生效（output/custom_logic.md）", saveShortcutBtn: "儲存 (⌘S)",
+    resetDefaultsBtn: "恢復預設參數", saveCloseBtn: "儲存參數並關閉",
+    providersTitle: "服務商（每個服務商各自獨立儲存 API Key，切換不會串用）",
+    mainModelLabel: "主模型 Model（下拉選擇或下方自訂）", fetchModelsBtn: "↻ 拉取介面可用模型",
+    mainModelPh: "deepseek-v4-pro（也可手動輸入任意模型名）",
+    fastModelLabel: "快速模型 Fast Model（選填，多專家查庫提速用，留空則全部用主模型）",
+    fastModelPh: "留空複用主模型",
+    ctxGroupTitle: "模型上下文與輸出（本地預算，改完點底部「儲存參數並關閉」立即生效）",
+    ctxWindowLabel: "上下文視窗 context_window（tokens）", maxOutLabel: "單次最大輸出 max_output_tokens（0 = 交給服務商）",
+    reqTimeoutLabel: "請求逾時 request_timeout_sec（秒）",
+    limitsAgentTitle: "Agent 運行參數（儲存至本地 output/runtime_settings.json）",
+    tempLabel: "取樣溫度 Temperature（0 最穩定）", reqToolFirstLabel: "首步強制查庫（防幻覺）",
+    singleMaxStepsLabel: "單 Agent 最大輪次 (single_max_steps)", expertMaxStepsLabel: "多專家單人最大輪次 (expert_max_steps)",
+    limitsStepNote: "「工具呼叫輪次超過上限」由上述兩項控制；調大可支援更複雜查詢。",
+    limitsToolsTitle: "各資料庫工具回傳筆數上限",
+    limUniquesLabel: "傳奇檢索上限 (search_uniques)", limModsLabel: "詞綴檢索上限 (search_mods)",
+    limBasesLabel: "底材檢索上限 (search_bases)", limSkillsLabel: "技能檢索上限 (search_skills)",
+    limRankLabel: "技能等級排行前 N 名 (rank_skills)", limPassivesLabel: "天賦樹搜尋上限 (search_passives)",
+    limAnointsLabel: "塗油配方上限 (search_anoints)", limKeywordsLabel: "機制詞典上限 (search_keywords)",
+    limitsMechTitle: "確定性機制檢索上限 (search_mechanism)",
+    limMechUniquesLabel: "機制檢索 · 傳奇上限", limMechModsLabel: "機制檢索 · 詞綴上限", limMechSkillsLabel: "機制檢索 · 技能上限",
+    statsUpdateTitle: "版本與一鍵線上更新（GitHub Releases）", curVerLabel: "目前版本：",
+    checkUpdBtn: "檢查更新", applyUpdBtn: "一鍵更新並重啟",
+    preserveFilesLabel: "更新時保護我的個人檔案（.env / 運行參數 / 傳奇標籤 / custom_logic.md）",
+    shortcutTitle: "桌面快捷啟動", shortcutDesc: "自動識別 macOS / Windows / Linux，在桌面產生帶 P2F 圖示的啟動捷徑。",
+    createShortcutBtn: "在桌面建立啟動圖示", statsDbTitle: "已載入本地資料庫",
+    statsBottomNote: "所有參數儲存在 output/runtime_settings.json，修改後立即生效。",
+    docTitle: "P2F · PoE2 Foundry — 裝備圖鑑 & AI Agent",
+    treeHudPassives: (s, tot, rem) => `天賦 <strong>${s}</strong> / ${tot} · 剩 ${rem}`,
+    treeHudAsc: (s, tot) => `昇華 <strong>${s}</strong> / ${tot}`,
+    treePanelBtn: "規劃面板", treeStatusHint: "點擊節點加點，再點一次退點 · 青色虛線為塗油專屬 · 滾輪縮放",
+    skillsMetaFmt: (m, tot) => `共命中 ${m} / ${tot} 個寶石/技能 ｜ 全部顯示（點擊卡片查看詳情）`,
+    anMetaFmt: (m, tot) => `共命中 ${m} / ${tot} 條塗油配方` + (m > 100 ? "（顯示前 100 條）" : ""),
+    anOnlyBadge: "★ 僅塗油專屬", nodesUnit: "節點",
+    backUniquesBtn: "← 返回傳奇列表", uniqueHoverHint: "滑鼠懸停在帶底線的技能/機制詞上可查看詳情",
+    corruptedBadge: "已腐化", customTagsHint: "手動自訂標籤（同步給 AI 檢索）", poe2dbOrigLink: "編年史原頁 ↗", poe2dbLink: "編年史 ↗",
+    backSkillsBtn: "← 返回技能列表", skillDetailHint: "包含完整等級數值表、推薦輔助與 Supported By",
+    tagsLabel: "標籤：", qualityLabel: "品質額外效果：", recSupTitle: "推薦輔助寶石", levelTableTitle: (n) => `等級數值表（共 ${n} 級）`,
+    supByTitle: (n) => `可連輔助寶石（${n}）`, supGemTitle: (n) => `可輔助技能（${n}）`, filterGemPh: "篩選寶石名稱…",
+    ascLabel: "昇華：", classLabel: "角色：", ascNodesLabel: "昇華節點：", ascHoverHint: "滑鼠移到節點查看天賦效果", closeEscBtn: "關閉 (Esc)",
+    plannerTitle: "構築規劃", passivesLabel: "天賦點", ascPointsLabel: "昇華點", noAscLabel: "未選擇昇華",
+    allocCompLabel: "已加點構成", noAllocYet: "還沒加點", activeBonusesLabel: "已啟用加成",
+    bonusesSummaryEmpty: "點天賦後，這裡會即時彙總所有已加點提供的屬性與詞條。",
+    nodeDetailLabel: "節點詳情", nodeDetailEmpty: "把滑鼠移到節點看詞條；點擊節點加點，再點一次退點。",
+    exportBuildBtn: "匯出構築", importBuildBtn: "匯入構築", copyLinkBtn: "複製連結", clearAllocBtn: "清空加點",
+    customInputOpt: "自訂輸入…",
+    skCatSkill: "技能寶石", skCatSup: "輔助寶石", skCatSpirit: "精魂/增益寶石",
+    skColStr: "力量(紅)", skColDex: "敏捷(綠)", skColInt: "智慧(藍)",
+    peAddTitle: "新增自訂服務商", peNameLabel: "名稱（顯示在服務商按鈕上）", peNamePh: "例如 我的中轉站 / Ollama 本地",
+    peDefModelLabel: "預設模型（選填）", peKeyLabel: "API Key（選填，僅綁定此服務商）",
+    peModelsLabel: "模型列表（選填，逗號分隔）", peSaveUseBtn: "儲存並使用", peTestBtn: "測試連線 / 拉模型", cancelBtn: "取消",
+    manualUrlBtn: "手動 URL", addCustomProvBtn: "＋ 自訂服務商",
+    vaadinToggleClose: "收起瓦爾腐化池 ▴", vaalTitlePrefix: "瓦爾寶珠腐化附魔", vaalEmpty: "該部位暫無瓦爾腐化附魔紀錄。",
+    addTagPh: "+ 輸入標籤Enter", addTagBtn: "+ 新增",
+    logicLoadedFmt: (n) => `已載入（${n} 字）`, upToDateFmt: (v) => `已是最新（線上 v${v}）`,
+    ascStartNode: "起點節點", ascDepthLabel: "深度", ascDirectStart: "直連昇華起點", ascPrereqLabel: "前置：",
+    statLinesFmt: (st) =>
+      `裝備詞綴：<strong style="color:var(--gold)">${st.total_records.toLocaleString()}</strong> 條（${st.category_count} 分類）<br/>` +
+      `裝備底材：<strong style="color:var(--gold)">${(st.base_count || 0).toLocaleString()}</strong> 件 ｜ 瓦爾腐化附魔：<strong style="color:var(--gold)">${st.vaal_enchant_count || 0}</strong> 條 ｜ 常規工藝：<strong style="color:var(--gold)">${st.crafting_count || 0}</strong> 件<br/>` +
+      `傳奇裝備：<strong style="color:var(--gold)">${st.unique_count}</strong> 件 ｜ 獨立技能庫：<strong style="color:var(--gold)">${st.skill_count}</strong> 條 ｜ 天賦樹節點：<strong style="color:var(--gold)">${(st.passive_count || 0).toLocaleString()}</strong> 個`,
+  },
+  kr: {
+    singleMode: "단일 에이전트", multiMode: "다중 전문가",
+    concise: "간결", detailed: "상세", clear: "비우기",
+    newConv: "새 대화", defaultConvTitle: "새 대화", settingsBtn: "설정",
+    send: "전송", inputPh: "PoE2 질문을 입력하세요… (Enter 전송, Shift+Enter 줄바꿈)",
+    tabs: { uniques: "고유", mods: "모드", bases: "베이스", craft: "제작", skills: "스킬", tree: "패시브 트리", asc: "전직", anoint: "성유", logic: "로직" },
+    welcomeTitle: "PoE2 도감 및 빌드 워크벤치",
+    welcomeDesc: "왼쪽에서 빌드 대화를 관리하고, 가운데에서 로컬 PoE2 DB를 조회하며, 답변에 언급된 고유 아이템·스킬 젬·패시브 경로를 오른쪽 도감과 바로 연동합니다.",
+    examples: [
+      "최대 생명력 비례 피해 증가 효과를 주는 고유 아이템은 무엇인가요?",
+      "40레벨 기준 피해 효율이 가장 높은 스킬은 무엇인가요?",
+      "위치 시작점에서 엘드리치 배터리와 물질 초월을 동시에 찍으려면 포인트가 몇 개 필요한가요?",
+      "격분 충전을 소모하지 않고 최대한 많이 획득하는 방법이 있나요?",
+    ],
+    atlasTitle: "PoE2 도감",
+    allOpt: "전체", searchBtn: "검색",
+    uKwLabel: "키워드 (이름 / 베이스 / 모드)", uKwPh: "예: 겨울의 추위 또는 냉기 피해",
+    uTabLabel: "분류", uClsLabel: "아이템 유형", uTagLabel: "사용자 태그", uCultLabel: "Cultivated만",
+    uMetaFmt: (n, tr) => `총 ${n}개 고유 아이템` + (tr ? " (상위 60개 표시, 카드 클릭 시 상세 보기)" : " (카드 클릭 시 상세 보기)"),
+    snavApi: "모델 및 API", snavLimits: "검색 및 에이전트 제한", snavStats: "데이터 및 업데이트",
+    queryBtn: "조회", filterBtn: "필터",
+    modsKwLabel: "키워드 (공백으로 구분)", modsKwPh: "예: 치명타 확률",
+    modsCatLabel: "부위", modsSrcLabel: "출처", modsTypeLabel: "접두/접미", modsMinLabel: "수치 ≥",
+    affixPrefix: "접두어", affixSuffix: "접미어", affixCorrupted: "타락", affixAugment: "증강", affixBonded: "결속",
+    modsMetaInit: "모드를 필터링할 키워드를 입력하세요.",
+    modsMetaFmt: (r, g) => `${r}개 행 일치 (${g}개 그룹)`,
+    thSource: "출처", thType: "유형", thModName: "모드명", thIlvl: "레벨", thEffect: "효과", thWeight: "가중치", thItems: "적용 부위",
+    basesKwLabel: "키워드 (베이스명 / 고정 옵션 / 스킬)", basesKwPh: "예: 투사체, 균열 반지, 수호…",
+    basesCatLabel: "세부 부위", basesSortLabel: "정렬 기준", basesImpOnly: "고정 옵션 / 부여 스킬만 보기",
+    sortReqDesc: "요구 레벨 ↓", sortReqAsc: "요구 레벨 ↑", sortDps: "기본 물리 DPS ↓", sortArmour: "방어도 ↓",
+    sortEvasion: "회피 ↓", sortEs: "에너지 보호막 ↓", sortWard: "수호 ↓", sortCrit: "치명타 확률 ↓",
+    sortAps: "공격 속도 ↓", sortBlock: "막기 확률 ↓", sortSpirit: "정신력 ↓",
+    vaalToggle: "바알 타락 인챈트 ▾", vaalTitle: "바알 오브 타락 인챈트", vaalSub: "일반/마법/희귀/고유 공용", collapseBtn: "접기 ▴",
+    thBaseName: "베이스명", thSlot: "부위", thLevel: "레벨", thBaseProps: "기본 능력치", thImplicit: "고정 옵션 / 부여 스킬",
+    basesMetaFmt: (n, tr) => `총 ${n}개 베이스 일치` + (tr ? " (상위 120개 표시)" : ""),
+    physDpsLabel: "물리 DPS",
+    craftKwLabel: "키워드 (제작 아이템 / 징조 / 효과)", craftKwPh: "예: 엑잘티드, 징조, 신성모독…",
+    craftCatLabel: "분류", craftLoading: "제작 아이템 불러오는 중…",
+    thCraftItem: "제작 아이템", thCategory: "분류", thRestrict: "제한 사항", thOfficialDesc: "공식 효과 및 설명",
+    craftMetaFmt: (f, tot) => `총 ${f} / ${tot}개 제작 아이템`,
+    skillsKwLabel: "스킬/보조 젬 키워드 (공백 구분)", skillsKwPh: "예: 스파크, 투사체, 연쇄…",
+    skillsCatLabel: "젬 분류", skillsColLabel: "속성",
+    tagbarTitle: "태그 필터", tagbarNone: "선택된 태그 없음 · 다중 선택 AND", resetFilterBtn: "필터 초기화",
+    skillsMetaInit: "스킬/젬 카드를 클릭하면 1–40레벨 수치표와 보조 젬 정보를 볼 수 있습니다.",
+    treeSearchPh: "패시브 이름 / 옵션 검색 (예: 불의 화신, 치명타)", treeResetBtn: "시점 초기화", treeFocusBtn: "시작점 이동", treeFsBtn: "전체 화면",
+    legendAllocated: "적용됨", legendPath: "경로 미리보기", legendSearch: "검색 일치", legendAnoint: "성유 전용", legendAvail: "선택 가능",
+    legendHint: "스크롤 확대/축소 · 드래그 이동 · 클릭 적용/해제",
+    ascKwLabel: "전직 / 기본 직업 / 전직 패시브 검색", ascKwPh: "예: 스톰위버, 타이탄, 대마법사…",
+    backAscBtn: "← 전직 목록으로", ascDetailHint: "전직 시작점 기준 BFS 깊이 및 선행 노드 순 정렬",
+    ascMetaFmt: (f, tot) => `${f} / ${tot}개 전직 클래스 일치 (카드 클릭 시 상세 보기)`,
+    anKwLabel: "주요 패시브 / 효과 검색", anKwPh: "예: 치명타 피해, 최대 마나, 이동 속도…",
+    anEmoLabel: "액체 감정 재료 필터 (공백 구분)", anEmoPh: "예: 분노 죄책감 또는 고립",
+    anOnlyLabel: "성유 전용만 (17)", anEmosBtn: "감정 27종", anLoading: "성유 레시피 불러오는 중…",
+    thNotable: "주요 패시브", thRecipe: "액체 감정 3개 조합", thPassiveEffect: "패시브 효과",
+    logicHint: "저장 시 다음 대화부터 AI System Prompt에 반영됩니다 (output/custom_logic.md)", saveShortcutBtn: "저장 (⌘S)",
+    resetDefaultsBtn: "기본값 복원", saveCloseBtn: "저장 후 닫기",
+    providersTitle: "공급자 (각 공급자별로 API Key가 독립 저장됩니다)",
+    mainModelLabel: "기본 모델 Model (선택 또는 직접 입력)", fetchModelsBtn: "↻ 모델 목록 불러오기",
+    mainModelPh: "예: gpt-5.4 / deepseek-v4-pro (직접 입력 가능)",
+    fastModelLabel: "빠른 모델 Fast Model (선택, 다중 전문가 가속용)",
+    fastModelPh: "비워두면 기본 모델 사용",
+    ctxGroupTitle: "컨텍스트 및 출력 예산 (로컬 설정, 저장 시 즉시 적용)",
+    ctxWindowLabel: "컨텍스트 윈도우 (tokens)", maxOutLabel: "최대 출력 토큰 (0 = 공급자 기본값)",
+    reqTimeoutLabel: "요청 시간 제한 (초)",
+    limitsAgentTitle: "에이전트 실행 설정 (output/runtime_settings.json에 저장)",
+    tempLabel: "Temperature (0 = 가장 일관됨)", reqToolFirstLabel: "첫 단계 도구 호출 강제",
+    singleMaxStepsLabel: "단일 에이전트 최대 단계 (single_max_steps)", expertMaxStepsLabel: "전문가 최대 단계 (expert_max_steps)",
+    limitsStepNote: "도구 호출 횟수 제한은 위 두 설정을 따릅니다.",
+    limitsToolsTitle: "데이터베이스 도구 반환 개수 제한",
+    limUniquesLabel: "고유 아이템 상한 (search_uniques)", limModsLabel: "모드 상한 (search_mods)",
+    limBasesLabel: "베이스 상한 (search_bases)", limSkillsLabel: "스킬 상한 (search_skills)",
+    limRankLabel: "스킬 순위 상위 N (rank_skills)", limPassivesLabel: "패시브 검색 상한 (search_passives)",
+    limAnointsLabel: "성유 레시피 상한 (search_anoints)", limKeywordsLabel: "키워드 상한 (search_keywords)",
+    limitsMechTitle: "메커니즘 검색 상한 (search_mechanism)",
+    limMechUniquesLabel: "메커니즘 · 고유 아이템", limMechModsLabel: "메커니즘 · 모드", limMechSkillsLabel: "메커니즘 · 스킬",
+    statsUpdateTitle: "버전 및 원클릭 업데이트 (GitHub Releases)", curVerLabel: "현재 버전: ",
+    checkUpdBtn: "업데이트 확인", applyUpdBtn: "업데이트 및 재시작",
+    preserveFilesLabel: "업데이트 시 개인 파일 보호 (.env / 설정 / 태그 / custom_logic.md)",
+    shortcutTitle: "바탕화면 바로가기", shortcutDesc: "macOS / Windows / Linux 바탕화면에 P2F 아이콘 바로가기를 생성합니다.",
+    createShortcutBtn: "바탕화면 바로가기 생성", statsDbTitle: "로드된 로컬 데이터베이스",
+    statsBottomNote: "모든 설정은 output/runtime_settings.json에 저장되며 다음 대화부터 즉시 적용됩니다.",
+    docTitle: "P2F · PoE2 Foundry — 도감 & AI 에이전트",
+    treeHudPassives: (s, tot, rem) => `패시브 <strong>${s}</strong> / ${tot} · 남은 포인트 ${rem}`,
+    treeHudAsc: (s, tot) => `전직 <strong>${s}</strong> / ${tot}`,
+    treePanelBtn: "플래너", treeStatusHint: "클릭하여 적용/해제 · 청록 점선 = 성유 전용 · 스크롤 확대/축소",
+    skillsMetaFmt: (m, tot) => `${m} / ${tot}개 스킬/젬 일치 (카드 클릭 시 상세 보기)`,
+    anMetaFmt: (m, tot) => `${m} / ${tot}개 성유 레시피 일치` + (m > 100 ? " (상위 100개 표시)" : ""),
+    anOnlyBadge: "★ 성유 전용", nodesUnit: "노드",
+    backUniquesBtn: "← 고유 목록으로", uniqueHoverHint: "밑줄 친 스킬/키워드에 마우스를 올리면 상세 정보를 볼 수 있습니다",
+    corruptedBadge: "타락함", customTagsHint: "사용자 태그 (AI 검색에 동기화)", poe2dbOrigLink: "poe2db ↗", poe2dbLink: "poe2db ↗",
+    backSkillsBtn: "← 스킬 목록으로", skillDetailHint: "1–40레벨 수치표, 추천 보조 젬 및 Supported By 포함",
+    tagsLabel: "태그: ", qualityLabel: "퀄리티: ", recSupTitle: "추천 보조 젬", levelTableTitle: (n) => `레벨 수치표 (${n}레벨)`,
+    supByTitle: (n) => `연결 가능 보조 젬 (${n})`, supGemTitle: (n) => `보조 가능 스킬 (${n})`, filterGemPh: "젬 이름 필터…",
+    ascLabel: "전직: ", classLabel: "클래스: ", ascNodesLabel: "노드: ", ascHoverHint: "노드에 마우스를 올려 효과 보기", closeEscBtn: "닫기 (Esc)",
+    plannerTitle: "빌드 플래너", passivesLabel: "패시브 포인트", ascPointsLabel: "전직 포인트", noAscLabel: "전직 미선택",
+    allocCompLabel: "적용 노드 구성", noAllocYet: "적용된 노드 없음", activeBonusesLabel: "활성화된 보너스",
+    bonusesSummaryEmpty: "패시브를 선택하면 누적 스탯이 실시간으로 합산됩니다.",
+    nodeDetailLabel: "노드 상세", nodeDetailEmpty: "노드에 마우스를 올려 효과를 확인하세요.",
+    exportBuildBtn: "내보내기", importBuildBtn: "가져오기", copyLinkBtn: "링크 복사", clearAllocBtn: "초기화",
+    customInputOpt: "직접 입력…",
+    skCatSkill: "스킬 젬", skCatSup: "보조 젬", skCatSpirit: "정신력/버프 젬",
+    skColStr: "힘 (빨강)", skColDex: "민첩 (초록)", skColInt: "지능 (파랑)",
+    peAddTitle: "사용자 공급자 추가", peNameLabel: "이름 (버튼에 표시)", peNamePh: "예: 로컬 Ollama",
+    peDefModelLabel: "기본 모델 (선택)", peKeyLabel: "API Key (선택, 이 공급자 전용)",
+    peModelsLabel: "모델 목록 (선택, 쉼표 구분)", peSaveUseBtn: "저장 및 사용", peTestBtn: "연결 테스트", cancelBtn: "취소",
+    manualUrlBtn: "직접 URL", addCustomProvBtn: "+ 공급자 추가",
+    vaadinToggleClose: "바알 인챈트 접기 ▴", vaalTitlePrefix: "바알 오브 타락 인챈트", vaalEmpty: "해당 부위의 바알 인챈트 기록이 없습니다.",
+    addTagPh: "+ 태그 입력 후 Enter", addTagBtn: "+ 추가",
+    logicLoadedFmt: (n) => `로드됨 (${n}자)`, upToDateFmt: (v) => `최신 버전 (v${v})`,
+    ascStartNode: "시작 노드", ascDepthLabel: "깊이", ascDirectStart: "전직 시작점 직결", ascPrereqLabel: "선행: ",
+    statLinesFmt: (st) =>
+      `모드: <strong style="color:var(--gold)">${st.total_records.toLocaleString()}</strong>개 (${st.category_count}개 분류)<br/>` +
+      `베이스: <strong style="color:var(--gold)">${(st.base_count || 0).toLocaleString()}</strong>개 ｜ 바알 인챈트: <strong style="color:var(--gold)">${st.vaal_enchant_count || 0}</strong>개 ｜ 제작: <strong style="color:var(--gold)">${st.crafting_count || 0}</strong>개<br/>` +
+      `고유 아이템: <strong style="color:var(--gold)">${st.unique_count}</strong>개 ｜ 스킬: <strong style="color:var(--gold)">${st.skill_count}</strong>개 ｜ 패시브: <strong style="color:var(--gold)">${(st.passive_count || 0).toLocaleString()}</strong>개`,
+  },
+};
+
+function apiUrl(path) {
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}lang=${encodeURIComponent(ACTIVE_LANG)}`;
+}
+
+function applyUiI18n(lang) {
+  const t = UI_I18N[lang] || UI_I18N.cn;
+  document.documentElement.lang = { cn: "zh-CN", us: "en", tw: "zh-TW", kr: "ko" }[lang] || "zh-CN";
+  const langSel = document.getElementById("lang-select");
+  if (langSel) langSel.value = lang;
+  const btnCn = document.getElementById("lang-btn-cn");
+  const btnUs = document.getElementById("lang-btn-us");
+  if (btnCn) btnCn.classList.toggle("active", lang !== "us");
+  if (btnUs) btnUs.classList.toggle("active", lang === "us");
+  // 同步静态筛选下拉框的 value 到对应语言库值
+  const isEn = (lang === "us");
+  const syncSelectVals = (id, pairs) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    pairs.forEach(([idx, zhVal, enVal]) => {
+      if (sel.options[idx]) sel.options[idx].value = isEn ? enVal : zhVal;
+    });
+  };
+  syncSelectVals("s-type", [
+    [1, "前缀", "Prefix"],
+    [2, "后缀", "Suffix"],
+    [3, "被腐化", "Corrupted"],
+    [4, "增幅器", "Socketable"],
+    [5, "绑定词缀", "Bonded"],
+  ]);
+  syncSelectVals("sk-cat", [
+    [1, "技能宝石", "Skill Gem"],
+    [2, "辅助宝石", "Support Gem"],
+    [3, "精神/增益宝石", "Spirit/Buff Gem"],
+  ]);
+  syncSelectVals("sk-col", [
+    [1, "力量(红)", "Strength (Red)"],
+    [2, "敏捷(绿)", "Dexterity (Green)"],
+    [3, "智慧(蓝)", "Intelligence (Blue)"],
+  ]);
+  const modeSel = document.getElementById("agent-mode");
+  if (modeSel && modeSel.options.length >= 2) {
+    modeSel.options[0].textContent = t.singleMode;
+    modeSel.options[1].textContent = t.multiMode;
+  }
+  const clr = document.getElementById("clear-chat-btn");
+  if (clr) clr.textContent = t.clear;
+  const sendBtn = document.getElementById("send-btn");
+  if (sendBtn && !isBusy) sendBtn.textContent = t.send;
+  if (elInput) elInput.placeholder = t.inputPh;
+  Object.entries(t.tabs).forEach(([k, label]) => {
+    const el = document.getElementById("tab-" + k);
+    if (el) el.textContent = label;
+  });
+  const wTitle = document.querySelector("#welcome h2");
+  if (wTitle) wTitle.textContent = t.welcomeTitle;
+  const wDesc = document.querySelector("#welcome p");
+  if (wDesc) wDesc.textContent = t.welcomeDesc;
+  const atlasLbl = document.querySelector("#pane-atlas header > span");
+  if (atlasLbl) atlasLbl.textContent = t.atlasTitle;
+  const newConvEl = document.getElementById("new-conv-btn-text");
+  if (newConvEl) newConvEl.textContent = t.newConv;
+  const setBtnEl = document.getElementById("settings-btn-text");
+  if (setBtnEl) setBtnEl.textContent = t.settingsBtn;
+  const convTitleEl = document.getElementById("active-conv-title");
+  if (convTitleEl && ["新对话", "New Chat", "新對話", "새 대화"].includes(convTitleEl.textContent.trim())) {
+    convTitleEl.textContent = t.defaultConvTitle;
+  }
+  document.querySelectorAll("#conv-list .conv-item-title, #conv-list .conv-title").forEach(el => {
+    if (["新对话", "New Chat", "新對話", "새 대화"].includes(el.textContent.trim())) {
+      el.textContent = t.defaultConvTitle;
+    }
+  });
+  const exCards = document.querySelectorAll("#welcome .example-card");
+  (t.examples || []).forEach((q, idx) => { if (exCards[idx]) exCards[idx].textContent = q; });
+  const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  setText("u-kw-label", t.uKwLabel);
+  setText("u-tab-label", t.uTabLabel);
+  setText("u-cls-label", t.uClsLabel);
+  setText("u-tag-label", t.uTagLabel);
+  setText("u-search-btn", t.searchBtn);
+  setText("u-cult-label", t.uCultLabel);
+  const uKw = document.getElementById("u-kw");
+  if (uKw) uKw.placeholder = t.uKwPh;
+  ["u-tab", "u-cls", "u-tag", "s-cat", "s-src", "s-type", "b-group", "b-cat", "cr-cat", "sk-cat", "sk-col"].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel && sel.options.length && sel.options[0].value === "") {
+      sel.options[0].textContent = t.allOpt;
+    }
+  });
+  setText("snav-api", t.snavApi);
+  setText("snav-limits", t.snavLimits);
+  setText("snav-stats", t.snavStats);
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const k = el.getAttribute("data-i18n");
+    if (k && typeof t[k] === "string") el.textContent = t[k];
+  });
+  document.querySelectorAll("[data-i18n-ph]").forEach(el => {
+    const k = el.getAttribute("data-i18n-ph");
+    if (k && typeof t[k] === "string") el.setAttribute("placeholder", t[k]);
+  });
+  document.title = t.docTitle || document.title;
+  updateConciseBtn();
+  const ctxNote = document.getElementById("ctx-window-note");
+  if (ctxNote) {
+    ctxNote.innerHTML = isEn
+      ? `Context Window = <b>the actual token budget this model accepts</b> (e.g. DeepSeek 128K, proxies 64K–128K, Qwen-Plus 1M, o3-mini 200K). ` +
+        `It does not change model capability — it only controls <b>how much chat history and tool output is kept per turn</b>: smaller is faster/cheaper (older turns get trimmed), while exceeding the provider's real limit returns HTTP 400.<br>` +
+        `Note: <b>"Tool call step limit reached" is a local step cap, not an API error</b> — adjust it in ` +
+        `<a href="javascript:void(0)" onclick="switchSettingsPane('limits')">Search &amp; Agent Limits</a> &rarr; Single Agent Max Steps.`
+      : `上下文窗口 = <b>这个模型真实能吃下的 token 数</b>（deepseek 128K、常见中转 64K～128K、qwen-plus 1M、o3-mini 200K）。` +
+        `它不改变模型能力，只决定<b>每轮带多少历史、单条工具结果最多留多长</b>：填小更快更省但长对话会被裁掉最早几轮（模型会收到「前文已省略」说明），填超服务商上限会直接 400。<br>` +
+        `顺带说明：<b>「（工具调用轮次超过上限…）」是本地轮次上限，不是 API 报错</b>，改法在 ` +
+        `<a href="javascript:void(0)" onclick="switchSettingsPane('limits')">检索与返回上限</a> → 单 Agent 最大轮次。`;
+  }
+  const oauthTitle = document.getElementById("oauth-title");
+  if (oauthTitle) oauthTitle.textContent = isEn ? "Sign in with ChatGPT (Official OAuth)" : "Sign in with ChatGPT（官方 OAuth）";
+  const oauthDesc = document.getElementById("oauth-desc");
+  if (oauthDesc) {
+    oauthDesc.innerHTML = isEn
+      ? `Uses OpenAI's official OAuth Client ID + public Responses API (<code>store=false, stream=true</code>). Plus / Pro subscribers can use their existing subscription quota alongside API Key and MCP Server.`
+      : `基于 OpenAI 官方动态注册 OAuth Client ID + 公开 Responses API（<code>store=false, stream=true</code>），Plus / Pro 订阅用户可直接使用现有订阅额度；与 API Key 及 MCP Server 方案完全并存。`;
+  }
+  const oauthLogout = document.getElementById("oauth-logout-btn");
+  if (oauthLogout) oauthLogout.textContent = isEn ? "Sign Out" : "退出登录";
+  if (typeof renderProviderChips === "function") renderProviderChips();
+  if (typeof renderKeySlot === "function") renderKeySlot();
+  if (typeof renderChatGptOAuthUI === "function") renderChatGptOAuthUI();
+  const msEl = document.getElementById("models-status");
+  if (msEl) msEl.textContent = "";
+  const rsEl = document.getElementById("rs-status");
+  if (rsEl) rsEl.textContent = "";
+  if (typeof renderTreeHud === "function" && typeof TREE !== "undefined" && TREE.loaded) renderTreeHud();
+  if (typeof updateTreeStatusBar === "function" && typeof TREE !== "undefined" && TREE.loaded) updateTreeStatusBar();
+}
+
+function rebuildCrossLangIndices() {
+  CROSS_UNIQUE_NAME_TO_SLUG = {};
+  Object.entries(SLUG_MAP.uniques || {}).forEach(([slug, names]) => {
+    Object.values(names || {}).forEach(nm => {
+      if (nm) CROSS_UNIQUE_NAME_TO_SLUG[nm] = slug;
+    });
+  });
+  CROSS_SKILL_NAME_TO_SLUG = {};
+  Object.entries(SLUG_MAP.skills || {}).forEach(([slug, names]) => {
+    Object.values(names || {}).forEach(nm => {
+      if (nm) CROSS_SKILL_NAME_TO_SLUG[nm] = slug;
+    });
+  });
+}
+
+let LANG_SWITCH_SEQ = 0;
+
+async function switchGlobalLang(lang) {
+  if (!["cn", "us", "tw", "kr"].includes(lang)) return;
+  const seq = ++LANG_SWITCH_SEQ;
+  ACTIVE_LANG = lang;
+  try { localStorage.setItem(LS_GLOBAL_LANG, lang); } catch (_) {}
+  fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ lang: lang === "us" ? "en" : "zh" }),
+  }).catch(() => {});
+  applyUiI18n(lang);
+
+  // 清空语言相关的前端缓存与旧列表，避免切回语言时残留上一语种卡片
+  HOVER_KEYWORDS = {};
+  CRAFT_LIST = null;
+  if (typeof TREE !== "undefined") { TREE.loaded = false; TREE.loading = false; }
+  if (typeof ASC_LIST !== "undefined") ASC_LIST = [];
+  if (typeof ANOINT_DATA !== "undefined") ANOINT_DATA = { loaded: false, emotions: [], anoints: [] };
+  if (typeof SKILL_FACETS !== "undefined") SKILL_FACETS = [];
+  ["u-grid", "b-tbody", "s-tbody", "sk-grid", "asc-grid", "an-tbody", "cr-tbody"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = "";
+  });
+
+  const [cfg, hoverData, smap] = await Promise.all([
+    fetch(apiUrl("/api/config")).then(r => r.json()),
+    fetch(apiUrl("/api/hover_data?scope=keywords")).then(r => r.json()).catch(() => ({})),
+    fetch("/api/slug_map").then(r => r.json()).catch(() => null),
+  ]);
+  if (seq !== LANG_SWITCH_SEQ) return;
+  if (smap) { SLUG_MAP = smap; rebuildCrossLangIndices(); }
+  HOVER_KEYWORDS = hoverData.keywords || {};
+  applyConfigPayload(cfg);
+
+  // 刷新当前激活的右侧图鉴面板
+  const activeTab = document.querySelector(".nav-tab.active");
+  const tid = activeTab ? activeTab.id.replace("tab-", "") : "uniques";
+  if (tid === "uniques") runUniqueSearch();
+  else if (tid === "mods") runModSearch();
+  else if (tid === "bases") runBaseSearch();
+  else if (tid === "craft") ensureCraftingLoaded();
+  else if (tid === "skills") runSkillSearch();
+  else if (tid === "tree" && typeof ensureTreeLoaded === "function") ensureTreeLoaded();
+  else if (tid === "asc" && typeof ensureAscLoaded === "function") ensureAscLoaded();
+  else if (tid === "anoint" && typeof ensureAnointsLoaded === "function") ensureAnointsLoaded();
+  else if (tid === "logic" && typeof loadCustomLogic === "function") loadCustomLogic();
+}
+
+const SIWC_SENTINEL = "__chatgpt_oauth__";
+let CHATGPT_OAUTH_STATE = { logged_in: false, account: {}, pending: false, error: "" };
+let OAUTH_POLL_TIMER = null;
 let CUSTOM_PROVIDERS = [];
 let ACTIVE_PROVIDER = MANUAL_PROVIDER_ID;
 let PE_EDITING_ID = "";     // 自定义服务商编辑器正在编辑的 id，空=新增
@@ -1520,8 +2236,9 @@ function renderModelSelect(models, currentVal) {
   if (!sel) return;
   const list = [...new Set([...(models || []), ...(currentVal ? [currentVal] : [])])].filter(Boolean);
   CURRENT_MODEL_LIST = list;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   sel.innerHTML = list.map(m => `<option value="${escAttr(m)}">${escHtml(m)}</option>`).join("") +
-    `<option value="__custom__">自定义输入…</option>`;
+    `<option value="__custom__">${escHtml(t.customInputOpt)}</option>`;
   sel.value = list.includes(currentVal) ? currentVal : "__custom__";
 }
 
@@ -1570,7 +2287,7 @@ function persistCustomProviders() {
 
 function providerList() {
   const out = Object.entries(BUILTIN_PRESETS).map(([id, p]) => ({
-    id, label: p.label, url: p.url, model: p.model, models: p.models || [], custom: false,
+    id, label: p.label, label_en: p.label_en || "", url: p.url, model: p.model, models: p.models || [], isOAuth: !!p.isOAuth, custom: false,
   }));
   loadCustomProviders().forEach(p => out.push({ ...p, custom: true }));
   return out;
@@ -1584,6 +2301,8 @@ function getProvider(id) {
 function providerByUrl(url) {
   const u = normalizeUrl(url);
   if (!u) return null;
+  const cur = getProvider(ACTIVE_PROVIDER);
+  if (cur && cur.url && normalizeUrl(cur.url) === u) return cur;
   return providerList().find(p => p.url && normalizeUrl(p.url) === u) || null;
 }
 
@@ -1626,48 +2345,74 @@ function activeProviderInfo() {
   };
 }
 
+function providerLabel(p) {
+  return (ACTIVE_LANG === "us" && p && p.label_en) ? p.label_en : (p ? p.label : "");
+}
+
 function renderProviderChips() {
   const box = document.getElementById("provider-chips");
   if (!box) return;
+  const isEn = ACTIVE_LANG === "us";
   const keys = loadProviderKeys();
   const html = providerList().map(p => {
     const active = p.id === ACTIVE_PROVIDER;
-    const hasKey = !!(keys[p.id] || "").trim();
+    const hasKey = p.isOAuth ? !!CHATGPT_OAUTH_STATE.logged_in : !!(keys[p.id] || "").trim();
     const cls = "btn provider-chip" + (active ? " chip-active" : "") + (hasKey ? " has-key" : "");
-    const tip = `${p.label} · ${p.url || "未设置 Base URL"} · ${hasKey ? "已保存 Key" : "未保存 Key"}`;
+    const plbl = providerLabel(p);
+    const tip = p.isOAuth
+      ? `${plbl} · ${CHATGPT_OAUTH_STATE.logged_in ? (isEn ? "Signed in" : "已登录") : (isEn ? "Not signed in" : "未登录")}`
+      : `${plbl} · ${p.url || (isEn ? "No Base URL" : "未设置 Base URL")} · ${hasKey ? (isEn ? "Key saved" : "已保存 Key") : (isEn ? "No key" : "未保存 Key")}`;
     const main = `<button class="${cls}" onclick="applyProvider('${p.id}')" title="${escAttr(tip)}">` +
-      `${escHtml(p.label)}<span class="chip-dot"></span></button>`;
+      `${escHtml(plbl)}<span class="chip-dot"></span></button>`;
     if (!p.custom) return main;
     const pen = `<svg class="ic" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>`;
     const cross = `<svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
     return `<span class="chip-wrap">${main}` +
-      `<button class="btn btn-icon chip-mini" onclick="editProvider('${p.id}')" title="编辑该服务商">${pen}</button>` +
-      `<button class="btn btn-icon chip-mini" onclick="deleteProvider('${p.id}')" title="删除该服务商">${cross}</button></span>`;
+      `<button class="btn btn-icon chip-mini" onclick="editProvider('${p.id}')" title="${isEn ? "Edit provider" : "编辑该服务商"}">${pen}</button>` +
+      `<button class="btn btn-icon chip-mini" onclick="deleteProvider('${p.id}')" title="${isEn ? "Delete provider" : "删除该服务商"}">${cross}</button></span>`;
   }).join("");
   const manualHasKey = !!(keys[MANUAL_PROVIDER_ID] || "").trim();
   const manualCls = "btn provider-chip" +
     (ACTIVE_PROVIDER === MANUAL_PROVIDER_ID ? " chip-active" : "") +
     (manualHasKey ? " has-key" : "");
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   const manualChip = `<button class="${manualCls}" onclick="applyProvider('${MANUAL_PROVIDER_ID}')" ` +
-    `title="直接使用手填的 Base URL，Key 单独记一份，不与其他服务商串用">手动 URL<span class="chip-dot"></span></button>`;
+    `title="Manual Base URL">${escHtml(t.manualUrlBtn)}<span class="chip-dot"></span></button>`;
   box.innerHTML = html + manualChip +
-    `<button class="btn btn-gold-outline" onclick="openProviderEditor()">＋ 自定义服务商</button>`;
+    `<button class="btn btn-gold-outline" onclick="openProviderEditor()">${escHtml(t.addCustomProvBtn)}</button>`;
   updateProviderLabels();
 }
 
 function updateProviderLabels() {
   const p = activeProviderInfo();
+  const isOAuth = !!p.isOAuth;
+  const keyBlock = document.getElementById("api-key-block");
+  const oauthBlock = document.getElementById("chatgpt-oauth-block");
+  if (keyBlock) keyBlock.style.display = isOAuth ? "none" : "block";
+  if (oauthBlock) oauthBlock.style.display = isOAuth ? "block" : "none";
+  if (elUrl) elUrl.readOnly = isOAuth;
+  if (isOAuth) {
+    renderChatGptOAuthUI();
+    return;
+  }
+  const isEn = ACTIVE_LANG === "us";
   const lb = document.getElementById("cfg-key-label");
-  if (lb) lb.textContent = `API Key（当前服务商：${p.label}，仅保存在本地浏览器）`;
-  if (elKey) elKey.placeholder = `sk-...（${p.label} 专用）`;
+  if (lb) {
+    lb.textContent = isEn
+      ? `API Key (Current provider: ${p.label}, stored locally in browser)`
+      : `API Key（当前服务商：${p.label}，仅保存在本地浏览器）`;
+  }
+  if (elKey) elKey.placeholder = isEn ? `sk-... (${p.label} only)` : `sk-...（${p.label} 专用）`;
   const hint = document.getElementById("key-hint");
   if (hint) {
     if (keyFor(p.id).trim()) {
-      hint.innerHTML = `<span class="badge-ok">✓ 已为「${escHtml(p.label)}」单独保存 Key</span>` +
-        `，切换服务商时自动换成对应服务商的 Key。`;
+      hint.innerHTML = isEn
+        ? `<span class="badge-ok">✓ Saved dedicated key for "${escHtml(p.label)}"</span> — switching providers automatically switches keys.`
+        : `<span class="badge-ok">✓ 已为「${escHtml(p.label)}」单独保存 Key</span>，切换服务商时自动换成对应服务商的 Key。`;
     } else {
-      hint.innerHTML = `「${escHtml(p.label)}」还没有单独的 Key —— 切换过来不会沿用其他服务商的 Key，` +
-        `填好后会只记在这个服务商名下。`;
+      hint.innerHTML = isEn
+        ? `No dedicated key saved for "${escHtml(p.label)}" yet — switching providers never reuses another provider's key.`
+        : `「${escHtml(p.label)}」还没有单独的 Key —— 切换过来不会沿用其他服务商的 Key，填好后会只记在这个服务商名下。`;
     }
   }
 }
@@ -1836,27 +2581,125 @@ function detectPresetModels(url) {
   return CURRENT_MODEL_LIST.length ? CURRENT_MODEL_LIST : BUILTIN_PRESETS.deepseek.models;
 }
 
+async function fetchChatGptOAuthStatus() {
+  try {
+    const st = await fetch("/api/oauth/chatgpt/status").then(r => r.json());
+    CHATGPT_OAUTH_STATE = st || { logged_in: false, account: {}, pending: false, error: "" };
+  } catch (_) {}
+  renderProviderChips();
+  return CHATGPT_OAUTH_STATE;
+}
+
+function renderChatGptOAuthUI() {
+  const acctEl = document.getElementById("oauth-acct-text");
+  const loginBtn = document.getElementById("oauth-login-btn");
+  const logoutBtn = document.getElementById("oauth-logout-btn");
+  const stEl = document.getElementById("oauth-status");
+  if (!acctEl || !loginBtn || !logoutBtn) return;
+
+  const isEn = ACTIVE_LANG === "us";
+  if (CHATGPT_OAUTH_STATE.logged_in) {
+    const acct = CHATGPT_OAUTH_STATE.account || {};
+    const label = acct.email || acct.name || acct.sub || (isEn ? "ChatGPT Account" : "ChatGPT 账号");
+    acctEl.innerHTML = isEn
+      ? `<span class="badge-ok">✓ Connected: ${escHtml(label)}</span>`
+      : `<span class="badge-ok">✓ 已连接：${escHtml(label)}</span>`;
+    loginBtn.textContent = isEn ? "Re-authorize" : "重新授权";
+    logoutBtn.style.display = "inline-flex";
+  } else {
+    acctEl.textContent = isEn ? "Not signed in to ChatGPT" : "未登录 ChatGPT 账号";
+    loginBtn.textContent = "Sign in with ChatGPT";
+    logoutBtn.style.display = "none";
+  }
+  if (stEl && CHATGPT_OAUTH_STATE.error && !CHATGPT_OAUTH_STATE.pending) {
+    stEl.innerHTML = `<span style="color:var(--danger)">${escHtml(CHATGPT_OAUTH_STATE.error)}</span>`;
+  }
+}
+
+async function startChatGptOAuth() {
+  const btn = document.getElementById("oauth-login-btn");
+  const stEl = document.getElementById("oauth-status");
+  if (btn) btn.disabled = true;
+  if (stEl) stEl.textContent = "正在准备本地授权回调…";
+  try {
+    const res = await fetch("/api/oauth/chatgpt/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }).then(r => r.json());
+    if (res.error) throw new Error(res.error);
+    const authUrl = res.auth_url;
+    window.open(authUrl, "_blank", "noopener");
+    if (stEl) {
+      stEl.innerHTML = `请在弹出的浏览器窗口中完成登录授权… 如未自动打开，请点击：<a href="${escAttr(authUrl)}" target="_blank" rel="noopener" style="color:var(--gold)">前往 ChatGPT 授权</a>`;
+    }
+    if (OAUTH_POLL_TIMER) clearInterval(OAUTH_POLL_TIMER);
+    OAUTH_POLL_TIMER = setInterval(async () => {
+      const st = await fetchChatGptOAuthStatus();
+      if (!st.pending) {
+        clearInterval(OAUTH_POLL_TIMER);
+        OAUTH_POLL_TIMER = null;
+        if (btn) btn.disabled = false;
+        if (st.logged_in) {
+          if (stEl) stEl.innerHTML = `<span class="badge-ok">✓ 授权成功，已自动保存动态注册凭证</span>`;
+        } else if (st.error) {
+          if (stEl) stEl.innerHTML = `<span style="color:var(--danger)">授权失败：${escHtml(st.error)}</span>`;
+        }
+      }
+    }, 1000);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    if (stEl) stEl.innerHTML = `<span style="color:var(--danger)">启动授权失败：${escHtml(e.message)}</span>`;
+  }
+}
+
+async function logoutChatGptOAuth() {
+  const stEl = document.getElementById("oauth-status");
+  try {
+    await fetch("/api/oauth/chatgpt/logout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    await fetchChatGptOAuthStatus();
+    if (stEl) stEl.textContent = "已退出 ChatGPT 登录。";
+  } catch (e) {
+    if (stEl) stEl.innerHTML = `<span style="color:var(--danger)">退出失败：${escHtml(e.message)}</span>`;
+  }
+}
+
 async function fetchRemoteModels() {
+  const isEn = ACTIVE_LANG === "us";
   const st = document.getElementById("models-status");
   const btn = document.getElementById("fetch-models-btn");
   btn.disabled = true;
-  st.textContent = "正在从接口拉取可用模型列表…";
+  st.textContent = isEn ? "Fetching available models..." : "正在从接口拉取可用模型列表…";
   try {
+    const isOAuth = ACTIVE_PROVIDER === "chatgpt_oauth";
     const res = await fetch("/api/models", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ base_url: elUrl.value.trim(), api_key: elKey.value.trim() }),
+      body: JSON.stringify({
+        lang: ACTIVE_LANG,
+        base_url: elUrl.value.trim(),
+        api_key: isOAuth ? SIWC_SENTINEL : elKey.value.trim(),
+        auth_mode: isOAuth ? "chatgpt_oauth" : "api_key",
+      }),
     }).then(r => r.json());
     if (res.error) {
       st.innerHTML = `<span style="color:var(--danger)">${escHtml(res.error)}</span>`;
     } else if (res.models && res.models.length) {
       renderModelSelect(res.models, elModel.value.trim() || res.models[0]);
-      st.innerHTML = `<span class="badge-ok">✓ 已拉取 ${res.models.length} 个可用模型</span>`;
+      st.innerHTML = isEn
+        ? `<span class="badge-ok">✓ Fetched ${res.models.length} available models</span>`
+        : `<span class="badge-ok">✓ 已拉取 ${res.models.length} 个可用模型</span>`;
     } else {
-      st.textContent = "接口未返回模型列表，可手动输入模型名。";
+      st.textContent = isEn
+        ? "No models returned by endpoint — enter a model name manually."
+        : "接口未返回模型列表，可手动输入模型名。";
     }
   } catch (e) {
-    st.innerHTML = `<span style="color:var(--danger)">拉取失败：${escHtml(e.message)}</span>`;
+    st.innerHTML = `<span style="color:var(--danger)">${isEn ? "Fetch failed: " : "拉取失败："}${escHtml(e.message)}</span>`;
   } finally {
     btn.disabled = false;
   }
@@ -1865,7 +2708,8 @@ async function fetchRemoteModels() {
 function updateConciseBtn() {
   const b = document.getElementById("concise-btn");
   if (!b) return;
-  b.textContent = CONCISE_MODE ? "简洁" : "详细";
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  b.textContent = CONCISE_MODE ? t.concise : t.detailed;
   b.classList.toggle("btn-gold-outline", CONCISE_MODE);
 }
 function toggleConcise() {
@@ -1933,8 +2777,9 @@ async function saveRuntimeSettingsUI() {
     const num = Number(raw);
     if (Number.isFinite(num)) payload[k] = num;
   });
+  const isEn = ACTIVE_LANG === "us";
   const st = document.getElementById("rs-status");
-  st.textContent = "保存中…";
+  st.textContent = isEn ? "Saving..." : "保存中…";
   try {
     const res = await fetch("/api/settings", {
       method: "POST",
@@ -1942,10 +2787,10 @@ async function saveRuntimeSettingsUI() {
       body: JSON.stringify({ settings: payload }),
     }).then(r => r.json());
     if (res.ok) {
-      st.innerHTML = '<span class="badge-ok">✓ 已保存并生效</span>';
+      st.innerHTML = isEn ? '<span class="badge-ok">✓ Saved and applied</span>' : '<span class="badge-ok">✓ 已保存并生效</span>';
       setTimeout(() => openSettings(false), 350);
     } else {
-      st.innerHTML = `<span style="color:var(--danger)">${escHtml(res.error || "保存失败")}</span>`;
+      st.innerHTML = `<span style="color:var(--danger)">${escHtml(res.error || (isEn ? "Save failed" : "保存失败"))}</span>`;
     }
   } catch (e) {
     st.innerHTML = `<span style="color:var(--danger)">${escHtml(e.message)}</span>`;
@@ -1953,6 +2798,7 @@ async function saveRuntimeSettingsUI() {
 }
 
 async function resetRuntimeSettings() {
+  const isEn = ACTIVE_LANG === "us";
   const res = await fetch("/api/settings", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1960,7 +2806,9 @@ async function resetRuntimeSettings() {
   }).then(r => r.json());
   if (res.ok) {
     await loadRuntimeSettingsUI();
-    document.getElementById("rs-status").innerHTML = '<span class="badge-ok">✓ 已恢复默认参数</span>';
+    document.getElementById("rs-status").innerHTML = isEn
+      ? '<span class="badge-ok">✓ Restored defaults</span>'
+      : '<span class="badge-ok">✓ 已恢复默认参数</span>';
   }
 }
 
@@ -2048,8 +2896,14 @@ function switchLeftTab(tab) {
 let CRAFT_LIST = null;
 async function ensureCraftingLoaded() {
   if (CRAFT_LIST !== null) { renderCrafting(); return; }
-  const res = await fetch("/api/crafting").then(r => r.json());
+  const res = await fetch(apiUrl("/api/crafting")).then(r => r.json());
   CRAFT_LIST = res.items || [];
+  const catSel = document.getElementById("cr-cat");
+  if (catSel && Array.isArray(res.categories) && res.categories.length) {
+    const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+    catSel.innerHTML = `<option value="">${escHtml(t.allOpt)}</option>` +
+      res.categories.map(c => `<option value="${escAttr(c)}">${escHtml(c)}</option>`).join("");
+  }
   renderCrafting();
 }
 function renderCrafting() {
@@ -2065,7 +2919,8 @@ function renderCrafting() {
     }
     return true;
   });
-  document.getElementById("cr-meta").textContent = `共 ${filtered.length} / ${CRAFT_LIST.length} 件常规工艺物品（含 27 种做装预兆与亵渎骨头）`;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  document.getElementById("cr-meta").textContent = t.craftMetaFmt(filtered.length, CRAFT_LIST.length);
   document.getElementById("cr-tbody").innerHTML = filtered.map(c => {
     const imgHtml = c.icon_web_path
       ? `<img src="${escAttr(c.icon_web_path)}" loading="lazy" alt="${escAttr(c.name)}" style="width:36px;height:36px;object-fit:contain;border-radius:6px;border:1px solid var(--border);background:var(--bg-deep);padding:3px;flex-shrink:0" />`
@@ -2093,20 +2948,11 @@ function renderCrafting() {
   }).join("");
 }
 
-async function init() {
-  // 只拉关键词词典（~0.5MB）；失败也不阻塞工作台初始化，退化为「无悬浮解释」。
-  const [cfg, hoverData] = await Promise.all([
-    fetch("/api/config").then(r => r.json()),
-    fetch("/api/hover_data?scope=keywords").then(r => r.json()).catch(() => ({})),
-  ]);
-
-  HOVER_KEYWORDS = hoverData.keywords || {};
-
-  // 暗金名称索引（按名称长度降序，避免短名称截断长名称）
+function applyConfigPayload(cfg) {
   UNIQUE_INDEX = (cfg.unique_index || [])
     .filter(x => x.name && x.name.length >= 2)
     .sort((a, b) => b.name.length - a.name.length);
-  UNIQUE_NAME_TO_SLUG = {};
+  UNIQUE_NAME_TO_SLUG = { ...CROSS_UNIQUE_NAME_TO_SLUG };
   UNIQUE_INDEX.forEach(x => { UNIQUE_NAME_TO_SLUG[x.name] = x.slug; });
 
   SKILL_INDEX = (cfg.skill_index || [])
@@ -2120,17 +2966,69 @@ async function init() {
   PASSIVE_INDEX = (cfg.passive_index || [])
     .filter(x => x.id && x.name);
 
+  const st = cfg.stats;
+  if (st) {
+    const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+    document.getElementById("stat-card").innerHTML = t.statLinesFmt(st);
+
+    const resetSel = (id, arr) => {
+      const sel = document.getElementById(id);
+      if (!sel) return;
+      sel.innerHTML = `<option value="">${escHtml(t.allOpt)}</option>`;
+      (arr || []).forEach(v => { const o = document.createElement("option"); o.value = v; o.textContent = v; sel.appendChild(o); });
+    };
+    resetSel("s-cat", st.categories);
+    resetSel("s-src", st.sources);
+    resetSel("b-group", st.base_groups);
+    resetSel("b-cat", st.base_categories);
+    resetSel("u-tab", st.unique_tabs);
+    resetSel("u-cls", st.unique_classes);
+    refreshCustomTagOptions(st.unique_custom_tags || []);
+  }
+}
+
+async function init() {
+  const urlParams = new URLSearchParams(window.location.search);
+  const qLang = (urlParams.get("lang") || "").trim().toLowerCase();
+  if (qLang === "en" || qLang === "us") {
+    ACTIVE_LANG = "us";
+    try { localStorage.setItem(LS_GLOBAL_LANG, "us"); } catch (_) {}
+  } else if (qLang === "zh" || qLang === "cn") {
+    ACTIVE_LANG = "cn";
+    try { localStorage.setItem(LS_GLOBAL_LANG, "cn"); } catch (_) {}
+  } else {
+    try {
+      const savedLang = localStorage.getItem(LS_GLOBAL_LANG);
+      if (savedLang === "us" || savedLang === "en") ACTIVE_LANG = "us";
+      else if (savedLang === "cn" || savedLang === "zh") ACTIVE_LANG = "cn";
+    } catch (_) {}
+  }
+  applyUiI18n(ACTIVE_LANG);
+  // 只拉关键词词典（~0.5MB）；失败也不阻塞工作台初始化，退化为「无悬浮解释」。
+  const [cfg, hoverData] = await Promise.all([
+    fetch(apiUrl("/api/config")).then(r => r.json()),
+    fetch(apiUrl("/api/hover_data?scope=keywords")).then(r => r.json()).catch(() => ({})),
+  ]);
+
+  HOVER_KEYWORDS = hoverData.keywords || {};
+  applyConfigPayload(cfg);
+
   elUrl.value = localStorage.getItem("poe2_base_url") || cfg.default_base_url;
   elModel.value = localStorage.getItem("poe2_model") || cfg.default_model;
   elFastModel.value = localStorage.getItem("poe2_fast_model") || "";
 
   // 服务商与「各自独立」的 API Key：URL 命中哪个服务商就用它的槽位，否则落到手动槽位
   loadCustomProviders();
-  const urlProvider = providerByUrl(elUrl.value);
   const savedProviderId = localStorage.getItem(LS_ACTIVE_PROVIDER) || "";
-  ACTIVE_PROVIDER = urlProvider
-    ? urlProvider.id
-    : (getProvider(savedProviderId) ? savedProviderId : MANUAL_PROVIDER_ID);
+  const savedProv = getProvider(savedProviderId);
+  if (savedProv && (!savedProv.url || normalizeUrl(savedProv.url) === normalizeUrl(elUrl.value))) {
+    ACTIVE_PROVIDER = savedProv.id;
+  } else {
+    const urlProvider = providerByUrl(elUrl.value);
+    ACTIVE_PROVIDER = urlProvider
+      ? urlProvider.id
+      : (savedProv ? savedProviderId : MANUAL_PROVIDER_ID);
+  }
   // 旧版只存了一个 Key，迁移到当前服务商名下后再删掉旧键，避免继续串用
   let legacyKey = "";
   try { legacyKey = localStorage.getItem("poe2_api_key") || ""; } catch (_) {}
@@ -2139,37 +3037,24 @@ async function init() {
   elKey.value = keyFor(ACTIVE_PROVIDER);
   renderModelSelect(detectPresetModels(elUrl.value), elModel.value);
   renderProviderChips();
+  fetchChatGptOAuthStatus();
   const savedMode = localStorage.getItem("poe2_agent_mode");
   document.getElementById("agent-mode").value = (savedMode === "multi" || savedMode === "single") ? savedMode : "single";
   updateConciseBtn();
   document.getElementById("model-badge").textContent = elModel.value;
 
   if (cfg.has_env_key) {
-    document.getElementById("env-hint").innerHTML = '<span class="badge-ok">✓ 已检测到后端 .env 中的 API_KEY</span>（此处留空将自动使用）';
+    document.getElementById("env-hint").innerHTML = ACTIVE_LANG === "us"
+      ? '<span class="badge-ok">✓ Detected API_KEY in backend .env</span> (leave blank here to use it automatically)'
+      : '<span class="badge-ok">✓ 已检测到后端 .env 中的 API_KEY</span>（此处留空将自动使用）';
   }
   const st = cfg.stats;
-  document.getElementById("stat-card").innerHTML =
-    `装备词缀：<strong style="color:var(--gold)">${st.total_records.toLocaleString()}</strong> 条（${st.category_count} 分类）<br/>` +
-    `装备底材：<strong style="color:var(--gold)">${(st.base_count || 0).toLocaleString()}</strong> 件（${(st.base_categories || []).length} 部位）｜ 瓦尔腐化附魔：<strong style="color:var(--gold)">${st.vaal_enchant_count || 0}</strong> 条 ｜ 常规工艺：<strong style="color:var(--gold)">${st.crafting_count || 0}</strong> 件<br/>` +
-    `传奇暗金：<strong style="color:var(--gold)">${st.unique_count}</strong> 件（含详情卡片与图标）<br/>` +
-    `独立技能库：<strong style="color:var(--gold)">${st.skill_count}</strong> 条 ｜ 机制词典：<strong style="color:var(--gold)">${st.keyword_count}</strong> 条<br/>` +
-    `天赋树节点：<strong style="color:var(--gold)">${(st.passive_count || 0).toLocaleString()}</strong> 个（含加点规划与无向图 BFS 算点）`;
-
-  const fillSel = (id, arr) => {
-    const sel = document.getElementById(id);
-    (arr || []).forEach(v => { const o = document.createElement("option"); o.value = v; o.textContent = v; sel.appendChild(o); });
-  };
-  fillSel("s-cat", st.categories);
-  fillSel("s-src", st.sources);
   const sMeta = document.getElementById("s-meta");
-  if (sMeta && st.total_records) {
-    sMeta.textContent = `输入关键词筛选 ${st.total_records.toLocaleString()} 条词缀（${st.category_count} 分类）。`;
+  if (sMeta && st && st.total_records) {
+    sMeta.textContent = ACTIVE_LANG === "us"
+      ? `Enter keywords to filter ${st.total_records.toLocaleString()} modifiers (${st.category_count} categories).`
+      : `输入关键词筛选 ${st.total_records.toLocaleString()} 条词缀（${st.category_count} 分类）。`;
   }
-  fillSel("b-group", st.base_groups);
-  fillSel("b-cat", st.base_categories);
-  fillSel("u-tab", st.unique_tabs);
-  fillSel("u-cls", st.unique_classes);
-  refreshCustomTagOptions(st.unique_custom_tags || []);
 
   if (cfg.version) {
     const vEl = document.getElementById("upd-cur-ver");
@@ -2177,8 +3062,16 @@ async function init() {
   }
 
   // 默认加载暗金列表 & 恢复多对话会话 & 静默检查更新
-  runUniqueSearch();
+  const qTab = (urlParams.get("tab") || "").trim().toLowerCase();
+  if (qTab && ["uniques", "mods", "bases", "craft", "skills", "tree", "asc", "anoint", "logic"].includes(qTab)) {
+    switchLeftTab(qTab);
+  } else {
+    runUniqueSearch();
+  }
   loadConversations();
+  if (urlParams.get("settings") === "1") {
+    openSettings(true);
+  }
   checkAppUpdate(true);
 }
 
@@ -2242,11 +3135,12 @@ async function createDesktopShortcut() {
 async function runBaseSearch() {
   const tbody = document.getElementById("b-tbody");
   const meta = document.getElementById("b-meta");
-  meta.textContent = "查询底材中…";
+  meta.textContent = ACTIVE_LANG === "us" ? "Searching bases..." : "查询底材中…";
   const res = await fetch("/api/search_bases", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
+      lang: ACTIVE_LANG,
       keywords: document.getElementById("b-kw").value,
       group: document.getElementById("b-group").value,
       category: document.getElementById("b-cat").value,
@@ -2254,10 +3148,11 @@ async function runBaseSearch() {
       has_implicit: document.getElementById("b-imp").checked,
     }),
   }).then(r => r.json());
-  meta.textContent = `共命中 ${res.matched_count} 件底材` + (res.truncated ? "（显示前 120 件，可进一步筛选部位或关键词）" : "");
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  meta.textContent = t.basesMetaFmt(res.matched_count, res.truncated);
   tbody.innerHTML = (res.items || []).map(b => {
     const propsHtml = (b.properties || []).map(p => `<div>${escHtml(p)}</div>`).join("") || '<span style="color:var(--dim)">—</span>';
-    const dpsBadge = b.phys_dps ? `<div style="color:var(--gold-strong);font-family:var(--font-mono);font-size:11.5px">物理 DPS: ${b.phys_dps}</div>` : "";
+    const dpsBadge = b.phys_dps ? `<div style="color:var(--gold-strong);font-family:var(--font-mono);font-size:11.5px">${escHtml((UI_I18N[ACTIVE_LANG] || UI_I18N.cn).physDpsLabel || "物理 DPS")}: ${b.phys_dps}</div>` : "";
     const impList = [...(b.implicits || []), ...(b.explicits || []), ...(b.descriptions || [])];
     const impHtml = impList.length
       ? impList.map(line => `<div style="color:var(--mod-blue)">${escHtml(line)}</div>`).join("")
@@ -2288,30 +3183,32 @@ async function runBaseSearch() {
 function toggleVaalPanel() {
   const box = document.getElementById("vaal-panel");
   const btn = document.getElementById("vaal-toggle-btn");
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   const open = box.style.display === "none";
   box.style.display = open ? "block" : "none";
-  if (btn) btn.textContent = open ? "收起瓦尔腐化池 ▴" : "瓦尔腐化附魔池 ▾";
+  if (btn) btn.textContent = open ? t.vaadinToggleClose : t.vaalToggle;
   if (open) loadVaalPanel();
 }
 
 async function loadVaalPanel() {
   const cat = document.getElementById("b-cat").value;
   const grp = document.getElementById("b-group").value;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   const titleEl = document.getElementById("vaal-panel-title");
   const bodyEl = document.getElementById("vaal-panel-body");
-  titleEl.textContent = `瓦尔宝珠腐化附魔 · ${cat || grp || "全部部位"}`;
-  bodyEl.innerHTML = '<span style="color:var(--muted)">加载中…</span>';
+  titleEl.textContent = `${t.vaalTitlePrefix} · ${cat || grp || t.allOpt}`;
+  bodyEl.innerHTML = '<span style="color:var(--muted)">…</span>';
   const res = await fetch("/api/search_vaal_enchants", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ category: cat, group: grp }),
+    body: JSON.stringify({ lang: ACTIVE_LANG, category: cat, group: grp }),
   }).then(r => r.json());
   const items = res.items || [];
   if (!items.length) {
-    bodyEl.innerHTML = '<span style="color:var(--muted)">该部位暂无瓦尔腐化附魔记录（如药剂/咒符/陷阱）。</span>';
+    bodyEl.innerHTML = `<span style="color:var(--muted)">${escHtml(t.vaalEmpty)}</span>`;
     return;
   }
-  titleEl.textContent = `瓦尔宝珠腐化附魔 · ${cat || grp || "全部部位"}（${res.matched_count} 条）`;
+  titleEl.textContent = `${t.vaalTitlePrefix} · ${cat || grp || t.allOpt} (${res.matched_count})`;
   bodyEl.innerHTML = items.map(v => `
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:4px 0;border-bottom:1px solid var(--border-subtle)">
       <div>
@@ -2355,10 +3252,19 @@ function loadConversations() {
   createNewConversation();
 }
 
+const DEFAULT_CONV_TITLES = ["新对话", "New Chat", "新對話", "새 대화"];
+function displayConvTitle(rawTitle) {
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  const s = (rawTitle || "").trim();
+  if (!s || DEFAULT_CONV_TITLES.includes(s)) return t.defaultConvTitle;
+  return s;
+}
+
 function createNewConversation() {
   if (isBusy) stopChat();
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   const id = "conv_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
-  conversations.unshift({ id, title: "新对话", messages: [] });
+  conversations.unshift({ id, title: t.defaultConvTitle, messages: [] });
   activeConvId = id;
   saveConversations();
   renderConvBar();
@@ -2395,8 +3301,9 @@ function clearCurrentChat() {
   if (isBusy) stopChat();
   const conv = getActiveConv();
   if (!conv) return;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   conv.messages = [];
-  conv.title = "新对话";
+  conv.title = t.defaultConvTitle;
   saveConversations();
   renderConvBar();
   renderActiveConvMessages();
@@ -2406,7 +3313,8 @@ function renameConversation(id, evt) {
   if (evt) evt.stopPropagation();
   const conv = conversations.find(c => c.id === id);
   if (!conv) return;
-  const next = window.prompt("给这个对话起个名字：", conv.title || "新对话");
+  const promptMsg = ACTIVE_LANG === "us" ? "Rename this conversation:" : "给这个对话起个名字：";
+  const next = window.prompt(promptMsg, displayConvTitle(conv.title));
   if (next === null) return;
   const trimmed = next.trim();
   if (!trimmed) return;
@@ -2420,21 +3328,28 @@ function renderConvBar() {
   const list = document.getElementById("conv-list");
   const hdrTitle = document.getElementById("active-conv-title");
   const active = getActiveConv();
-  if (hdrTitle) hdrTitle.textContent = active ? active.title : "新对话";
+  const isEn = ACTIVE_LANG === "us";
+  if (hdrTitle) hdrTitle.textContent = displayConvTitle(active ? active.title : "");
   if (!list) return;
-  list.innerHTML = conversations.map(c => `
-    <div class="conv-item ${c.id === activeConvId ? "active" : ""}" onclick="switchConversation('${escAttr(c.id)}')" ondblclick="renameConversation('${escAttr(c.id)}', event)" title="${escAttr(c.title)}（双击可重命名）">
-      <span class="conv-item-title">${escHtml(c.title)}</span>
+  const dblHint = isEn ? " (double-click to rename)" : "（双击可重命名）";
+  const renameLbl = isEn ? "Rename" : "重命名";
+  const delLbl = isEn ? "Delete conversation" : "删除此对话";
+  list.innerHTML = conversations.map(c => {
+    const shown = displayConvTitle(c.title);
+    return `
+    <div class="conv-item ${c.id === activeConvId ? "active" : ""}" onclick="switchConversation('${escAttr(c.id)}')" ondblclick="renameConversation('${escAttr(c.id)}', event)" title="${escAttr(shown + dblHint)}">
+      <span class="conv-item-title">${escHtml(shown)}</span>
       <span class="conv-item-actions">
-        <button class="conv-icon-btn" title="重命名" onclick="renameConversation('${escAttr(c.id)}', event)">
+        <button class="conv-icon-btn" title="${escAttr(renameLbl)}" onclick="renameConversation('${escAttr(c.id)}', event)">
           <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
         </button>
-        <button class="conv-icon-btn del" title="删除此对话" onclick="deleteConversation('${escAttr(c.id)}', event)">
+        <button class="conv-icon-btn del" title="${escAttr(delLbl)}" onclick="deleteConversation('${escAttr(c.id)}', event)">
           <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </span>
     </div>
-  `).join("");
+  `;
+  }).join("");
 }
 
 function pinWeGameHistory(message, refs) {
@@ -2454,6 +3369,7 @@ function renderActiveConvMessages() {
   chatHistory = [];
   if (!conv || !conv.messages.length) {
     elScroll.innerHTML = WELCOME_HTML;
+    applyUiI18n(ACTIVE_LANG);
     return;
   }
   for (const m of conv.messages) {
@@ -2469,7 +3385,8 @@ function renderActiveConvMessages() {
 function refreshCustomTagOptions(allTags) {
   const sel = document.getElementById("u-tag");
   const cur = sel.value;
-  sel.innerHTML = '<option value="">全部</option>';
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  sel.innerHTML = `<option value="">${escHtml(t.allOpt)}</option>`;
   const dl = document.getElementById("custom-tag-list");
   dl.innerHTML = "";
   allTags.forEach(t => {
@@ -2545,12 +3462,13 @@ function showUniqueList() {
 async function openUniqueDetail(slug) {
   switchLeftTab("uniques");
   switchMobilePane("left");
-  const u = await fetch("/api/unique/" + encodeURIComponent(slug)).then(r => r.json());
+  const u = await fetch(apiUrl("/api/unique/" + encodeURIComponent(slug))).then(r => r.json());
   if (u.error) return;
   CURRENT_DETAIL_ITEM = u;
   document.getElementById("uniques-list-mode").style.display = "none";
   document.getElementById("uniques-detail-mode").style.display = "flex";
 
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   const props = (u.detailed_properties && u.detailed_properties.length) ? u.detailed_properties : (u.properties || []);
   const container = document.getElementById("unique-detail-container");
   container.innerHTML = `
@@ -2565,9 +3483,9 @@ async function openUniqueDetail(slug) {
         ${u.requirements ? `<div class="poe-sep"></div><div class="poe-req">${escHtml(u.requirements)}</div>` : ""}
         ${(u.implicit_mods || []).length ? `<div class="poe-sep"></div>` + u.implicit_mods.map(m => `<div class="poe-imp">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("") : ""}
         ${(u.explicit_mods || []).length ? `<div class="poe-sep"></div>` + u.explicit_mods.map(m => `<div class="poe-mod">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("") : ""}
-        ${u.corrupted ? `<div class="poe-corrupted">已腐化</div>` : ""}
-        ${(u.cultivated_mods || []).length ? `<div class="poe-cult-box"><div class="poe-cult-title">Cultivated 变异词缀池</div>${u.cultivated_mods.map(m => `<div class="poe-cult-mod">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("")}</div>` : ""}
-        ${(u.affinity_mods || []).length ? `<div class="poe-cult-box"><div class="poe-cult-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>亲和词缀池（Affinities Mods · ${u.affinity_mods.length} 条）</span><input type="text" placeholder="筛选标签/词缀…" style="width:150px;padding:2px 6px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px" oninput="const q=this.value.trim().toLowerCase();this.closest('.poe-cult-box').querySelectorAll('.poe-aff-mod').forEach(el=>{el.style.display=!q||el.textContent.toLowerCase().includes(q)?'':'none'})" /></div><div style="max-height:360px;overflow-y:auto;margin-top:6px;text-align:left">${u.affinity_mods.map(m => `<div class="poe-cult-mod poe-aff-mod" style="padding:4px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:12px;line-height:1.45">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("")}</div></div>` : ""}
+        ${u.corrupted ? `<div class="poe-corrupted">${escHtml(t.corruptedBadge)}</div>` : ""}
+        ${(u.cultivated_mods || []).length ? `<div class="poe-cult-box"><div class="poe-cult-title">Cultivated</div>${u.cultivated_mods.map(m => `<div class="poe-cult-mod">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("")}</div>` : ""}
+        ${(u.affinity_mods || []).length ? `<div class="poe-cult-box"><div class="poe-cult-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>Affinities Mods (${u.affinity_mods.length})</span><input type="text" placeholder="Filter…" style="width:150px;padding:2px 6px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px" oninput="const q=this.value.trim().toLowerCase();this.closest('.poe-cult-box').querySelectorAll('.poe-aff-mod').forEach(el=>{el.style.display=!q||el.textContent.toLowerCase().includes(q)?'':'none'})" /></div><div style="max-height:360px;overflow-y:auto;margin-top:6px;text-align:left">${u.affinity_mods.map(m => `<div class="poe-cult-mod poe-aff-mod" style="padding:4px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:12px;line-height:1.45">${highlightModLine(m, u.keywords_used, u.granted_skills)}</div>`).join("")}</div></div>` : ""}
         ${u.flavour_text ? `<div class="poe-sep"></div><div class="poe-flavour">${escHtml(u.flavour_text).replace(/\n/g, "<br/>")}</div>` : ""}
         ${u.english_name ? `<div class="poe-eng">${escHtml(u.english_name)}</div>` : ""}
       </div>
@@ -2575,8 +3493,8 @@ async function openUniqueDetail(slug) {
 
     <div class="detail-tags-card">
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <strong style="font-size:12px;color:var(--gold)">手动自定义标签（同步给 AI 检索）</strong>
-        <a href="${escAttr(u.url)}" target="_blank" style="font-size:12px;color:#70c8ff;text-decoration:none">编年史原页 ↗</a>
+        <strong style="font-size:12px;color:var(--gold)">${escHtml(t.customTagsHint)}</strong>
+        <a href="${escAttr(u.url)}" target="_blank" style="font-size:12px;color:#70c8ff;text-decoration:none">${escHtml(t.poe2dbOrigLink)}</a>
       </div>
       <div class="unique-tags-row" id="detail-tags-row">${renderDetailTagRow(u.slug, u.custom_tags || [])}</div>
     </div>
@@ -2586,12 +3504,13 @@ async function openUniqueDetail(slug) {
 
 function renderDetailTagRow(slug, tags) {
   const s = escAttr(slug);
-  const pills = tags.map(t =>
-    `<span class="utag">${escHtml(t)}<button onclick="removeDetailTag('${s}', ${escAttr(JSON.stringify(t))})">×</button></span>`
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  const pills = tags.map(tag =>
+    `<span class="utag">${escHtml(tag)}<button onclick="removeDetailTag('${s}', ${escAttr(JSON.stringify(tag))})">×</button></span>`
   ).join("");
   return pills +
-    `<input class="utag-input" list="custom-tag-list" placeholder="+ 输入标签回车" onkeydown="if(event.key==='Enter'){addDetailTag('${s}', this)}" />` +
-    `<button class="btn" style="padding:3px 9px;border-radius:99px" onclick="addDetailTag('${s}', this.previousElementSibling)">+ 添加</button>`;
+    `<input class="utag-input" list="custom-tag-list" placeholder="${escAttr(t.addTagPh)}" onkeydown="if(event.key==='Enter'){addDetailTag('${s}', this)}" />` +
+    `<button class="btn" style="padding:3px 9px;border-radius:99px" onclick="addDetailTag('${s}', this.previousElementSibling)">${escHtml(t.addTagBtn)}</button>`;
 }
 
 async function saveDetailTags(slug, newTags) {
@@ -2625,6 +3544,7 @@ function removeDetailTag(slug, tag) {
 async function runUniqueSearch() {
   showUniqueList();
   const payload = {
+    lang: ACTIVE_LANG,
     keywords: document.getElementById("u-kw").value,
     tab: document.getElementById("u-tab").value,
     item_class: document.getElementById("u-cls").value,
@@ -2637,8 +3557,8 @@ async function runUniqueSearch() {
     body: JSON.stringify(payload),
   }).then(r => r.json());
 
-  document.getElementById("u-meta").textContent =
-    `共 ${data.matched_count} 件暗金` + (data.truncated ? "（显示前 60 件，点击卡片看详情）" : "（点击卡片看游戏内详情与悬停技能）");
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  document.getElementById("u-meta").textContent = t.uMetaFmt(data.matched_count, data.truncated);
 
   document.getElementById("u-grid").innerHTML = data.items.map(u => `
     <div class="u-list-card" onclick="openUniqueDetail('${escAttr(u.slug)}')">
@@ -2656,6 +3576,7 @@ document.getElementById("u-kw").addEventListener("keydown", e => { if (e.key ===
 /* ==================== 左侧：词缀查库 & 技能库 & 知识逻辑 ==================== */
 async function runModSearch() {
   const payload = {
+    lang: ACTIVE_LANG,
     keywords: document.getElementById("s-kw").value,
     category: document.getElementById("s-cat").value,
     source: document.getElementById("s-src").value,
@@ -2667,7 +3588,8 @@ async function runModSearch() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   }).then(r => r.json());
-  document.getElementById("s-meta").textContent = `命中 ${data.matched_raw_rows} 条，聚合后 ${data.grouped_count} 条`;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  document.getElementById("s-meta").textContent = t.modsMetaFmt(data.matched_raw_rows, data.grouped_count);
   document.getElementById("s-tbody").innerHTML = data.items.map(it => `
     <tr>
       <td>${escHtml(it.source)}</td>
@@ -2708,17 +3630,18 @@ async function openSkillDetail(slug) {
   hideTooltip();
   switchLeftTab("skills");
   switchMobilePane("left");
-  const sk = await fetch("/api/skill/" + encodeURIComponent(slug)).then(r => r.json());
+  const sk = await fetch(apiUrl("/api/skill/" + encodeURIComponent(slug))).then(r => r.json());
   if (sk.error) return;
   document.getElementById("skills-list-mode").style.display = "none";
   document.getElementById("skills-detail-mode").style.display = "flex";
 
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   const lv = sk.level_effect || { headers: [], rows: [] };
   const rec = sk.recommended_supports || [];
   const supBy = sk.supported_by_items || [];
   const supGems = sk.supported_gems_items || [];
   CURRENT_SUP_ITEMS = supBy.length ? supBy : supGems;
-  const supTitle = supBy.length ? `Supported By 可连辅助宝石（${supBy.length}）` : (supGems.length ? `Supported Gem 可辅助技能（${supGems.length}）` : "");
+  const supTitle = supBy.length ? t.supByTitle(supBy.length) : (supGems.length ? t.supGemTitle(supGems.length) : "");
 
   const box = document.getElementById("skill-detail-container");
   box.innerHTML = `
@@ -2729,24 +3652,24 @@ async function openSkillDetail(slug) {
           <div style="font-size:18px;font-weight:700;color:#54e1d6">${escHtml(sk.name)} <span style="font-size:12px;color:#8cb8bc;font-weight:400">${escHtml(sk.english_name || "")}</span></div>
           <div style="font-size:12px;color:#9eb5b8;margin-top:2px">${escHtml(sk.category || "")} · ${escHtml(sk.gem_color || "")} ${sk.type_line ? "· " + escHtml(sk.type_line) : ""}</div>
         </div>
-        <a href="${escAttr(sk.url)}" target="_blank" style="font-size:12px;color:#70c8ff;text-decoration:none;white-space:nowrap">编年史 ↗</a>
+        <a href="${escAttr(sk.url)}" target="_blank" style="font-size:12px;color:#70c8ff;text-decoration:none;white-space:nowrap">${escHtml(t.poe2dbLink)}</a>
       </div>
       <div class="skill-card-body">
-        ${sk.tags ? `<div style="color:#a9b4c9"><strong>标签：</strong>${escHtml(sk.tags)}</div>` : ""}
+        ${sk.tags ? `<div style="color:#a9b4c9"><strong>${escHtml(t.tagsLabel)}</strong>${escHtml(sk.tags)}</div>` : ""}
         ${sk.active_types ? `<div style="color:#8f9bb3;font-size:12px"><strong>Active Type：</strong>${escHtml(sk.active_types)}</div>` : ""}
         ${(sk.properties || []).length ? `<div style="color:#dce2ef">${sk.properties.map(p => escHtml(p)).join(" ｜ ")}</div>` : ""}
         ${sk.requirements ? `<div style="color:#b8c0d4">${escHtml(sk.requirements)}</div>` : ""}
-        ${(sk.from_sources || []).length ? `<div style="color:#c9b48a;font-size:12px"><strong>来源：</strong>${sk.from_sources.map(f => escHtml(f)).join("；")}</div>` : ""}
+        ${(sk.from_sources || []).length ? `<div style="color:#c9b48a;font-size:12px">${sk.from_sources.map(f => escHtml(f)).join("；")}</div>` : ""}
         ${sk.description ? `<div style="color:#96d4a8;font-style:italic;padding-top:6px;border-top:1px solid #22303c">${escHtml(sk.description).replace(/\n/g, "<br/>")}</div>` : ""}
         ${(sk.explicit_mods || []).length ? `<div style="color:#8b9dff;padding-top:6px;border-top:1px solid #22303c">${sk.explicit_mods.map(m => "• " + escHtml(m)).join("<br/>")}</div>` : ""}
-        ${(sk.quality_mods || []).length ? `<div style="color:var(--gold);padding-top:6px;border-top:1px solid #22303c"><strong>品质额外效果：</strong>${sk.quality_mods.map(m => escHtml(m)).join(" / ")}</div>` : ""}
-        ${(sk.alternate_qualities || []).length ? sk.alternate_qualities.map(q => `<div style="color:#b99bff;padding-top:6px;border-top:1px solid #22303c"><strong>${escHtml(q.quality)}（古灵升华异品质）：</strong>${(q.effects || []).map(m => escHtml(m)).join(" / ")}</div>`).join("") : ""}
+        ${(sk.quality_mods || []).length ? `<div style="color:var(--gold);padding-top:6px;border-top:1px solid #22303c"><strong>${escHtml(t.qualityLabel)}</strong>${sk.quality_mods.map(m => escHtml(m)).join(" / ")}</div>` : ""}
+        ${(sk.alternate_qualities || []).length ? sk.alternate_qualities.map(q => `<div style="color:#b99bff;padding-top:6px;border-top:1px solid #22303c"><strong>${escHtml(q.quality)}：</strong>${(q.effects || []).map(m => escHtml(m)).join(" / ")}</div>`).join("") : ""}
       </div>
     </div>
 
     ${rec.length ? `
       <div class="skill-section">
-        <div class="skill-sec-hdr">Recommended Support Gems 推荐辅助宝石</div>
+        <div class="skill-sec-hdr">${escHtml(t.recSupTitle)}</div>
         <div>
           ${rec.map(r => `
             <div class="rec-tier-row">
@@ -2758,7 +3681,7 @@ async function openSkillDetail(slug) {
 
     ${lv.rows && lv.rows.length ? `
       <div class="skill-section">
-        <div class="skill-sec-hdr">Level Effect 等级数值表（共 ${lv.rows.length} 级）</div>
+        <div class="skill-sec-hdr">${escHtml(t.levelTableTitle(lv.rows.length))}</div>
         <div class="level-table-wrap">
           <table class="level-table">
             <thead><tr>${lv.headers.map(h => `<th>${escHtml(h)}</th>`).join("")}</tr></thead>
@@ -2771,7 +3694,7 @@ async function openSkillDetail(slug) {
       <div class="skill-section">
         <div class="skill-sec-hdr">
           <span>${escHtml(supTitle)}</span>
-          <input style="width:190px;padding:4px 8px;font-size:12px" placeholder="筛选宝石名称…" oninput="filterSupGrid(this.value)" />
+          <input style="width:190px;padding:4px 8px;font-size:12px" placeholder="${escAttr(t.filterGemPh)}" oninput="filterSupGrid(this.value)" />
         </div>
         <div class="sup-grid" id="sup-grid-body"></div>
       </div>` : ""}
@@ -2790,12 +3713,14 @@ let SKILL_RENDER_SEQ = 0;       // 分批渲染的令牌，旧批次自动作废
 
 function skillChipHtml(f) {
   const on = SKILL_TAG_SEL.has(f.tag);
-  return `<button class="tag-chip${on ? " active" : ""}" data-tag="${escAttr(f.tag)}" title="${escAttr(f.tag)}：${f.count} 个宝石" onclick="toggleSkillTag(this.dataset.tag)">${escHtml(f.tag)}<span class="tag-num">${f.count}</span></button>`;
+  const titleTxt = ACTIVE_LANG === "us" ? `${f.tag}: ${f.count} gems` : `${f.tag}：${f.count} 个宝石`;
+  return `<button class="tag-chip${on ? " active" : ""}" data-tag="${escAttr(f.tag)}" title="${escAttr(titleTxt)}" onclick="toggleSkillTag(this.dataset.tag)">${escHtml(f.tag)}<span class="tag-num">${f.count}</span></button>`;
 }
 
 function renderSkillTagCloud() {
   const box = document.getElementById("sk-tagcloud");
   if (!box) return;
+  const isEn = ACTIVE_LANG === "us";
   // 窄屏一行只放得下五六个标签，默认就少露一些，免得筛选条吃掉半屏
   const firstN = window.innerWidth < 720 ? 24 : SKILL_TAG_FIRST;
   const primary = SKILL_FACETS.slice(0, firstN);
@@ -2808,7 +3733,9 @@ function renderSkillTagCloud() {
   if (more) {
     if (rest.length) {
       more.style.display = "";
-      more.textContent = SKILL_TAGS_EXPANDED ? "收起标签" : `展开其余 ${rest.length} 个标签`;
+      more.textContent = SKILL_TAGS_EXPANDED
+        ? (isEn ? "Collapse tags" : "收起标签")
+        : (isEn ? `Show ${rest.length} more tags` : `展开其余 ${rest.length} 个标签`);
     } else {
       more.style.display = "none";
     }
@@ -2817,8 +3744,10 @@ function renderSkillTagCloud() {
   if (sel) {
     const tags = Array.from(SKILL_TAG_SEL);
     sel.innerHTML = tags.length
-      ? `已选：<b>${tags.map(escHtml).join(" + ")}</b>（需同时命中，再点一次取消）`
-      : "未选择标签 · 可多选，同时命中才算数";
+      ? (isEn
+          ? `Selected: <b>${tags.map(escHtml).join(" + ")}</b> (match all, click again to remove)`
+          : `已选：<b>${tags.map(escHtml).join(" + ")}</b>（需同时命中，再点一次取消）`)
+      : (isEn ? "No tags selected · multi-select (AND match)" : "未选择标签 · 可多选，同时命中才算数");
   }
 }
 
@@ -2860,7 +3789,7 @@ function renderSkillCards(items) {
   const seq = ++SKILL_RENDER_SEQ;
   grid.innerHTML = "";
   if (!items.length) {
-    grid.innerHTML = `<div class="sk-empty">没有命中任何宝石 —— 取消一两个标签或清空关键词再试。</div>`;
+    grid.innerHTML = `<div class="sk-empty">${ACTIVE_LANG === "us" ? "No matching gems — try removing a tag or clearing keywords." : "没有命中任何宝石 —— 取消一两个标签或清空关键词再试。"}</div>`;
     return;
   }
   // 全库近千张卡片，一次 innerHTML 会卡住主线程；按帧分批追加，滚到哪都有内容
@@ -2880,11 +3809,12 @@ async function runSkillSearch() {
   showSkillList();
   const seq = ++SKILL_SEARCH_SEQ;
   const meta = document.getElementById("sk-meta");
-  meta.textContent = "查询中…";
+  meta.textContent = ACTIVE_LANG === "us" ? "Searching..." : "查询中…";
   const data = await fetch("/api/search_skills", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
+      lang: ACTIVE_LANG,
       keywords: document.getElementById("sk-kw").value,
       category: document.getElementById("sk-cat").value,
       gem_color: document.getElementById("sk-col").value,
@@ -2892,7 +3822,7 @@ async function runSkillSearch() {
     }),
   }).then(r => r.json()).catch(e => ({ error: String(e) }));
   if (seq !== SKILL_SEARCH_SEQ) return;
-  if (data.error) { meta.textContent = "查询失败：" + data.error; return; }
+  if (data.error) { meta.textContent = (ACTIVE_LANG === "us" ? "Search failed: " : "查询失败：") + data.error; return; }
   if (Array.isArray(data.facets) && data.facets.length) {
     SKILL_FACETS = data.facets;
     renderSkillTagCloud();
@@ -2900,11 +3830,8 @@ async function runSkillSearch() {
     // 后端还是旧版本（没有 facets）时先收起筛选条，不要留一个空壳
     document.getElementById("sk-tagbar").style.display = "none";
   }
-  const tags = Array.from(SKILL_TAG_SEL);
-  const metaParts = [`共命中 ${data.matched_count} / ${data.total || (data.items || []).length} 个宝石/技能`];
-  if (tags.length) metaParts.push(`标签：${tags.join(" + ")}`);
-  metaParts.push(data.truncated ? "已截断显示" : "全部显示");
-  meta.textContent = metaParts.join(" ｜ ") + "（点击卡片进入完整详情页）";
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  meta.textContent = t.skillsMetaFmt(data.matched_count, data.total || (data.items || []).length);
   renderSkillCards(data.items || []);
 }
 document.getElementById("sk-kw").addEventListener("keydown", e => { if (e.key === "Enter") runSkillSearch(); });
@@ -2917,21 +3844,25 @@ document.getElementById("sk-kw").addEventListener("input", () => {
 
 
 async function loadCustomLogic() {
-  const res = await fetch("/api/custom_logic").then(r => r.json());
+  const res = await fetch(apiUrl("/api/custom_logic")).then(r => r.json());
   const ed = document.getElementById("logic-editor");
   ed.value = res.content || "";
-  document.getElementById("logic-status").textContent = `已加载（${ed.value.length} 字）`;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  document.getElementById("logic-status").textContent = t.logicLoadedFmt(ed.value.length);
 }
 async function saveCustomLogic() {
   const ed = document.getElementById("logic-editor");
   const st = document.getElementById("logic-status");
-  st.textContent = "保存中…";
-  const res = await fetch("/api/custom_logic", {
+  const isEn = ACTIVE_LANG === "us";
+  st.textContent = isEn ? "Saving..." : "保存中…";
+  const res = await fetch(apiUrl("/api/custom_logic"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content: ed.value }),
   }).then(r => r.json());
-  st.innerHTML = res.ok ? `<span class="badge-ok">✓ 已保存生效（${res.length} 字）</span>` : "保存失败";
+  st.innerHTML = res.ok
+    ? (isEn ? `<span class="badge-ok">✓ Saved (${res.length} chars)</span>` : `<span class="badge-ok">✓ 已保存生效（${res.length} 字）</span>`)
+    : (isEn ? "Save failed" : "保存失败");
 }
 document.getElementById("logic-editor").addEventListener("keydown", e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveCustomLogic(); }
@@ -3219,23 +4150,28 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
     mentionedPassives = findMentionedPassives(content, [...mentioned.map(x => x.name), ...mentionedSkills.map(x => x.name), ...mentionedBases.map(x => x.name)]);
   }
 
-  const timeTag = elapsedSec != null ? ` · 耗时 ${elapsedSec}s` : "";
+  const isEn = ACTIVE_LANG === "us";
+  const timeTag = elapsedSec != null ? (isEn ? ` · ${elapsedSec}s` : ` · 耗时 ${elapsedSec}s`) : "";
 
   // 多专家协作轨迹（如有）
   if (expertTrace && expertTrace.length) {
     const details = document.createElement("details");
     details.className = "tools-box";
     const rMode = (routeInfo && routeInfo.mode === "multi_expert")
-      ? `多专家并发协作：${(routeInfo.experts || []).join(" + ")} → 主控汇总`
-      : `智能路由 → ${(routeInfo && routeInfo.experts ? routeInfo.experts[0] : expertTrace[0].label)}`;
+      ? (isEn
+          ? `Multi-Specialist: ${(routeInfo.experts || []).join(" + ")} -> Synthesis`
+          : `多专家并发协作：${(routeInfo.experts || []).join(" + ")} → 主控汇总`)
+      : (isEn
+          ? `Smart Route -> ${(routeInfo && routeInfo.experts ? routeInfo.experts[0] : expertTrace[0].label)}`
+          : `智能路由 → ${(routeInfo && routeInfo.experts ? routeInfo.experts[0] : expertTrace[0].label)}`);
     const totalCalls = (toolTrace || []).length;
     details.innerHTML =
-      `<summary>${escHtml(rMode)}（${totalCalls} 次查库${timeTag}，点击展开）</summary>` +
-      (routeInfo && routeInfo.reason ? `<div style="margin-top:4px;color:var(--muted)">路由依据：${escHtml(routeInfo.reason)}</div>` : "") +
+      `<summary>${escHtml(rMode)}${isEn ? ` (${totalCalls} queries${timeTag}, click to expand)` : `（${totalCalls} 次查库${timeTag}，点击展开）`}</summary>` +
+      (routeInfo && routeInfo.reason ? `<div style="margin-top:4px;color:var(--muted)">${isEn ? "Route reason: " : "路由依据："}${escHtml(routeInfo.reason)}</div>` : "") +
       expertTrace.map(ex => `
         <details class="expert-card">
-          <summary>${escHtml(ex.label)}（${ex.tool_count} 次查库）</summary>
-          ${ex.task ? `<div style="font-size:11px;color:var(--muted);margin-top:4px">子任务：${escHtml(ex.task)}</div>` : ""}
+          <summary>${escHtml(ex.label)}${isEn ? ` (${ex.tool_count} queries)` : `（${ex.tool_count} 次查库）`}</summary>
+          ${ex.task ? `<div style="font-size:11px;color:var(--muted);margin-top:4px">${isEn ? "Subtask: " : "子任务："}${escHtml(ex.task)}</div>` : ""}
           ${(ex.tools || []).map(t => `<div class="tool-item">▸ ${escHtml(t.name)}(${escHtml(JSON.stringify(t.args))}) → ${escHtml(JSON.stringify(t.summary))}</div>`).join("")}
           ${expertTrace.length > 1 && ex.summary ? `<div class="expert-report">${escHtml(ex.summary)}</div>` : ""}
         </details>
@@ -3244,8 +4180,8 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   } else if (toolTrace && toolTrace.length) {
     const details = document.createElement("details");
     details.className = "tools-box";
-    details.innerHTML = `<summary>已调用 ${toolTrace.length} 次本地数据库工具${timeTag}（点击展开）</summary>` +
-      toolTrace.map(t => `<div class="tool-item">▸ ${escHtml(t.name)}(${escHtml(JSON.stringify(t.args))})\n  摘要：${escHtml(JSON.stringify(t.summary))}</div>`).join("");
+    details.innerHTML = `<summary>${isEn ? `Called ${toolTrace.length} local DB tools${timeTag} (click to expand)` : `已调用 ${toolTrace.length} 次本地数据库工具${timeTag}（点击展开）`}</summary>` +
+      toolTrace.map(t => `<div class="tool-item">▸ ${escHtml(t.name)}(${escHtml(JSON.stringify(t.args))})\n  ${isEn ? "Summary: " : "摘要："}${escHtml(JSON.stringify(t.summary))}</div>`).join("");
     wrap.appendChild(details);
   }
 
@@ -3256,7 +4192,7 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   if (mentioned.length) {
     const bar = document.createElement("div");
     bar.className = "linked-bar";
-    bar.innerHTML = `<span class="linked-bar-label">联动暗金：</span>` +
+    bar.innerHTML = `<span class="linked-bar-label">${isEn ? "Linked Uniques: " : "联动暗金："}</span>` +
       mentioned.map((u, idx) =>
         `<button class="linked-chip ${(!jumpToSkillFirst && idx === 0) ? "active" : ""}" onclick="selectLinkedChip(this, 'unique', '${escAttr(u.slug)}')">${escHtml(u.label || u.name)}</button>`
       ).join("");
@@ -3266,7 +4202,7 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   if (mentionedSkills.length) {
     const sbar = document.createElement("div");
     sbar.className = "linked-bar linked-bar-skill";
-    sbar.innerHTML = `<span class="linked-bar-label">联动技能：</span>` +
+    sbar.innerHTML = `<span class="linked-bar-label">${isEn ? "Linked Skills: " : "联动技能："}</span>` +
       mentionedSkills.slice(0, 15).map((s, idx) =>
         `<button class="linked-chip linked-chip-skill ${(jumpToSkillFirst && idx === 0) ? "active" : ""}" onclick="selectLinkedChip(this, 'skill', '${escAttr(s.slug)}')">${escHtml(s.name)}</button>`
       ).join("");
@@ -3276,7 +4212,7 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   if (mentionedBases.length) {
     const bbar = document.createElement("div");
     bbar.className = "linked-bar linked-bar-base";
-    bbar.innerHTML = `<span class="linked-bar-label">联动底材：</span>` +
+    bbar.innerHTML = `<span class="linked-bar-label">${isEn ? "Linked Bases: " : "联动底材："}</span>` +
       mentionedBases.slice(0, 15).map((b, idx) =>
         `<button class="linked-chip linked-chip-base ${(!mentioned.length && !mentionedSkills.length && idx === 0) ? "active" : ""}" onclick="selectLinkedChip(this, 'base', '${escAttr(b.name)}', '${escAttr(b.category)}')">${escHtml(b.name)}</button>`
       ).join("");
@@ -3286,7 +4222,7 @@ function appendMessage(role, content, toolTrace, toolSkills, routeInfo, expertTr
   if (mentionedPassives.length) {
     const pbar = document.createElement("div");
     pbar.className = "linked-bar linked-bar-passive";
-    pbar.innerHTML = `<span class="linked-bar-label">联动天赋：</span>` +
+    pbar.innerHTML = `<span class="linked-bar-label">${isEn ? "Linked Passives: " : "联动天赋："}</span>` +
       mentionedPassives.slice(0, 15).map((p, idx) =>
         `<button class="linked-chip linked-chip-passive ${(!mentioned.length && !mentionedSkills.length && !mentionedBases.length && idx === 0) ? "active" : ""}" onclick="selectLinkedChip(this, 'passive', '${escAttr(p.id)}')" title="${escAttr(p.name)}">${escHtml(p.matchText)}</button>`
       ).join("");
@@ -3394,7 +4330,7 @@ async function sendChat() {
   loadingEl.innerHTML = `
     <div class="progress-card">
       <div class="progress-hdr">
-        <div class="progress-title"><span class="pulse-dot"></span><span id="prog-latest">正在思考并检索本地数据库…</span></div>
+        <div class="progress-title"><span class="pulse-dot"></span><span id="prog-latest">${ACTIVE_LANG === "us" ? "Thinking and querying local PoE2 database..." : "正在思考并检索本地数据库…"}</span></div>
         <span class="progress-timer" id="prog-timer">0.0s</span>
       </div>
       <div class="progress-steps" id="prog-steps">
@@ -3436,9 +4372,11 @@ async function sendChat() {
       headers: { "Content-Type": "application/json" },
       signal: currentAbortController.signal,
       body: JSON.stringify({
+        lang: ACTIVE_LANG,
         messages: chatHistory,
         base_url: elUrl.value.trim(),
-        api_key: elKey.value.trim(),
+        api_key: ACTIVE_PROVIDER === "chatgpt_oauth" ? SIWC_SENTINEL : elKey.value.trim(),
+        auth_mode: ACTIVE_PROVIDER === "chatgpt_oauth" ? "chatgpt_oauth" : "api_key",
         model: elModel.value.trim(),
         fast_model: elFastModel.value.trim(),
         concise: CONCISE_MODE,
@@ -3449,12 +4387,13 @@ async function sendChat() {
     const data = await resp.json();
     stopTimers();
     loadingEl.remove();
+    const isEn = ACTIVE_LANG === "us";
     if (data.cancelled) {
-      appendMessage("error", "已手动停止本次回答。", null, null, null, null, null, false);
+      appendMessage("error", isEn ? "Response stopped by user." : "已手动停止本次回答。", null, null, null, null, null, false);
       chatHistory.pop();
       if (conv) { conv.messages.pop(); saveConversations(); }
     } else if (!resp.ok || data.error) {
-      appendMessage("error", "请求失败：" + (data.error || resp.statusText), null, null, null, null, null, false);
+      appendMessage("error", (isEn ? "Request failed: " : "请求失败：") + (data.error || resp.statusText), null, null, null, null, null, false);
       chatHistory.pop();
       if (conv) { conv.messages.pop(); saveConversations(); }
     } else {
@@ -3482,10 +4421,11 @@ async function sendChat() {
   } catch (err) {
     stopTimers();
     loadingEl.remove();
+    const isEn = ACTIVE_LANG === "us";
     if (err.name === "AbortError") {
-      appendMessage("error", "已手动停止本次回答。", null, null, null, null, null, false);
+      appendMessage("error", isEn ? "Response stopped by user." : "已手动停止本次回答。", null, null, null, null, null, false);
     } else {
-      appendMessage("error", "网络错误：" + err.message, null, null, null, null, null, false);
+      appendMessage("error", (isEn ? "Network error: " : "网络错误：") + err.message, null, null, null, null, null, false);
     }
     chatHistory.pop();
     if (conv) { conv.messages.pop(); saveConversations(); }
@@ -3573,7 +4513,7 @@ async function loadTreeGraph() {
   if (bar) bar.innerHTML = `<span>正在加载天赋图集与 5,000+ 节点…</span>`;
   try {
     const [graph, atlas] = await Promise.all([
-      fetch("/api/passive_graph").then(r => r.json()),
+      fetch(apiUrl("/api/passive_graph")).then(r => r.json()),
       fetch("/api/passive_atlas").then(r => r.json()).catch(() => null),
     ]);
     TREE.nodes = graph.nodes || {};
@@ -3594,17 +4534,6 @@ async function loadTreeGraph() {
       if (TREE.adj.has(a) && TREE.adj.has(b)) { TREE.adj.get(a).push(b); TREE.adj.get(b).push(a); }
     }
     if (atlas) loadTreeAtlas(atlas);
-    const mtBanner = treeEl("tree-mt-notice");
-    if (mtBanner) {
-      const meta = graph.meta || {};
-      if (meta.machine_translated) {
-        const noticeText = meta.translation_notice || "当前天赋树中文名称为机器翻译，不一定完全准确，请以英文原文与游戏内为准。";
-        mtBanner.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12.5"/><circle cx="12" cy="16" r="0.6" fill="currentColor"/></svg><span>${escHtml(noticeText)}</span>`;
-        mtBanner.style.display = "flex";
-      } else {
-        mtBanner.style.display = "none";
-      }
-    }
     TREE.loaded = true;
     TREE.loading = false;
     const boxEl = treeEl("tree-canvas-box");
@@ -3658,7 +4587,8 @@ function buildTreeAscSelect() {
   if (!sel) return;
   const group = TREE.classGroups.find(g => g.start === TREE.startId);
   const asc = (group && group.ascendancies) || [];
-  sel.innerHTML = `<option value="">未选择升华</option>` + asc
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  sel.innerHTML = `<option value="">${escHtml(t.noAscLabel)}</option>` + asc
     .filter(a => a.start && TREE.nodes[a.start])
     .map(a => `<option value="${escAttr(a.name)}">${escHtml(a.name)}</option>`)
     .join("");
@@ -4563,20 +5493,22 @@ function toggleTreeFullscreen() {
 function renderTreeHud() {
   const hud = treeEl("tree-hud");
   if (!hud) return;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   const spent = treeSpent("main");
   const ascSpent = treeSpent("asc");
-  const toggle = TREE.sideOpen ? "" : `<button class="tree-hud-btn" onclick="toggleTreeSide()">规划面板</button>`;
-  const anoint = TREE.anointId ? `<span class="tree-pts is-anoint">涂油 <strong>1</strong></span>` : "";
+  const toggle = TREE.sideOpen ? "" : `<button class="tree-hud-btn" onclick="toggleTreeSide()">${escHtml(t.treePanelBtn)}</button>`;
+  const anoint = TREE.anointId ? `<span class="tree-pts is-anoint">Anoint <strong>1</strong></span>` : "";
   hud.innerHTML =
-    `<span class="tree-pts">天赋 <strong>${spent}</strong> / ${TREE.points.total} · 剩 ${TREE.points.total - spent}</span>` +
-    `<span class="tree-pts is-asc">升华 <strong>${ascSpent}</strong> / ${TREE.points.asc}</span>` + anoint +
+    `<span class="tree-pts">${t.treeHudPassives(spent, TREE.points.total, TREE.points.total - spent)}</span>` +
+    `<span class="tree-pts is-asc">${t.treeHudAsc(ascSpent, TREE.points.asc)}</span>` + anoint +
     toggle;
 }
 
 function updateTreeStatusBar() {
   const bar = treeEl("tree-status-bar");
   if (!bar) return;
-  let html = `<span>点击节点加点，再点一次退点 · 青色虚线为涂油专属（详情里可标记）· 滚轮缩放</span>`;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  let html = `<span>${escHtml(t.treeStatusHint)}</span>`;
   if (TREE.aiNodes.size) {
     html += `<span class="tree-ai-chip">AI 路线 ${TREE.aiCost} 点` +
       `<button onclick="applyTreeAiPath()">一键加点</button>` +
@@ -4685,46 +5617,47 @@ function renderTreeSide() {
   const selected = TREE.selectedId ? TREE.nodes[TREE.selectedId] : null;
   const summary = treeSummarize();
 
-  let html = `<div class="tree-side-hdr"><strong>构筑规划</strong><button onclick="toggleTreeSide()" title="收起">×</button></div><div class="tree-side-body">`;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  let html = `<div class="tree-side-hdr"><strong>${escHtml(t.plannerTitle)}</strong><button onclick="toggleTreeSide()">×</button></div><div class="tree-side-body">`;
 
   html += `<div>
-      <div class="tree-sec-title">天赋点 <em>${spent} / ${total} · 剩 ${total - spent}</em></div>
+      <div class="tree-sec-title">${escHtml(t.passivesLabel)} <em>${spent} / ${total} · ${total - spent}</em></div>
       <div style="height:6px;background:var(--panel-2);border-radius:99px;overflow:hidden">
         <div style="height:100%;width:${pct.toFixed(1)}%;background:linear-gradient(90deg,#7a5c32,#efc27a)"></div>
       </div>
       <div style="margin-top:7px;font-size:11.5px;color:var(--muted)">
-        升华点 <b style="color:#c3a0ec;font-family:var(--font-mono)">${ascSpent} / ${TREE.points.asc}</b>
-        ${TREE.ascKey ? " · " + escHtml(TREE.ascKey) : " · 未选择升华"}
+        ${escHtml(t.ascPointsLabel)} <b style="color:#c3a0ec;font-family:var(--font-mono)">${ascSpent} / ${TREE.points.asc}</b>
+        ${TREE.ascKey ? " · " + escHtml(TREE.ascKey) : " · " + escHtml(t.noAscLabel)}
       </div>
     </div>`;
 
-  html += `<div><div class="tree-sec-title">已加点构成</div><div class="tree-kind-row">${treeKindCounts() || '<span class="tree-empty">还没加点</span>'}</div></div>`;
+  html += `<div><div class="tree-sec-title">${escHtml(t.allocCompLabel)}</div><div class="tree-kind-row">${treeKindCounts() || `<span class="tree-empty">${escHtml(t.noAllocYet)}</span>`}</div></div>`;
 
-  html += `<div><div class="tree-sec-title">已激活加成 <em>${summary.length} 条词条${TREE.anointId ? " · 含涂油" : ""}</em></div>` +
+  html += `<div><div class="tree-sec-title">${escHtml(t.activeBonusesLabel)} <em>${summary.length}</em></div>` +
     (summary.length
       ? summary.map(row => `<div class="tree-stat-line"><span>${escHtml(row.text)}</span><em>×${row.count}</em></div>`).join("")
-      : `<div class="tree-empty">点天赋后，这里会实时汇总所有已加点提供的属性与词条（数字按同类词条合并）。</div>`) +
+      : `<div class="tree-empty">${escHtml(t.bonusesSummaryEmpty)}</div>`) +
     `</div>`;
 
-  html += `<div><div class="tree-sec-title">节点详情</div>${selected ? treeNodeCard(selected) : `<div class="tree-empty">把鼠标移到节点看词条；点击节点加点，再点一次退点。</div>`}</div>`;
+  html += `<div><div class="tree-sec-title">${escHtml(t.nodeDetailLabel)}</div>${selected ? treeNodeCard(selected) : `<div class="tree-empty">${escHtml(t.nodeDetailEmpty)}</div>`}</div>`;
 
   if (TREE.searchQ) {
     const rows = TREE.searchList.slice(0, 120);
-    html += `<div><div class="tree-sec-title">搜索结果 <em>${TREE.searchList.length} 个</em></div>` +
+    html += `<div><div class="tree-sec-title">Results <em>${TREE.searchList.length}</em></div>` +
       (rows.length ? rows.map(id => {
         const n = TREE.nodes[id];
         if (!n) return "";
         return `<div class="tree-hit-row${treeIsAllocated(id) ? " is-alloc" : ""}" onclick="treeFocusNode('${escAttr(id)}')">` +
           `<span>${escHtml(n.t)}</span>${escHtml(n.n || id)}</div>`;
-      }).join("") : `<div class="tree-empty">没有匹配的天赋</div>`) +
+      }).join("") : `<div class="tree-empty">—</div>`) +
       `</div>`;
   }
 
   html += `</div><div class="tree-side-foot">
-      <button class="btn" onclick="exportTreeBuild()">导出构筑</button>
-      <button class="btn" onclick="document.getElementById('tree-import-file').click()">导入构筑</button>
-      <button class="btn" onclick="copyTreeBuildLink()">复制链接</button>
-      <button class="btn" onclick="clearTreeAlloc()">清空加点</button>
+      <button class="btn" onclick="exportTreeBuild()">${escHtml(t.exportBuildBtn)}</button>
+      <button class="btn" onclick="document.getElementById('tree-import-file').click()">${escHtml(t.importBuildBtn)}</button>
+      <button class="btn" onclick="copyTreeBuildLink()">${escHtml(t.copyLinkBtn)}</button>
+      <button class="btn" onclick="clearTreeAlloc()">${escHtml(t.clearAllocBtn)}</button>
       <input id="tree-import-file" type="file" accept=".json,application/json" style="display:none" onchange="importTreeBuild(this)" />
     </div>`;
   side.innerHTML = html;
@@ -4928,7 +5861,7 @@ function applyTreeAiPath() {
 let ASC_LIST = [];
 async function ensureAscLoaded() {
   if (ASC_LIST.length) { renderAscList(); return; }
-  const data = await fetch("/api/ascendancies").then(r => r.json());
+  const data = await fetch(apiUrl("/api/ascendancies")).then(r => r.json());
   ASC_LIST = data.items || [];
   renderAscList();
 }
@@ -4945,7 +5878,8 @@ function renderAscList() {
         return blob.includes(q);
       })
     : ASC_LIST;
-  document.getElementById("asc-meta").textContent = `共匹配 ${filtered.length} / ${ASC_LIST.length} 个升华职业（点击卡片查看完整升华节点与前置链）`;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  document.getElementById("asc-meta").textContent = t.ascMetaFmt(filtered.length, ASC_LIST.length);
   document.getElementById("asc-grid").innerHTML = filtered.map(a => {
     const notables = (a.nodes || []).filter(n => n.is_notable).slice(0, 4).map(n => n.name);
     return `
@@ -4953,7 +5887,7 @@ function renderAscList() {
         ${a.icon_web_path ? `<img class="u-list-img" src="${escAttr(a.icon_web_path)}" loading="lazy" />` : ""}
         <div style="min-width:0;flex:1">
           <div class="u-list-name" style="color:var(--gold)">${escHtml(a.name)}</div>
-          <div class="u-list-sub">${escHtml(a.base_class)} · ${escHtml(a.english_name)} · ${a.node_count} 节点</div>
+          <div class="u-list-sub">${escHtml(a.base_class)} · ${escHtml(a.english_name)} · ${a.node_count} ${escHtml((UI_I18N[ACTIVE_LANG] || UI_I18N.cn).nodesUnit)}</div>
           <div class="u-list-preview">${notables.map(x => "• " + escHtml(x)).join("<br/>")}</div>
         </div>
       </div>`;
@@ -5079,12 +6013,13 @@ function ascShowTip(id, el) {
   if (!a || !n || !tip || !stage) return;
   const isStart = !!(a.start && a.start.id === id);
   const stats = (n.stats || []).map(x => escHtml(x).replace(/\n/g, "<br/>")).join("<br/>");
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
   tip.innerHTML = `
     <div class="asc-tip-title">${escHtml(n.name)}</div>
-    <div class="asc-tip-meta">升华：<b>${escHtml(a.name)}</b><br/>角色：<b>${escHtml(a.base_class)}</b></div>
-    <div class="asc-tip-stats">${stats || (isStart ? "升华起点" : "")}</div>
+    <div class="asc-tip-meta">${escHtml(t.ascLabel)}<b>${escHtml(a.name)}</b><br/>${escHtml(t.classLabel)}<b>${escHtml(a.base_class)}</b></div>
+    <div class="asc-tip-stats">${stats || (isStart ? escHtml(t.ascStartNode) : "")}</div>
     <div class="asc-tip-foot">
-      <span>${isStart ? "起点节点" : (n.depth != null ? `深度 ${n.depth}${n.prereqs && n.prereqs.length ? " ｜ 前置：" + escHtml(n.prereqs.join(" → ")) : " ｜ 直连升华起点"}` : "")}</span>
+      <span>${isStart ? escHtml(t.ascStartNode) : (n.depth != null ? `${escHtml(t.ascDepthLabel)} ${n.depth}${n.prereqs && n.prereqs.length ? " ｜ " + escHtml(t.ascPrereqLabel) + escHtml(n.prereqs.join(" → ")) : " ｜ " + escHtml(t.ascDirectStart)}` : "")}</span>
       <span class="asc-tip-en">${escHtml(n.english_name || "")}</span>
     </div>`;
   const stageW = stage.clientWidth || 900;
@@ -5140,10 +6075,11 @@ async function openAscDetail(slug) {
   const ready = !!(at && at.atlas && at.img && at.img.naturalWidth);
   const body = document.getElementById("asc-overlay-body");
   const bar = document.getElementById("asc-overlay-bar");
-  bar.innerHTML = `<span>升华：<b>${escHtml(a.name)}</b></span><span>角色：<b>${escHtml(a.base_class)}</b></span>` +
-    `<span>升华节点：<b>${a.node_count}</b></span><span style="color:#8c8677">鼠标移到节点查看天赋效果</span>` +
-    `<a href="${escAttr(a.url)}" target="_blank" style="color:#70c8ff;text-decoration:none">编年史 ↗</a>` +
-    `<button class="btn" onclick="closeAscOverlay()">关闭 (Esc)</button>`;
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  bar.innerHTML = `<span>${escHtml(t.ascLabel)}<b>${escHtml(a.name)}</b></span><span>${escHtml(t.classLabel)}<b>${escHtml(a.base_class)}</b></span>` +
+    `<span>${escHtml(t.ascNodesLabel)}<b>${a.node_count}</b></span><span style="color:#8c8677">${escHtml(t.ascHoverHint)}</span>` +
+    `<a href="${escAttr(a.url)}" target="_blank" style="color:#70c8ff;text-decoration:none">${escHtml(t.poe2dbLink)}</a>` +
+    `<button class="btn" onclick="closeAscOverlay()">${escHtml(t.closeEscBtn)}</button>`;
   body.innerHTML = ascStageHtml(a, ready, 62);
   document.getElementById("asc-overlay").classList.add("show");
   ascFitStage();
@@ -5169,7 +6105,7 @@ window.addEventListener("resize", () => {
 let ANOINT_DATA = { loaded: false, emotions: [], anoints: [] };
 async function ensureAnointsLoaded() {
   if (ANOINT_DATA.loaded) { renderAnoints(); return; }
-  const data = await fetch("/api/anoints").then(r => r.json());
+  const data = await fetch(apiUrl("/api/anoints")).then(r => r.json());
   ANOINT_DATA = { loaded: true, emotions: data.emotions || [], anoints: data.anoints || [] };
   document.getElementById("an-emotions-box").innerHTML =
     `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px">` +
@@ -5210,12 +6146,12 @@ function renderAnoints() {
     return true;
   });
 
-  document.getElementById("an-meta").textContent =
-    `共命中 ${list.length} / ${ANOINT_DATA.anoints.length} 条涂油配方` + (list.length > 100 ? "（显示前 100 条，请输入关键词缩小范围）" : "");
+  const t = UI_I18N[ACTIVE_LANG] || UI_I18N.cn;
+  document.getElementById("an-meta").textContent = t.anMetaFmt(list.length, ANOINT_DATA.anoints.length);
 
   document.getElementById("an-tbody").innerHTML = list.slice(0, 100).map(a => `
     <tr>
-      <td><strong style="color:${a.anoint_only ? "#ff9e7d" : "var(--gold)"}">${escHtml(a.name)}</strong>${a.anoint_only ? '<div style="font-size:10px;color:#ff9e7d">★ 仅涂油专属</div>' : ""}</td>
+      <td><strong style="color:${a.anoint_only ? "#ff9e7d" : "var(--gold)"}">${escHtml(a.name)}</strong>${a.anoint_only ? `<div style="font-size:10px;color:#ff9e7d">${escHtml(t.anOnlyBadge)}</div>` : ""}</td>
       <td style="color:#7be3db">${(a.emotions_full || []).map(e => `<span class="tag-pill" style="color:#7be3db;border-color:#2b555c">${escHtml(e)}</span>`).join("")}</td>
       <td style="color:var(--mod-blue)">${(a.stats || []).map(s => escHtml(s)).join("<br/>")}</td>
     </tr>`).join("");

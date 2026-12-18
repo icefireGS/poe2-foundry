@@ -4892,7 +4892,7 @@ def install_into_p2f() -> None:
     if not getattr(multi_agent.build_expert_prompt, "_p2f_proc_wrapped", False):
         orig_bep = multi_agent.build_expert_prompt
 
-        def wrapped_bep(expert_key: str, concise: bool = True, for_multi: bool = False) -> str:
+        def wrapped_bep(expert_key: str, concise: bool = True, for_multi: bool = False, **kwargs) -> str:
             if expert_key == "procurement":
                 logic = multi_agent._read_custom_logic()
                 logic_block = f"\n\n## 用户自定义底层逻辑\n{logic}\n" if logic else ""
@@ -4910,7 +4910,7 @@ def install_into_p2f() -> None:
                     "5. 采购范围只是许可，按机制和预算用 focus_slots 缩小范围，副套功能位根据目标技能来源用 swap_roles 指定底材、技能与必备和优选效果。区分击中回血、物理生命偷取、物理魔力偷取，不得把偷取计入第一组常驻收益。只有用户明确指定必买才传 required_slots。勿把目标暗金或毕业属性设成硬门槛。预算紧时优先给过渡方案，说明暂缺的暗金机制和后续升级顺序，不强求加预算。采购清单、价格和链接全部由交互面板展示，只简述策略或工具错误，不列装备。\n"
                     f"{logic_block}"
                 )
-            return orig_bep(expert_key, concise=concise, for_multi=for_multi)
+            return orig_bep(expert_key, concise=concise, for_multi=for_multi, **kwargs)
 
         wrapped_bep._p2f_proc_wrapped = True  # type: ignore[attr-defined]
         multi_agent.build_expert_prompt = wrapped_bep
@@ -4919,7 +4919,7 @@ def install_into_p2f() -> None:
     if hasattr(multi_agent, "synthesize_reports") and not getattr(multi_agent.synthesize_reports, "_p2f_proc_synth_wrapped", False):
         orig_synth = multi_agent.synthesize_reports
 
-        def wrapped_synth(user_messages, expert_results, base_url, api_key, model, concise=True):
+        def wrapped_synth(user_messages, expert_results, base_url, api_key, model, concise=True, **kwargs):
             try:
                 has_shop = any(
                     ("采购" in str(r.get("label") or "")) or ("精准直达" in str(r.get("reply") or ""))
@@ -4932,10 +4932,10 @@ def install_into_p2f() -> None:
                         "\n采购结果在交互面板展示。仅简述策略或未完成的原因，禁止重复列出装备、购物清单、表格或链接。"
                     )
                     msgs[-1] = last
-                    return orig_synth(msgs, expert_results, base_url, api_key, model, concise=concise)
+                    return orig_synth(msgs, expert_results, base_url, api_key, model, concise=concise, **kwargs)
             except Exception:
                 pass
-            return orig_synth(user_messages, expert_results, base_url, api_key, model, concise=concise)
+            return orig_synth(user_messages, expert_results, base_url, api_key, model, concise=concise, **kwargs)
 
         wrapped_synth._p2f_proc_synth_wrapped = True  # type: ignore[attr-defined]
         multi_agent.synthesize_reports = wrapped_synth
