@@ -1539,6 +1539,60 @@ def _match_unique_by_hints(db: Any, payload: dict[str, Any]) -> list[dict[str, A
 TARGET_TREE_FILE = Path(__file__).resolve().parent / "last_tree_sync.json"
 
 
+def import_with_settings(db, payload, *, direct=False):
+    """One validation and persistence path for the extension and local BD panel."""
+    slots = payload.get("buy_slots") if payload.get("budget") else None
+    search_depth = payload.get("search_depth") if payload.get("budget") else None
+    goal = payload.get("optimization_goal") if payload.get("budget") else None
+    preferences = payload.get("preferences") if payload.get("budget") else None
+    if slots is not None or goal is not None or preferences is not None or search_depth is not None:
+        import p2f_purchase_panel as panel
+        if preferences is not None:
+            preferences = panel.prefs.validate(preferences, panel.SCOPE_SLOTS)
+        if slots is not None:
+            slots = panel.validate_scope(slots)
+        if goal is not None:
+            panel.goals.validate_goal(goal)
+        if search_depth is not None:
+            panel.depth.validate(search_depth)
+    res = wegame_target(db, payload) if direct else build_prompt_from_ext_payload(db, payload)
+    if payload.get("budget"):
+        res["purchase_pending"] = True
+    if slots is not None or goal is not None or preferences is not None or search_depth is not None:
+        with panel.LOCK:
+            settings = panel.read("scope")
+            if preferences is not None:
+                settings["preferences"] = preferences
+            if search_depth is not None:
+                settings["search_depth"] = search_depth
+            panel.save({**settings, "slots": slots if slots is not None else panel.scope(),
+                        "goal": goal or panel.preference()}, "scope")
+    return res
+
+
+def panel_character(db, payload):
+    """Only the explicit settings action can bind a WeGame character."""
+    import p2f_wegame_importer as wg
+    action = payload.get("action")
+    if action not in ("status", "save", "refresh"):
+        raise ValueError("未知的角色操作")
+    saved = wg.load_saved_my_character(db=db, refresh=False)
+    if action != "status":
+        ov = saved.get("overview") or {}
+        link = (ov.get("share_url") or ov.get("share_code")) if action=="refresh" else payload.get("url")
+        link = str(link or "").strip()
+        if len(link)>2048 or not wg.extract_wegame_share_code(link)[0]:
+            raise ValueError("请填写有效的 WeGame 国服角色分享链接或分享码。")
+        data = wg.fetch_and_parse_wegame_character(link, db=db, save_as_mine=True)
+        saved = wg.load_saved_my_character(db=db, refresh=False)
+        if not saved.get("ok") or not data.get("character_snapshot") or saved.get("character_snapshot") != data["character_snapshot"]:
+            raise ValueError("角色档案保存失败，请检查目录写入权限。")
+    ov = saved.get("overview") or {}
+    return {"ok":True, "bound":bool(saved.get("ok")),
+            "character":{k:ov.get(k) for k in ("name","level","class","league","fetched_at")},
+            "can_refresh":bool(ov.get("share_url") or ov.get("share_code"))}
+
+
 def wegame_target(db, payload, *, chat=False):
     """Import a reference build without changing the user's bound character."""
     import p2f_wegame_importer as wg
@@ -1546,6 +1600,15 @@ def wegame_target(db, payload, *, chat=False):
     link = str(payload.get("url") or "").strip()
     if len(link) > 2048 or not wg.extract_wegame_share_code(link)[0]:
         raise ValueError("请填写有效的 WeGame 国服分享链接或分享码。")
+    supplement = None
+    if not chat and payload.get("pob_code"):
+        try:
+            xml = _decode_pob_code(str(payload["pob_code"]))
+            if "<PathOfBuilding" not in xml:
+                raise ValueError()
+            supplement = _parse_pob_xml(xml, db)
+        except Exception as exc:
+            raise ValueError("附加 PoB 码无效，请检查或清空后重试。") from exc
     data = wg.fetch_and_parse_wegame_character(link, db=db, save_as_mine=False)
     ov = data["overview"]
     key = character_data.save(data, data["raw"])
@@ -1564,6 +1627,8 @@ def wegame_target(db, payload, *, chat=False):
     if chat:
         prompt = (f"<!--P2F-WeGame:{key}-->\n以下是参考 BD，不能当作我的现穿。\n"
                   + wg.format_wegame_character_markdown(data, target=True))
+    if supplement:
+        prompt += "\n补充 PoB 资料，冲突时以 WeGame 目标角色为准。\n" + format_build_as_markdown(supplement)
     if payload.get("compare_my_char"):
         mine = wg.load_saved_my_character(db=db, refresh=False)
         if not mine.get("ok"):
@@ -1577,7 +1642,7 @@ def wegame_target(db, payload, *, chat=False):
         TARGET_TREE_FILE.write_text(
             json.dumps(tree, ensure_ascii=False), encoding="utf-8")
     return {
-        "prompt": prompt, "summary": label, "wegame_target": key, "has_pob": False,
+        "prompt": prompt, "summary": label, "wegame_target": key, "has_pob": bool(supplement),
         "matched_uniques": sum(str(it.get("rarity", "")).lower() == "unique" for it in data.get("equipped_items") or []),
         "matched_skills": len(data.get("skill_groups") or []), "tree_sync": tree,
         "auto_send": bool(payload.get("auto_send", True)), "new_chat": bool(payload.get("new_chat", True)),
@@ -3613,7 +3678,7 @@ _P2F_EXT_BRIDGE_SCRIPT = r"""
     inp.dispatchEvent(new Event("input", { bubbles: true }));
     inp.focus();
     const extra = (item.has_pob ? "（前端数据+PoB天赋已融合）" : "（前端实时数据）");
-    showExtToast("已从浏览器扩展导入：" + (item.summary || "构筑") + " " + extra);
+    showExtToast(item.wegame_target ? "已导入 " + item.summary : "已从浏览器扩展导入：" + (item.summary || "构筑") + " " + extra);
     if (!item.purchase_pending && item.tree_sync && item.tree_sync.node_ids && item.tree_sync.node_ids.length) {
       syncImportedPassiveTree(item.tree_sync, false);
     }
@@ -4180,9 +4245,13 @@ def install_into_p2f() -> None:
         def wrapped_do_post(handler_self: Any) -> None:
             global _EXT_LATEST, _EXT_SEQ
             path_only = handler_self.path.split("?", 1)[0]
-            if path_only == "/api/wegame_target" and handler_self.headers.get("X-P2F-Panel") == "1":
+            if path_only in ("/api/wegame_target","/api/wegame_mine") and handler_self.headers.get("X-P2F-Panel") == "1":
                 try:
-                    item = wegame_target(web_ui.DB, handler_self._read_json())
+                    payload = handler_self._read_json()
+                    if path_only == "/api/wegame_mine":
+                        handler_self._send_json(panel_character(web_ui.DB, payload))
+                        return
+                    item = import_with_settings(web_ui.DB, payload, direct=True)
                     handler_self._send_json({"ok": True, "item": item})
                 except Exception as exc:
                     handler_self._send_json({"ok": False, "error": str(exc)}, 400)
@@ -4192,32 +4261,7 @@ def install_into_p2f() -> None:
                     payload = handler_self._read_json()
                     if path_only == "/api/ext_wegame_target":
                         payload["wegame_mode"] = "target"
-                    slots = payload.get("buy_slots") if payload.get("budget") else None
-                    search_depth = payload.get("search_depth") if payload.get("budget") else None
-                    goal = payload.get("optimization_goal") if payload.get("budget") else None
-                    preferences = payload.get("preferences") if payload.get("budget") else None
-                    if slots is not None or goal is not None or preferences is not None or search_depth is not None:
-                        import p2f_purchase_panel as panel
-                        if preferences is not None:
-                            preferences = panel.prefs.validate(preferences, panel.SCOPE_SLOTS)
-                        if slots is not None:
-                            slots = panel.validate_scope(slots)
-                        if goal is not None:
-                            panel.goals.validate_goal(goal)
-                        if search_depth is not None:
-                            panel.depth.validate(search_depth)
-                    res = build_prompt_from_ext_payload(web_ui.DB, payload or {})
-                    if payload.get("budget"):
-                        res["purchase_pending"] = True
-                    if slots is not None or goal is not None or preferences is not None or search_depth is not None:
-                        with panel.LOCK:
-                            settings = panel.read("scope")
-                            if preferences is not None:
-                                settings["preferences"] = preferences
-                            if search_depth is not None:
-                                settings["search_depth"] = search_depth
-                            panel.save({**settings, "slots": slots if slots is not None else panel.scope(),
-                                        "goal": goal or panel.preference()}, "scope")
+                    res = import_with_settings(web_ui.DB, payload)
                     with _EXT_LOCK:
                         _EXT_SEQ += 1
                         item = {"id": _EXT_SEQ, "ts": time.time(), **res}

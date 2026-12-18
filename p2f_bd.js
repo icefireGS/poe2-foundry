@@ -1,7 +1,7 @@
 (() => {
   const $ = id => document.getElementById('bd-'+id);
   const body = $('body'), esc = escHtml;
-  const labels = {expert:'专家方案',target:'目标 BD',mine:'我的角色',purchase:'当前采购',compare:'对比报告'};
+  const labels = {expert:'专家方案',target:'目标 BD',mine:'我的角色',purchase:'采购',compare:'对比报告'};
   let kind, sheet, serial=0, pending='', filter=0;
   const visible=()=>document.getElementById('view-bd').classList.contains('active');
   const arr=v=>Array.isArray(v)?v:[];
@@ -31,7 +31,7 @@
   async function compare(force=false){
     const c=context(),token=++serial;
     if(reference==='share'&&(!share||(!force&&!cached))){if(share)$('report').innerHTML=empty('点击对比，读取国服分享。');return;}
-    const args={kind:'compare',base,reference,character:c.character,marker:c.marker,share:reference==='share'?share:''};
+    const args={kind:'compare',base,reference,character:useCurrentBinding?'':c.character,marker:c.marker,share:reference==='share'?share:''};
     const key=JSON.stringify(args);
     if(reference==='share'&&!force&&cached?.key!==key){$('report').innerHTML=empty('基准已变更，请重新对比。');return;}
     if(!force&&cached?.key===key){$('report').innerHTML=cached.html;return}
@@ -94,17 +94,20 @@
     filter=0;
     $('sources').innerHTML=Object.entries(labels).filter(([k])=>k!=='expert'||c.draft).map(([k,v])=>
       `<button data-kind="${k}" aria-pressed="${kind===k}">${k==='target'&&!c.marker?'最近目标':v}</button>`).join('');
+    if(next)wgForm.hidden=true;
+    displayPane();
+    if(!$('shop').hidden)return;
     if(kind==='compare'){form();return compare()}
     body.innerHTML=empty(kind==='mine'?'正在用 PoB 计算现穿角色…':'正在读取构筑…');
     try{
       const res=await fetch('/api/bd',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},
-        body:JSON.stringify({kind,marker:c.marker,character:c.character,draft:kind==='expert'?c.draft:null})});
+        body:JSON.stringify({kind,marker:c.marker,character:useCurrentBinding?'':c.character,draft:kind==='expert'?c.draft:null})});
       const data=await res.json();
       if(token!==serial) return;
       if(!res.ok) throw Error(data.error);
       sheet=data.sheet;
       if(!sheet){
-        body.innerHTML=empty(({target:c.marker?'该对话的目标快照缺失，请重新导入。':'可从 WeGame、忍者网导入构筑，或在对话中发送 PoB 码。',mine:'请先导入国服角色分享链接。',purchase:'暂无可展示的采购方案，请先在采购面板生成或确认方案。'})[kind]||'暂无方案。');
+        body.innerHTML=empty(({target:c.marker?'该对话的目标快照缺失，请重新导入。':'可从 WeGame、忍者网导入构筑，或在对话中发送 PoB 码。',mine:'请在设置中心的「我的国服角色」中绑定 WeGame 分享链接。',purchase:'暂无可展示的采购方案，请先在采购面板生成或确认方案。'})[kind]||'暂无方案。');
         return;
       }
       render();
@@ -197,45 +200,238 @@
       <h3 id="bd-3">方案说明</h3><div class="bd-muted">${esc(sheet.source)} · ${kind==='target'?'技能只展示导出记录，未推断总孔数。':kind==='expert'?'建议需在 PoB 中复核。':'按该快照展示。'}${list(notes)}</div>`;
     groups();
   }
-  const wgForm=$('wegame'), wgButton=$('import');
+  const slotNames = ["主手武器","副手","头盔","胸甲","手套","鞋子","项链","左戒","右戒","腰带","珠宝","武器组2主手","武器组2副手","武器组3主手","武器组3副手"];
+  const purchaseDepth = $("purchase-depth");
+  purchaseDepth.value = localStorage.getItem("p2f_bd_purchase_depth") || "";
+  purchaseDepth.onchange = () => localStorage.setItem("p2f_bd_purchase_depth", purchaseDepth.value);
+  const purchaseGoal = $("purchase-goal");
+  purchaseGoal.value = localStorage.getItem("p2f_bd_purchase_goal") || "";
+  purchaseGoal.onchange = () => localStorage.setItem("p2f_bd_purchase_goal", purchaseGoal.value);
+  let buySlots = null;
+  try {
+    const stored = JSON.parse(localStorage.getItem("p2f_bd_buy_slots") || "null");
+    if (Array.isArray(stored)) buySlots = slotNames.filter(s => stored.includes(s));
+  } catch {}
+  const scopeGrid = $("scope-slots");
+  for (const name of slotNames) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = name;
+    label.append(box, name);
+    scopeGrid.append(label);
+  }
+  function updateScope(slots) {
+    buySlots = slots;
+    for (const box of scopeGrid.querySelectorAll("input")) box.checked = !!slots?.includes(box.value);
+    $("scope-title").textContent = "采购范围 · " +
+      (slots === null ? "跟随 P2F" : slots.join(" / ") || "按构筑全部");
+    localStorage.setItem("p2f_bd_buy_slots",JSON.stringify(slots));
+  }
+  scopeGrid.onchange = () => updateScope(Array.from(scopeGrid.querySelectorAll("input:checked"),x=>x.value));
+  $("scope-all").onclick = () => updateScope([]);
+  $("scope-follow").onclick = () => updateScope(null);
+  updateScope(buySlots);
+
+  const prefList = $("pref-list");
+  const prefSearch = $("pref-search");
+  const prefResults = $("pref-results");
+  let preferences = null, prefSeq = 0, prefTimer;
+  try {
+    const saved = JSON.parse(localStorage.getItem("p2f_bd_preferences") || "null");
+    if (Array.isArray(saved)) preferences = saved.filter(r=>typeof r?.text==="string" && typeof r.id==="string").slice(0,12);
+  } catch {}
+  function savePrefs() {
+    localStorage.setItem("p2f_bd_preferences", JSON.stringify(preferences));
+    $("pref-title").textContent = "词条偏好 · " +
+      (preferences === null ? "跟随 P2F" : preferences.length+" / 12");
+  }
+  function drawPrefs() {
+    savePrefs();
+    prefList.replaceChildren();
+    for (const row of preferences || []) {
+      const line = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = row.source+" · "+row.text;
+      const slot = document.createElement("select");
+      slot.add(new Option("自动分配", ""));
+      for (const name of slotNames) slot.add(new Option(name,name));
+      slot.value = row.slot;
+      slot.onchange = () => { row.slot = slot.value; savePrefs(); };
+      line.append(title,slot);
+      for (const key of row.text.includes("#") ? ["min","count"] : ["count"]) {
+        const input = document.createElement("input");
+        input.type = "number";
+        input.value = row[key] ?? "";
+        input.placeholder = "最低值";
+        input.setAttribute("aria-label", key==="min" ? "最低值" : "期望件数");
+        if (key==="min") input.step = "any";
+        else { input.required = true; input.min = 1; input.max = 20; }
+        input.oninput = () => { row[key] = input.value==="" ? null : Number(input.value); savePrefs(); };
+        line.append(input);
+      }
+      const remove = document.createElement("button");
+      remove.type="button"; remove.textContent = "删除";
+      remove.onclick = () => { preferences = preferences.filter(r=>r!==row); drawPrefs(); };
+      line.append("件",remove);
+      prefList.append(line);
+    }
+  }
+  $("pref-clear").onclick = () => { preferences=[]; drawPrefs(); };
+  $("pref-follow").onclick = () => { preferences=null; drawPrefs(); };
+  prefSearch.oninput = () => {
+    const query = prefSearch.value.trim(), seq = ++prefSeq;
+    clearTimeout(prefTimer);
+    prefResults.replaceChildren();
+    if (!query) return;
+    prefTimer = setTimeout(async () => {
+      try {
+        const res = await fetch("/api/purchase", {
+          method:"POST",headers:{"Content-Type":"application/json","X-P2F-Panel":"1"},
+          body:JSON.stringify({action:"stats",query})
+        });
+        const data = await res.json();
+        if (seq!==prefSeq) return;
+        if (!res.ok || !data.rows) throw Error(data.error);
+        if (!data.rows.length) prefResults.textContent = "未匹配到市集词条";
+        for (const row of data.rows) {
+          const button = document.createElement("button");
+          button.type="button"; button.textContent = row.source+" · "+row.text;
+          button.onclick = () => {
+            if (preferences?.length>=12) { prefResults.textContent="最多添加 12 条"; return; }
+            preferences = [...(preferences || []), {...row,slot:"",min:null,count:1}];
+            drawPrefs();
+            prefResults.replaceChildren();
+            prefSearch.value="";
+            prefSearch.focus();
+          };
+          prefResults.append(button);
+        }
+      } catch { if (seq===prefSeq) prefResults.textContent="无法读取词条，请检查本地 P2F 服务。"; }
+    },180);
+  };
+  drawPrefs();
+
+  const wgForm=$('wegame'), wgButton=$('import'), bind=$('bind'), fields=wgForm.elements;
+  let useCurrentBinding=false, shopMode='plan', writing=false, characterSeq=0;
+  function displayPane(){
+    const importing=!wgForm.hidden, shopping=!importing&&kind==='purchase';
+    $('shop-nav').hidden=!shopping;
+    $('shop').hidden=!shopping||shopMode!=='plan';
+    body.hidden=importing||!$('shop').hidden;
+    for(const b of $('shop-nav').children)b.setAttribute('aria-pressed',b.dataset.mode===shopMode);
+    for(const b of $('sources').children)b.setAttribute('aria-pressed',!importing&&b.dataset.kind===kind);
+    wgButton.setAttribute('aria-expanded',importing);
+    wgButton.setAttribute('aria-pressed',importing);
+  }
+  $('shop-nav').onclick=e=>{
+    if(!e.target.dataset.mode)return;
+    shopMode=e.target.dataset.mode;
+    load('purchase');
+  };
+  async function request(path,payload){
+    const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify(payload)});
+    const data=await r.json();
+    if(!r.ok||!data.ok)throw Error(data.error||'请求失败');
+    return data;
+  }
+  async function refreshCharacter(action='status'){
+    if(writing)return;
+    const seq=++characterSeq, msg=$('bind-status'), save=bind.querySelector('[type=submit]');
+    if(action!=='status'){
+      writing=true;
+      save.disabled=bind.elements.url.disabled=$('resync').disabled=true;
+      msg.textContent='正在同步角色…';
+    }
+    try{
+      const data=await request('wegame_mine',{action,url:action==='save'?bind.elements.url.value.trim():undefined});
+      if(seq!==characterSeq)return;
+      const c=data.character;
+      const name=data.bound?[c.name,c.class,c.level&&'Lv.'+c.level].filter(Boolean).join(' · '):'未绑定';
+      $('bound').textContent=name;
+      $('mine-info').textContent=data.bound?[name,c.league,c.fetched_at&&'上次同步 '+c.fetched_at].filter(Boolean).join(' · '):name;
+      fields.compare.disabled=!data.bound;
+      if(!data.bound)fields.compare.checked=false;
+      $('resync').disabled=!data.can_refresh;
+      msg.textContent=writing?'已同步角色。':'';
+      if(writing){
+        if(action==='save')bind.reset();
+        useCurrentBinding=true;
+        cached=null;
+        if(visible()&&wgForm.hidden&&(kind==='mine'||kind==='compare'))load();
+      }
+    }catch(err){
+      msg.textContent=err.message;
+      if(!writing)$('bound').textContent='读取失败，请检查设置';
+      if(writing)$('resync').disabled=fields.compare.disabled;
+    }finally{
+      if(seq===characterSeq)writing=save.disabled=bind.elements.url.disabled=false;
+    }
+  }
+  bind.onsubmit=e=>{e.preventDefault();refreshCharacter('save')};
+  $('resync').onclick=()=>refreshCharacter('refresh');
+  $('settings').onclick=()=>{openSettings(true);switchSettingsPane('character')};
   function showImport(open){
     wgForm.hidden=!open;
-    wgButton.setAttribute('aria-expanded',String(open));
-    if(open) wgForm.elements.url.focus();
+    displayPane();
+    if(open){refreshCharacter();fields.url.focus()}
   }
   wgButton.onclick=()=>showImport(wgForm.hidden);
+  for(const val of ['','200E','2D','2D（除主手外）','5D','10D','25D','50D','100D','150D','200D']){
+    const b=document.createElement('button');
+    b.type='button';b.textContent=val||'仅分析';b.dataset.val=val;
+    b.onclick=()=>{fields.budget.value=val;updateBudget()};
+    $('chips').append(b);
+  }
+  function updateBudget(){
+    const value=fields.budget.value.trim();
+    $('options').hidden=$('options').disabled=!value;
+    for(const b of $('chips').children)b.setAttribute('aria-pressed',b.dataset.val===value);
+    $('start').textContent=fields.auto_send.checked?(value?'生成方案并查价':'生成 BD 方案'):'导入聊天草稿';
+  }
+  fields.budget.oninput=fields.auto_send.onchange=updateBudget;
+  updateBudget();
+  prefSearch.onkeydown=e=>{if(e.key==='Enter')e.preventDefault()};
   wgForm.onsubmit=async e=>{
     e.preventDefault();
-    const status=wgForm.querySelector('small'), btn=wgForm.querySelector('button');
+    const status=$('plan-status'), btn=$('start');
     if(btn.disabled)return;
     if(typeof window.p2fApplyWeGameTarget!=='function'){
       status.textContent='请用 start_full.bat 启动插件版。';return;
     }
-    if(isBusy||document.getElementById('chat-input').value.trim()){
-      status.textContent='请先等待当前分析结束并清空聊天草稿。';return;
+    const occupied=()=>isBusy||document.getElementById('chat-input').value.trim();
+    if(occupied()){status.textContent='请先等待当前分析结束并清空聊天草稿。';return}
+    const payload={url:fields.url.value.trim(),budget:fields.budget.value.trim(),question:fields.question.value.trim(),
+      compare_my_char:fields.compare.checked,pob_code:fields.pob_code.value.trim(),
+      new_chat:fields.new_chat.checked,auto_send:fields.auto_send.checked};
+    if(payload.budget){
+      Object.assign(payload,{optimization_goal:purchaseGoal.value||null,search_depth:purchaseDepth.value||null,buy_slots:buySlots,preferences});
+      if(purchaseGoal.value)payload.question+=' 采购方向采用'+purchaseGoal.selectedOptions[0].textContent+'。';
+      if(buySlots?.length)payload.question+=' 允许按需采购'+buySlots.join('、')+'，范围内可保留现穿或空位，其他保留现穿。';
     }
-    btn.disabled=true; status.textContent='正在读取国服装备、技能和天赋…';
+    btn.disabled=true;status.textContent='正在读取国服装备、技能和天赋…';
     try{
-      const r=await fetch('/api/wegame_target',{method:'POST',
-        headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},
-        body:JSON.stringify({url:wgForm.elements.url.value.trim(),budget:wgForm.elements.budget.value.trim(),
-          compare_my_char:wgForm.elements.compare.checked})});
-      const data=await r.json();
-      if(!r.ok||!data.ok)throw Error(data.error||'分享导入失败');
-      if(isBusy||document.getElementById('chat-input').value.trim())throw Error('聊天已切换，请清空草稿后重试。');
+      const data=await request('wegame_target',payload);
+      if(occupied())throw Error('聊天已切换，请清空草稿后重试。');
+      showImport(false);
       window.p2fApplyWeGameTarget(data.item);
-      showImport(false);wgForm.reset();status.textContent='新建对话并调用多专家。只作为目标 BD，不覆盖我的角色。';
+      fields.pob_code.value='';
+      status.textContent='';
     }catch(err){status.textContent=err.message}
     finally{btn.disabled=false}
   };
   $('sources').onclick=e=>{if(e.target.dataset.kind)load(e.target.dataset.kind)};
-  $('reload').onclick=()=>{cached=null;if(kind==='compare'){form();compare(true)}else load()};
+  $('reload').onclick=()=>{
+    if(!wgForm.hidden)return refreshCharacter();
+    if(kind==='purchase'&&shopMode==='plan')return window.p2fRefreshPurchase?.();
+    cached=null;if(kind==='compare'){form();compare(true)}else load()};
   body.onclick=e=>{
     const b=e.target.closest('button');if(!b)return;
     if(b.id==='bd-share-plan'){
+      if(fields.url.value.trim()!==share)fields.pob_code.value='';
       wgForm.elements.url.value=share;
       wgForm.elements.compare.checked=base==='mine';
-      showImport(true);wgForm.requestSubmit();return;
+      showImport(true);return;
     }
     if(b.dataset.base||b.dataset.ref){
       base=b.dataset.base||base;reference=b.dataset.ref||reference;form();compare(!!b.dataset.base);return;
@@ -247,16 +443,21 @@
     if(b.id==='bd-tree') window.p2fShowPurchaseTree(sheet.tree);
   };
   window.bdPanel={
-    load,
+    load,refreshCharacter,
+    openPurchase(){
+      wgForm.hidden=true;kind='purchase';shopMode='plan';
+      switchLeftTab('bd');
+      if(window.innerWidth<=960)switchMobilePane('atlas');
+    },
     purchaseChanged(){if(base==='purchase'){cached=null;if(visible()&&kind==='compare')load();}if(visible()&&kind==='purchase')load();},
-    reset(){share='';cached=null;base='mine';reference='target';pending='';kind=null;serial++;if(visible())load();},
-    imported(text){pending=text;kind=null;switchLeftTab('bd');},
+    reset(){useCurrentBinding=false;share='';cached=null;base='mine';reference='target';pending='';kind=null;serial++;if(visible())load();},
+    imported(text){wgForm.hidden=true;pending=text;kind=null;switchLeftTab('bd');},
     afterReply(data,text){
       pending='';
       if(data.bd_plan||data.bd_refs||/<!--P2F-(PoB|Ninja|Character|WeGame):/.test(text)){
         kind=null;
         switchLeftTab('bd');
-        if(window.innerWidth<=900) switchMobilePane('right');
+        if(window.innerWidth<=960) switchMobilePane('atlas');
       }
       else if(visible())load();
     }

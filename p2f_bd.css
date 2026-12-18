@@ -67,7 +67,29 @@
 
 #view-bd .bd-bar{flex-wrap:wrap}
 #bd-sources{flex:1 1 auto}
-#bd-wegame:not([hidden]){display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:12px 14px;border-bottom:1px solid var(--border)}
-#bd-wegame input[type=text]{flex:1 1 120px;min-width:0}
-#bd-wegame input[name=url],#bd-wegame small{flex-basis:100%}
-#bd-wegame small{color:var(--muted)}
+#view-bd .bd-bar {flex-wrap:wrap}
+#bd-sources {flex:1 1 280px}
+#bd-wegame,#bd-shop {overflow:auto;flex:1;min-height:0;padding:14px;overflow-wrap:anywhere}
+#bd-shop-nav:not([hidden]) {display:flex;gap:6px;padding:8px 14px;border-bottom:1px solid var(--border)}
+#settings-modal:has(#spane-character.active) .modal-ftr {display:none}
+.bd-editor:not([hidden]) {display:flex;flex-direction:column;gap:13px;line-height:1.6;accent-color:var(--gold)}
+.bd-editor>* {flex:none}
+.bd-editor h3,.bd-editor summary {color:var(--gold-strong);cursor:pointer}
+.bd-editor :is(small,p) {color:var(--muted);font-size:12px}
+.bd-editor :is(input:not([type=checkbox]),textarea,select) {display:block;box-sizing:border-box;width:100%;background:var(--bg-deep);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px;font:inherit;margin-top:4px}
+.bd-editor textarea {resize:vertical}
+.bd-editor details,#bd-mine-info {border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--panel)}
+.bd-editor details[open] summary {margin-bottom:10px}
+.bd-line,#bd-pref-list>div {display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+#bd-options {padding:0;margin:0;border:0;min-width:0}
+#bd-options>*+* {margin-top:10px}
+.bd-selects,#bd-scope-slots {display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr))}
+#bd-scope-slots {grid-template-columns:repeat(auto-fit,minmax(124px,1fr));margin-bottom:10px}
+#bd-pref-list strong {width:100%}
+#bd-pref-list select {width:auto}
+#bd-pref-list input {width:78px}
+#bd-pref-results {display:grid;max-height:180px;overflow:auto}
+#bd-pref-results button {text-align:left}
+#view-bd .bd-editor button:not(.btn) {border-color:var(--border)}
+#view-bd .bd-editor button[aria-pressed=true] {border-color:var(--gold-border)}
+#bd-start {align-self:stretch;justify-content:center}

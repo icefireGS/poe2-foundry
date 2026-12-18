@@ -743,14 +743,53 @@
 
     <!-- 1. 暗金图鉴（列表 + 游戏内详情页） -->
     <section class="left-view" id="view-bd">
-      <div class="bd-bar"><div id="bd-sources"></div><button class="btn" id="bd-import" aria-expanded="false" aria-controls="bd-wegame">导入 WeGame</button><button class="btn" id="bd-reload">刷新</button></div>
-      <form id="bd-wegame" hidden>
-        <input name="url" type="text" required maxlength="2048" autocomplete="off" placeholder="粘贴 WeGame 分享链接或分享码" aria-label="WeGame 分享链接或分享码">
-        <input name="budget" type="text" maxlength="40" placeholder="预算可选，如 5D" aria-label="采购预算">
-        <label><input name="compare" type="checkbox"> 对比我的角色</label>
-        <button class="btn btn-primary" type="submit">导入分析并生成方案</button>
-        <small role="status">新建对话并调用多专家。只作为目标 BD，不覆盖我的角色。</small>
+      <div class="bd-bar"><button class="btn btn-gold-outline" id="bd-import" aria-expanded="false" aria-controls="bd-wegame">一键方案</button><div id="bd-sources"></div><button class="btn" id="bd-reload">刷新</button></div>
+      <form id="bd-wegame" class="bd-editor" hidden>
+        <h3>WeGame 一键方案</h3>
+        <label>目标 BD<input name="url" required maxlength="2048" autocomplete="off" placeholder="粘贴目标角色的 WeGame 分享链接或分享码"></label>
+        <div class="bd-line"><label><input name="compare" type="checkbox" disabled> 对比我的角色</label>
+          <small id="bd-bound"></small><button type="button" id="bd-settings">设置中心</button></div>
+        <textarea name="question" rows="2" aria-label="分析要求" placeholder="补充要求（可选），例如保留主手、优先提高生存"></textarea>
+        <details><summary>补充 PoB 码 · 可选</summary><textarea name="pob_code" aria-label="补充 PoB 码" placeholder="与分享信息冲突时以 WeGame 为准"></textarea></details>
+        <label>采购预算<input name="budget" maxlength="40" placeholder="留空仅分析，填写预算后启用国服查价"></label>
+        <div class="bd-line" id="bd-chips"></div>
+        <fieldset id="bd-options" hidden disabled><div class="bd-selects">
+  <label>采购方向
+    <select id="bd-purchase-goal">
+      <option value="">跟随 P2F</option><option value="auto">专家建议</option>
+      <option value="balanced">均衡</option><option value="offense">输出优先</option><option value="defense">生存优先</option><option value="cost">最低成本</option><option value="value">性价比</option>
+    </select>
+  </label>
+  <label>搜索档位
+    <select id="bd-purchase-depth">
+      <option value="">跟随 P2F（默认低档）</option><option value="low">低档 · 常规</option>
+      <option value="high">高档 · 深搜（耗时更长）</option>
+    </select>
+  </label>
+  </div>
+  <details id="bd-scope-box">
+    <summary id="bd-scope-title">采购范围 · 跟随 P2F</summary>
+    <div id="bd-scope-slots"></div>
+    <div><button type="button" id="bd-scope-all">按构筑全部</button><button type="button" id="bd-scope-follow">跟随 P2F</button></div>
+    <p>勾选允许采购的部位，按机制和预算择优购买，可保留现穿或空位。填写预算后生效。</p>
+  </details>
+  <details id="bd-prefs">
+    <summary id="bd-pref-title">词条偏好 · 跟随 P2F</summary>
+    <p>可添加 12 条。填写预算后生效，自动给能出现该词条的部位加权。备用武器请单独指定。</p>
+    <div id="bd-pref-list"></div>
+    <input id="bd-pref-search" type="search" maxlength="80" autocomplete="off" placeholder="搜索市集词条，如 精魂、生命偷取" />
+    <div id="bd-pref-results" role="status"></div>
+    <button type="button" id="bd-pref-clear">清空偏好</button>
+    <button type="button" id="bd-pref-follow">跟随 P2F</button>
+  </details>
+        </fieldset>
+        <div class="bd-line"><label><input name="new_chat" type="checkbox" checked> 自动新建对话</label>
+          <label><input name="auto_send" type="checkbox" checked> 自动发送分析</label></div>
+        <button class="btn btn-primary" id="bd-start" type="submit">生成 BD 方案</button>
+        <small id="bd-plan-status" role="status"></small>
       </form>
+      <div id="bd-shop-nav" hidden><button data-mode="plan">采购方案</button><button data-mode="preview">采购预览</button></div>
+      <div id="bd-shop" hidden>请用 start_full.bat 启动采购服务。</div>
       <div id="bd-body" aria-live="polite"></div>
     </section>
     <div class="left-view active" id="view-uniques">
@@ -1145,11 +1184,23 @@
     <div class="settings-body">
       <nav class="settings-nav">
         <button class="settings-nav-btn active" id="snav-api" onclick="switchSettingsPane('api')">模型与 API</button>
+        <button class="settings-nav-btn" id="snav-character" onclick="switchSettingsPane('character')">我的国服角色</button>
         <button class="settings-nav-btn" id="snav-limits" onclick="switchSettingsPane('limits')">检索与返回上限</button>
         <button class="settings-nav-btn" id="snav-stats" onclick="switchSettingsPane('stats')">数据与版本更新</button>
       </nav>
 
       <!-- Pane 1: 模型与 API -->
+      <div class="settings-pane" id="spane-character">
+        <form id="bd-bind" class="bd-editor">
+          <h3>我的国服角色</h3>
+          <div class="bd-hero" id="bd-mine-info">正在读取角色…</div>
+          <label>我的 WeGame 分享链接<input name="url" required maxlength="2048" autocomplete="off" placeholder="粘贴自己的国服角色分享链接或分享码"></label>
+          <small>在 WeGame 的角色数据页点击「一键分享」。保存新链接会更换当前角色，导入目标 BD 不会改变绑定。</small>
+          <div class="bd-line"><button type="submit" class="btn btn-primary">保存并同步</button>
+            <button type="button" class="btn" id="bd-resync" disabled>刷新已绑定角色</button></div>
+          <small role="status" id="bd-bind-status"></small>
+        </form>
+      </div>
       <div class="settings-pane active" id="spane-api">
         <div class="set-group-title">服务商（每个服务商各自独立保存 API Key，切换不会串用）</div>
         <div class="presets" id="provider-chips"></div>
@@ -1850,7 +1901,8 @@ const RS_KEYS = [
 ];
 
 function switchSettingsPane(pane) {
-  ["api", "limits", "stats"].forEach(p => {
+  if (pane === "character") window.bdPanel?.refreshCharacter();
+  ["api", "character", "limits", "stats"].forEach(p => {
     document.getElementById("snav-" + p).classList.toggle("active", p === pane);
     document.getElementById("spane-" + p).classList.toggle("active", p === pane);
   });
@@ -1917,6 +1969,7 @@ function openSettings(open) {
   if (open) {
     document.getElementById("rs-status").textContent = "";
     loadRuntimeSettingsUI();
+    if (document.getElementById("spane-character").classList.contains("active")) window.bdPanel?.refreshCharacter();
   }
 }
 function toggleKeyVis() {

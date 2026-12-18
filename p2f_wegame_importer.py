@@ -794,7 +794,7 @@ def load_saved_my_character(db: Any = None, refresh: bool = False) -> dict[str, 
     if not MY_CHAR_FILE.exists():
         return {
             "ok": False,
-            "error": "尚未绑定你的国服角色。请从 WeGame → 流放之路2 → 数据 → 角色 → 点「一键分享」，在我的角色页绑定分享链接。",
+            "error": "尚未绑定你的国服角色。请从 WeGame → 流放之路2 → 数据 → 角色 → 点「一键分享」，在设置中心的「我的国服角色」中绑定分享链接。",
         }
     try:
         saved = snapshots.upgrade_slots(json.loads(MY_CHAR_FILE.read_text(encoding="utf-8")))

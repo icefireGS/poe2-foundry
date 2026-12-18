@@ -25,14 +25,27 @@
 #purchase .pref-row input {width:68px}
 #purchase [data-stat-search] {width:100%;box-sizing:border-box;margin:6px 0}
 #purchase .money {font-variant-numeric:tabular-nums;white-space:nowrap}
+#bd-shop #purchase .pc {max-height:none;overflow:visible}
+#bd-shop #purchase :is(input,select,button) {max-width:100%;min-width:0}
+#bd-shop #purchase .pa {min-width:0;max-width:100%}
+.pane-chat > button.btn-gold-outline {align-self:flex-start;margin:6px 14px}
 </style>
 <script>
 (() => {
  const composer=document.querySelector('.pane-chat .composer');
  if(!composer || document.getElementById('purchase'))return;
  const root=document.createElement('section');
- root.id='purchase';composer.before(root);
- let s={},open=false,edit=location.hash==='#self-craft',busy='',error='',counter=0;
+ root.id='purchase';
+ const host=document.getElementById('bd-shop');
+ const shortcut=document.createElement('button');
+ shortcut.className='btn btn-gold-outline';
+ shortcut.textContent='采购方案 ↗';
+ shortcut.onclick=()=>window.bdPanel?.openPurchase();
+ if(host){
+   host.replaceChildren(root);
+   composer.before(shortcut);
+ }else composer.before(root);
+ let s={},edit=location.hash==='#self-craft',busy='',error='',counter=0;
  let weaponOpen=false,weaponReport=null,weaponForm={category:'匕首',level:50,metric:'pdps',minimum:'',base:'',budget:'',unit:'E'};
  const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  const money=n=>n==null?'不限':(n/10).toLocaleString('zh-CN',{maximumFractionDigits:1})+' E';
@@ -94,10 +107,15 @@
      ? (s.budget/(10*s.div)).toLocaleString('zh-CN',{maximumFractionDigits:2})+' D · '+money(s.budget)
      : money(s.budget);
    const floorEditor=values=>'<details><summary>整套最低需求 · 选填</summary><small>填写第一武器组换装后的总值。技能填装备加成，通用等级也计入对应类别。三元素抗性默认至少 75%。设置门槛或选择最低成本、性价比时，已校准的目标技能精魂保留量自动计入。</small><div class="pa">'+Object.entries(s.floorLabels||{}).map(([k,label])=>'<label>'+esc(label)+' <input type="number" min="0" max="100000" step="1" style="width:75px" data-floor="'+k+'" value="'+esc(values?.[k])+'"></label>').join('')+'</div></details>';
+   const progressText=!s.rev?'采购方案':s.fullyPaid?'已购齐 '+done+'/'+done:
+     s.blocked&&!s.pending?'暂无可行方案':!s.blocked&&!s.pending&&!s.rows.length?'保留方案':
+     (s.pending?'补救方案':'采购进度')+' '+done+'/'+(s.rows.length+deferred.length);
+   shortcut.textContent=(busy||progressText)+' ↗';
+   shortcut.title=s.rev?'打开采购方案':'打开采购范围和武器比价';
    let html='<div class="ph"><div class="pa">'+button('scopeEdit',edit?'关闭选择':(nextScope?'下次采购范围 · ':'采购范围 · ')+(s.scope.join(' / ')||'全部'))+
        button('weaponToggle','武器比价')+
        (!s.rev?'<small>'+esc(s.goals?.[s.preference]||'专家建议')+'</small>':'')+
-       (s.rev?button('toggle',(s.fullyPaid?'已购齐 '+done+'/'+done:s.blocked&&!s.pending?'暂无可行方案':!s.blocked&&!s.pending&&!s.rows.length?'保留方案':(s.pending?'补救方案':'采购进度')+' '+done+'/'+(s.rows.length+deferred.length))+(open?' ▾':' ▴'),'','primary'):'')+
+       (s.rev?'<small class="gold">'+esc(progressText)+'</small>':'')+
        '</div><small role="status">'+esc(busy || (s.rev?s.character:''))+'</small></div>';
    if(error)html+=note(error);
    if(weaponOpen){
@@ -133,7 +151,7 @@
        '</div><label><input id="allow-owned" type="checkbox" '+(s.allowOwned?'checked':'')+'> 纳入 P2V 自用页装备（零购入价）</label><label><input id="allow-finish" type="checkbox" '+(s.allowFinishing?'checked':'')+'> 自用做装 · 确定性加工参与总预算</label><label><input id="allow-anoint" type="checkbox" '+(s.allowAnoint?'checked':'')+'> 项链涂油参与总预算（含保留的项链）</label><details><summary>现穿未封顶总抗（选填，仅下一单）</summary><small>填游戏角色面板总值，含生效部分，不填溢出值。按现穿差额校准本单 PoB，假设差额固定。留空按 WeGame 生效值保守估算。</small><div class="pa">'+
        Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(s.uncapped?.[k])+'">%</label>').join('')+
        '</div></details><div class="pa">'+button('scope','保存设置' ,'','primary')+button('all','清空选择')+'</div></div>';
-   }else if(open&&s.rev){
+   }else if(s.rev){
      if(nextScope)html+=note(s.fullyPaid?'下方是已购齐的原单。新采购生成后自动归档，预算独立。':'下方仍是原单，修改采购范围只对新订单生效。');
      if(s.previousArchived)html+='<small>上一单已归档，已付款不计入本单预算。</small>';
      html+='<div class="pc"><div class="ph"><b>'+esc(s.build||'装备采购')+'</b><small>'+esc(s.planScope.join(' / ')||'按构筑')+' · 1 D ≈ '+esc(s.div)+' E</small></div>'+
@@ -333,6 +351,7 @@
      if(s.retired.length)html+=details('待出售 · 未计入余额',s.retired.map(x=>esc(x.name)+' · '+money(x.cost)).join('<br>'));
      if(!s.treeStatus)html+='<div class="pr">'+(s.finalTree?button('reopen','返回采购'):button('replan','刷新市集并重算')+(s.budget!=null?button('increase','增加预算'):''))+'<div class="grow"></div>'+button('archive','归档')+'</div></div>';
    }
+   if(!s.rev&&!edit&&!weaponOpen)html+=note('暂无采购单。可在一键方案中填写预算并生成方案，或在聊天中提出采购需求。');
    root.innerHTML=html;
  }
  async function load(auto=false){
@@ -343,7 +362,6 @@
      if(id!==counter)return;
      if(auto&&data.rev===s.rev&&data.treeStatus===s.treeStatus&&data.preference===s.preference&&data.nextDepth===s.nextDepth&&String(data.scope)===String(s.scope)&&JSON.stringify(data.nextPreferences)===JSON.stringify(s.nextPreferences))return;
      const ready=s.treeStatus&&data.finalTree;
-     if(data.rev&&data.rev!==s.rev)open=true;
      s=data;draw();window.bdPanel?.purchaseChanged();
      if(ready)await window.p2fShowPurchaseTree?.(s.finalTree.plan);
    }catch(e){error='采购面板加载失败，请刷新。';draw()}
@@ -377,8 +395,7 @@
      finally{busy='';draw()}
      return;
    }
-   if(action==='toggle'||action==='scopeEdit')weaponOpen=false;
-   if(action==='toggle'){edit=false;open=!open;draw();return}
+   if(action==='scopeEdit')weaponOpen=false;
    if(action==='scopeEdit'){edit=!edit;draw();return}
    if(action==='all'){root.querySelectorAll('.scopegrid input[type=checkbox]').forEach(x=>x.checked=false);return}
    const req={action,i,rev:s.rev};
@@ -417,12 +434,14 @@
       const res=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json','X-P2F-Panel':'1'},body:JSON.stringify(req)});
       const data=await res.json();
       if(!res.ok)throw Error(data.error);
-      s=data;edit=false;open=!!s.rev;window.bdPanel?.purchaseChanged();
+      s=data;edit=false;window.bdPanel?.purchaseChanged();
    }catch(ex){error=ex.message;busy='';await load()}
    finally{busy='';draw()}
  };
  const chat=document.getElementById('chat-scroll');
  new MutationObserver(entries=>{if(entries.some(m=>Array.from(m.addedNodes).some(n=>n.querySelector?.('.bubble.md'))))load(true)}).observe(chat,{childList:true});
+ window.p2fRefreshPurchase=()=>load();
+ if(edit)window.addEventListener('DOMContentLoaded',()=>window.bdPanel?.openPurchase(),{once:true});
  window.addEventListener('focus',()=>load(true));
  window.addEventListener('p2f-import',()=>load(true));
  setInterval(()=>{if(s.treeStatus&&!busy)load(true)},1500);
