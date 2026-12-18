@@ -126,6 +126,8 @@ def seeds(s, plans, deadline):
                 yield {i:k},goal,False
                 used.add(i)
     generate(s, plans, anchors(), effort.probes, deadline)
+    import p2f_premium
+    p2f_premium.expand(s,plans,space,deadline,effort.probes)
 
 
 def measured(plan):

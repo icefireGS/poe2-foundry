@@ -67,13 +67,19 @@ def measure(s,p):
     return 100 + search.evidence.net(*search.measured(p),p["total"],s)
 
 
-def run(n=120):
+def run(n=120, *, premium=False):
     results = {}
     for tier in ("low","high"):
         misses = invalid = feasible = combos = 0
         losses = []
         for seed in range(n):
             s = fixture(seed,tier)
+            if premium:
+                s["div"]=369
+                s["budget"]=units(s["div"]*(100 if seed%2 else 200))+sum(s["paid"].values())
+                for b in s["bundles"]:
+                    for o in b["options"].values():
+                        o["price_ex"]*=s["div"]*8
             oracle = list(enumerate_all(s))
             combos += len(oracle)
             legal = {(tuple(p["ids"]),p["total"]) for p in oracle}
@@ -94,7 +100,8 @@ def run(n=120):
                 misses += 1
                 continue
             best = max(measure(s,p) for p in oracle)
-            winner = market.pob_choice(search.frontier(plans),s["goal"],s["budget"])
+            cash=s["budget"]-sum(s["paid"].values()) if premium else 0
+            winner = market.pob_choice(search.frontier(plans),s["goal"],s["budget"],premium_cash=cash)
             losses.append(100*(best-measure(s,winner))/best)
         results[tier] = dict(cases=n,feasible=feasible,legal_combinations=combos,invalid=invalid,misses=misses,
                              mean_gap=sum(losses)/len(losses),max_gap=max(losses))

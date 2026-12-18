@@ -137,10 +137,26 @@ def resources(s):
     return dict(rows=rows,types=types) if rows else {}
 
 
+def ordinary_pool(s):
+    base=[]
+    for b in s["bundles"]:
+        opts={k:o for k,o in b["options"].items() if not o.get("premium") or k==b["lock"] or not k}
+        base.append(dict(b,options=opts))
+    if any(len(a["options"])<len(b["options"]) for a,b in zip(base,s["bundles"])):
+        return dict(s,bundles=base,_ordinary_only=True)
+
+
 def controls(s, setups, balance, sockets, deadline):
     """Re-solve sockets, gear and attributes for each distinct reservation requirement."""
     seen=set()
     cache={}
+    # Rebuild the ordinary reservation branch independently of new expensive listings.
+    subset=ordinary_pool(s) if any(x.get("reservation") for x in setups) else None
+    if subset:
+        original=[x for x in setups if x.get("reservation")]
+        for p in controls(subset,original,balance,sockets,min(deadline,time.monotonic()+5)):
+            seen.add(portfolio.signature(p))
+            yield p
     for setup in setups:
         remaining = setup.get("reservation",{}).get("remaining",balance)
         if remaining not in cache:
@@ -154,12 +170,22 @@ def controls(s, setups, balance, sockets, deadline):
             if (sockets and any(g.get("regen_control") for rows in sockets["rows"].values() for g in rows)
                     and any((o.get("fit") or {}).get("swap_risk") for b in s["bundles"] for o in b["options"].values())):
                 modes.extend(["regen","regen_pair"])
+            if setup.get("reservation"):
+                from p2f_premium import available
+                if available(s) and not s.get("_ordinary_only"):
+                    modes.extend(["premium_damage","premium_defence"])
             for mode in modes:
                 if time.monotonic()>=deadline:
                     break
                 try:
                     if mode=="cost":
                         plan=solve(dict(guide,goal="cost"))
+                    elif mode.startswith("premium_"):
+                        # A cheap swap may balance a high-end piece. Keep the spirit
+                        # change and both measured axes while reopening all slots.
+                        direction="offense" if mode=="premium_damage" else "defense"
+                        plan=staged.economical(dict(guide,goal=direction,_joint_boots=True),
+                                               remaining,measured=True)
                     else:
                         trial=guide
                         if mode=="steady":
@@ -300,6 +326,16 @@ def corrections(s,plans,sockets,deadline,limit=4):
         ranked.append(((not ev.tradeoffs(before,after),min(gain)>=0,score),p,retry))
     seen=set()
     generated=set()
+    # A premium trial must not take the last correction slot from a cheaper
+    # reservation repair. Keep its eligibility, locks and actual remaining cash.
+    if ranked and not s.get("_ordinary_only"):
+        subset=ordinary_pool(s)
+        if subset:
+            base_plans=[p for _,p,_ in ranked if (p.get("joint_setup") or {}).get("reservation") and
+                        portfolio.feasible(subset,p)]
+            for alt in corrections(subset,base_plans,sockets,min(deadline,time.monotonic()+4),limit):
+                generated.add(portfolio.signature(alt))
+                yield alt
     for _,p,retry in sorted(ranked,key=lambda x:x[0],reverse=True):
         setup=p["joint_setup"] or {}
         ids=tuple(p["ids"])

@@ -1235,8 +1235,12 @@ def replan(s, failed=None, retry=False, refresh=False):
         if failed is None:
             deadline = time.monotonic() + depth.budget(s["profile"]).demand_seconds
             for i, query in joint.upper_band(s):
+                options=s["bundles"][i]["options"]
+                previous=set(options)
                 if time.monotonic() >= deadline or refill(s, [i], query) is False:
                     break
+                for k in options.keys()-previous:
+                    options[k]["premium"]=True
     attempted = set()
     transition_search(s, attempted)
     rate_random_uniques(s)
@@ -1881,9 +1885,17 @@ def verified_plan(s, p):
                     v["preference_hits"] = sum(min(r["matched"], r["count"]) for r in prefs.progress(s, v))
             if s["goal"] != "value":
                 front = portfolio.frontier(verified)
-                plan = weapons.pob_choice(front, s["goal"], budget=s.get("budget"))
+                import p2f_premium
+                comparison={}
+                plan = weapons.pob_choice(front, s["goal"], budget=s.get("budget"),
+                                          premium_cash=p2f_premium.available(s),comparison=comparison)
+                if comparison:
+                    plan["marginal_comparison"]=comparison
     plan = prefer_worn(s,plan,verified)
     if batch and seed:
+        if delta:=plan.get("marginal_comparison"):
+            s["notice"] += (f"已选较低价组合。更高价方案需多花 {delta['extra_ex']:,.1f} E，"
+                            f"预计 DPS {delta['dps']:+.2f}%、EHP {delta['ehp']:+.2f}%，增益未达加价门槛。")
         plan["search_report"] = dict(tried=len(plans), verified=len(verified),
                                      frontier=len(portfolio.frontier(verified)), refinement=rounds)
     if all(not k or k == b["lock"] for b, k in zip(s["bundles"], plan["ids"])):

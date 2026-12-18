@@ -362,8 +362,9 @@ def feedback_routes(s, plans, *, relax=False):
                 ceiling = min(cap, .35*s["div"] if s.get("div") else cap)
                 for priority, kind, control in resource_routes(stats,dict(entry,slot=b["slot"]),
                                                                 b["options"][""],gaps,relax):
-                    req = planner.query(b["query"],control,stats,ceiling)
-                    req["query"]["filters"]["trade_filters"]["filters"]["price"] = {"max":ceiling}
+                    limit=min(cap,5*s["div"]) if kind=="dense_repair" and s.get("div") else ceiling
+                    req = planner.query(b["query"],control,stats,limit)
+                    req["query"]["filters"]["trade_filters"]["filters"]["price"] = {"max":limit}
                     req["sort"] = {"price":"asc"}
                     routes.append((False,False,priority,0,0,i,kind,req))
             if route and len(route["ids"])>2 and (cap is None or cap>0):
@@ -452,9 +453,12 @@ def next_feedback(s, plans, searched):
     baseline = next(((p.get("pob") or {}).get("before") for p in plans if (p.get("pob") or {}).get("before")), {})
     gaps = deficits(baseline, baseline)
     severe = sum(gaps.get(k, 0) for k in RES[:3]) >= 90
-    if gaps.get("spirit",0)>0:
+    if gaps.get("spirit",0)>0 or severe:
+        priority={"dense_repair"}
+        if gaps.get("spirit",0)>0:
+            priority.update(("spirit_repair","spread_repair","resource_repair","continuity_repair"))
         for i,k,q in feedback_routes(s,plans):
-            if k in ("spirit_repair","spread_repair","resource_repair","continuity_repair") and (i,k,False) not in searched:
+            if k in priority and (i,k,False) not in searched:
                 return i,k,q,False
     if (s.get("budget") and s.get("div") and s["budget"] > spent(s)
             and (severe or s["budget"] - spent(s) <= 10 * s["div"])):
@@ -770,10 +774,61 @@ def spirit_review(xml, limit=8, *, allow_surplus=False):
     return suggestions[:3]
 
 
+def premium_continuity(entry,stats,worn):
+    """Require dual flat damage or life, plus a scarce function of the worn piece."""
+    import p2f_affix_rules as rules
+    slot=entry["slot"]
+    mods=" ".join(map(str,worn.get("mods",())))
+    chosen={}
+    def add(test,minimum):
+        for sid,r in stats.items():
+            if (sid.startswith("explicit.") and test(r) and r.get("roll") and
+                    rules.fits([*chosen,sid],stats,rules.limits(entry))):
+                chosen[sid]=min(minimum,int(r["roll"]))
+                return True
+        return False
+    def axis(k,minimum):
+        return add(lambda r:r.get("key")==k,minimum)
+    if slot in ("手套","左戒","右戒"):
+        for cn,en in (("魔力","Mana"),("生命","Life")):
+            if re.search(rf"转化为{cn}偷取|Damage Leeched as {en}",mods,re.I):
+                if not add(lambda r:"转化为"+cn+"偷取" in r.get("text",""),1):
+                    return
+        types=[key for key,cn,en in (("flat_phys","物理","Physical"),("flat_fire","火焰","Fire"),
+                                      ("flat_light","闪电","Lightning"),("flat_cold","冰霜","Cold"))
+               if re.search(rf"攻击附加[^，]*{cn}|Adds [0-9 .]+to [0-9 .]+{en} Damage to Attacks",mods,re.I)]
+        if len(types)<2 or not all(axis(t,15 if t=="flat_phys" else 20) for t in types[:2]):
+            return
+        if len(chosen)==2:
+            axis("life",75)
+    elif slot in ("鞋子","腰带","胸甲"):
+        if slot=="鞋子" and not axis("boots_ms",30):
+            return
+        if not axis("life",100 if slot!="胸甲" else 150):
+            return
+        for k,en in zip(RES[:3],("Fire","Cold","Lightning")):
+            if en+" Resistance" in mods or LABELS[k]+"抗性" in mods:
+                add(lambda r:r.get("text","").startswith(LABELS[k]+"抗性"),30)
+        if len(chosen)<2:
+            return
+    else:
+        return
+    return dict(ids=tuple(chosen),minimums=chosen,sort="",name="高预算保留功能",loose=False)
+
+
+def premium_query(template, low, high):
+    """Quote one divine band without mutating the original filter or its sort."""
+    from copy import deepcopy
+    payload=deepcopy(template)
+    trade=payload["query"].setdefault("filters",{}).setdefault("trade_filters",{})
+    trade["disabled"]=False
+    trade.setdefault("filters",{})["price"]=dict(option="divine",min=round(low+.01,2),
+                                                max=math.floor(high*100)/100)
+    return payload
+
+
 def upper_band(s):
     """Fill missing expensive bands for the active scope, preserving identity and roll filters."""
-    from copy import deepcopy
-
     div = s.get("div") or 0
     if not div or not s.get("budget"):
         return
@@ -793,8 +848,22 @@ def upper_band(s):
         named = str(entry.get("rarity", "")).lower() in ("unique", "暗金")
         if named and not query.get("name"):
             continue
-        if not named and b["slot"] not in ("主手武器", "项链", "手套", "胸甲", "左戒", "右戒"):
+        if not named and b["slot"] not in ("主手武器", *SLOTS):
             continue
+        if not named and (s.get("profile") or {}).get("affix_pools"):
+            import p2f_affix_pools as pools
+            import p2f_search_planner as planner
+            local=pools.for_item(s["profile"],entry,b["slot"])
+            stats=local.get("item_stats",{})
+            route=premium_continuity(dict(entry,slot=b["slot"]),stats,b["options"].get("",{}))
+            if route:
+                req=planner.query(b["query"],route,stats,available*div)
+                req["sort"]={"price":"asc"}
+                # Preserve mandatory filters. Count groups are soft BD search hints.
+                mandatory=[g for g in query.get("stats",[]) if g.get("type") in ("and","not")]
+                req["query"]["stats"].extend(mandatory)
+                for band,(lo,hi) in enumerate(((.05,.5),(.5,1))):
+                    candidates.append(((True,0,band,-1,i),i,premium_query(req,lo*available,hi*available)))
         prices = [
             o.get("price_ex", 0) / div
             for k, o in b["options"].items()
@@ -805,26 +874,67 @@ def upper_band(s):
             and not o.get("is_transitional")
             and not o.get("stale_reserved")
         ]
-        for band, (low, high) in enumerate(((0.5, 1), (0.15, 0.5))):
-            if any(low * available < v <= high * available for v in prices):
+        # Named items keep their original two bands. For rares distinguish a
+        # centrepiece from a pair of mid-priced upgrades and support pieces.
+        bands = ((.5,1),(.15,.5)) if named else ((.5,.75),(.25,.5),(.75,1),(.1,.25),(.05,.1))
+        for band, (low, high) in enumerate(bands):
+            count=sum(low * available < v <= high * available for v in prices)
+            if count >= (1 if named else 3):
                 continue
-            payload = deepcopy(b["query"])
+            payload = premium_query(b["query"],low*available,high*available)
             q = payload["query"]
             if named and entry.get("base_type"):
                 q["type"] = entry["base_type"]
-            trade = q.setdefault("filters", {}).setdefault("trade_filters", {})
-            trade["disabled"] = False
-            trade.setdefault("filters", {})["price"] = {
-                "option": "divine",
-                "min": round(low * available + 0.01, 2),
-                "max": math.floor(high * available * 100) / 100,
-            }
-            candidates.append((band, not named, b["slot"] not in ("主手武器", "项链"), i, payload))
-    for *_, i, payload in sorted(candidates, key=lambda v: v[:-1])[: depth.budget(s.get("profile")).probes]:
-        yield i, payload
+            priority = (not named, count, band, b["slot"] not in ("主手武器","项链"), i)
+            candidates.append((priority, i, payload))
+    effort=depth.budget(s.get("profile"))
+    seen=set()
+    for _,i,payload in sorted(candidates,key=lambda v:v[0]):
+        key=(i,repr(payload))
+        if key in seen:
+            continue
+        seen.add(key)
+        yield i,payload
+        if len(seen)>=effort.probes*3:
+            break
+
+
+def dense_routes(stats, entry, gaps):
+    """Price a complete suffix set when the remaining slots must carry large deficits."""
+    import p2f_affix_rules as rules
+    slot=entry["slot"]
+    if slot not in SLOTS or sum(max(0,gaps.get(k,0)) for k in RES[:3])<140:
+        return
+    axes=sorted((k for k in RES[:3] if gaps.get(k,0)>0),key=lambda k:-gaps[k])
+    attr=max(ATTR,key=lambda k:gaps.get(k,0))
+    seen=set()
+    for with_attr in (True,False):
+        selected={}
+        def add(test,floor):
+            for sid,row in stats.items():
+                if (sid.startswith("explicit.") and row.get("roll") and test(row)
+                        and rules.fits([*selected,sid],stats,rules.limits(entry))):
+                    selected[sid]=min(floor,int(row["roll"]))
+                    return True
+            return False
+        if with_attr and (gaps.get(attr,0)<20 or not add(lambda r:r.get("key")==attr+"_stack",26)):
+            continue
+        for key in axes:
+            if len(selected)==3:
+                break
+            add(lambda r:r.get("text","").startswith(LABELS[key]+"抗性"),32)
+        if len(selected)<3 or tuple(selected) in seen:
+            continue
+        seen.add(tuple(selected))
+        if slot=="鞋子":
+            add(lambda r:r.get("key")=="boots_ms",30)
+        yield dict(ids=tuple(selected),minimums=selected,name="高缺口属性与多抗",sort="",loose=False)
 
 
 def resource_routes(stats, entry, worn, gaps, relax=False):
+    if not relax:
+        for route in dense_routes(stats,entry,gaps):
+            yield -2.6,"dense_repair",route
     if entry["slot"] in ("胸甲","项链") and gaps.get("spirit",0)>0:
         if route := spirit_route(stats,worn,gaps,relax):
             yield -3,"spirit_repair",route

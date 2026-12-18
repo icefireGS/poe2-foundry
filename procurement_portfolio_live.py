@@ -7,7 +7,7 @@ from procurement_tier_benchmark import full, pair, request, read, dump
 CAPS = (.5, 5, 25, 100, 200)
 
 
-def capture(source, folder, key):
+def capture(source, folder, key, *, locked=()):
     folder.mkdir(parents=True, exist_ok=True)
     if not (folder/"board.json").exists():
         state = full.panel.read()
@@ -22,7 +22,7 @@ def capture(source, folder, key):
     pool, log = {}, []
     for e in entries:
         slot = e["slot"]
-        if slot not in full.panel.SLOTS or slot == "副手":
+        if slot in locked or slot not in full.panel.SLOTS or slot == "副手":
             continue
         cat = full.category(e)
         if not cat or cat in pool:

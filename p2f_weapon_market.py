@@ -157,7 +157,7 @@ def eligible(o, spec):
     )
 
 
-def pob_choice(plans, goal, budget=None):
+def pob_choice(plans, goal, budget=None, *, premium_cash=0, comparison=None):
     before = plans[0]["pob"].get("before") or {}
     skill = before.get("main_skill")
     if not skill or not before.get("dps_after") or not before.get("ehp_after"):
@@ -174,7 +174,9 @@ def pob_choice(plans, goal, budget=None):
             continue
         if budget:
             from p2f_purchase_evidence import net
-            value = 1 + net(100*(d-1), 100*(e-1), p["total"], {"goal": goal, "budget": budget}) / 100
+            # Paid locks are sunk costs. Only compare the extra spend to remaining funds.
+            cost=max(0,p["total"]-(budget-premium_cash)) if premium_cash else p["total"]
+            value = 1 + net(100*(d-1), 100*(e-1), cost, {"goal": goal, "budget": premium_cash or budget}) / 100
         else:
             value = {"offense": d, "defense": e, "balanced": d * e}[goal]
         # When a net upgrade preserves both axes, prevent any direction from
@@ -188,6 +190,17 @@ def pob_choice(plans, goal, budget=None):
         loss = max(0, 1-d) + max(0, 1-e)
         ranked.append((not risks, strict, -len(risks), -loss if risks else 0,
                        value, p.get("utility_score", 0), -p["total"], p))
+    if ranked and premium_cash:
+        from p2f_premium import marginal
+        pick=marginal(ranked,goal,premium_cash)
+        leader=max(ranked,key=lambda row:row[:-1])[-1]
+        if comparison is not None and pick is not leader:
+            from p2f_purchase_evidence import gain
+            change=gain(pick["pob"]["after"],leader["pob"]["after"])
+            if change:
+                comparison.update(extra_ex=(leader["total"]-pick["total"])/10,
+                                  dps=round(change[0],3),ehp=round(change[1],3))
+        return pick
     return max(ranked, key=lambda v: v[:-1])[-1] if ranked else plans[0]
 
 

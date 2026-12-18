@@ -281,7 +281,8 @@ def production_choice(record, can_keep, div):
     if not plans:
         return None
     return full.panel.weapons.pob_choice(
-        plans, record["goal"], budget=units(div * record["budget"])
+        plans, record["goal"], budget=units(div * record["budget"]),
+        premium_cash=units(div*record["budget"]) if record["budget"]>=100 else 0
     )["candidate"]
 
 
@@ -358,12 +359,15 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             for lo, hi in ((0, div), (div, 5 * div), (5 * div, 25 * div))
         ]
         continuity = [(k, o) for k, o in offers if o.get("continuity_probe")]
-        regular, focused = full.pe.planner.probe_order((k, o) for k, o in offers if not o.get("continuity_probe"))
+        # Premium bands have a dedicated batch. They must not occupy the
+        # ordinary probe quota or evict the original low-budget controls.
+        ordinary=[(k,o) for k,o in offers if not o.get("premium")]
+        regular, focused = full.pe.planner.probe_order((k, o) for k, o in ordinary if not o.get("continuity_probe"))
         report.setdefault("focused", {})[slot] = len(focused)
         picked = dict(regular[:6] + focused[:2] + continuity[:6])
         # Verify every new price-band offer, including those outside the cheap shortlist.
         picked.update((k, o) for k, o in offers if o.get("price_band"))
-        for key in coverage_probes(dict(s, budget=units((max(budgets) if budgets else 25) * div)), bundle, offers):
+        for key in coverage_probes(dict(s, budget=units((max(budgets) if budgets else 25) * div)), bundle, ordinary):
             if key not in picked:
                 extra_probes.add((i, key))
             picked[key] = bundle["options"][key]

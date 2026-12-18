@@ -343,6 +343,15 @@ def rate(s):
                 value_key = best(lambda o: max(0, option_score(s,b,o,s["goal"])) /
                                  math.sqrt(max(.02, o.get("price_ex",0)/ceiling)))
                 priority.insert(2, value_key)
+        import p2f_premium
+        high=p2f_premium.probe_keys(s,offers)
+        if high:
+            ordinary=[(k,o) for k,o in offers if not o.get("premium")]
+            if ordinary:
+                anchor=max(ordinary,key=lambda pair: option_score(s,b,pair[1],s["goal"]))[0]
+                priority[:0]=[anchor,*high]
+            else:
+                priority[1:1]=high
         groups.append((i, list(dict.fromkeys(priority))))
     if not groups or not seed or not s.get("xml"):
         return
