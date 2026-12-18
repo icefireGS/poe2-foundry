@@ -310,10 +310,18 @@ def feedback_routes(s, plans, *, relax=False):
     import p2f_search_planner as planner
 
     gaps = {}
+    boot_gaps = {}
     for p in plans:
         pob = p.get("pob") or {}
-        for k, v in deficits(pob.get("before", {}), pob.get("after", {})).items():
+        before = pob.get("before", {})
+        missing = deficits(before, pob.get("after", {}))
+        for k, v in missing.items():
             gaps[k] = max(gaps.get(k, 0), v)
+        if "boots_ms" in missing:
+            # Replacing the slow boots must also preserve their resistance repair.
+            for k, v in deficits(before, before).items():
+                if k in RES[:3]:
+                    boot_gaps[k] = max(boot_gaps.get(k, 0), v)
     if not gaps:
         return []
     routes = []
@@ -363,6 +371,25 @@ def feedback_routes(s, plans, *, relax=False):
                 cap = None if s["budget"] is None else (s["budget"] - spent(s)) / 10
                 if cap is not None and cap <= 0:
                     continue
+                if not relax and key == "boots_ms":
+                    worn = b["options"][""]
+                    speed = worn.get("ms_val") or 0
+                    for line in worn.get("mods") or []:
+                        found = re.search(r"移动速度提高\s*(\d+)%|(\d+)% increased Movement Speed", str(line), re.I)
+                        if found:
+                            speed = max(speed, int(found[1] or found[2]))
+                    if speed:
+                        route["minimums"][sid] = min(roll, math.ceil(speed))
+                    for attr in sorted(boot_gaps, key=boot_gaps.get, reverse=True):
+                        need = boot_gaps[attr] + (worn.get("own") or {}).get(attr, 0)
+                        extra = next((stat for stat, r in stats.items()
+                                      if stat.startswith("explicit.") and 0 < need <= (r.get("roll") or 0)
+                                      and r["text"].startswith(LABELS[attr] + "抗性")
+                                      and planner.rules.fits([sid, stat], stats, planner.rules.limits(entry))), None)
+                        if extra:
+                            route["ids"] = (sid, extra)
+                            route["minimums"][extra] = math.ceil(need)
+                            break
                 payload = planner.query(b["query"], route, stats, cap)
                 price = opportunity(b, key, s)
                 routes.append((key != "spirit", key == "accuracy", price, -gap, -roll, i, key, payload))

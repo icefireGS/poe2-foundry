@@ -87,7 +87,26 @@ def batch(xml, scenarios, **kwargs):
                     return re.sub(r"<Build(?=[ />])",'<Build p2fActiveGem="'+name+'"',source,count=1)
                 xml=mark(xml)
                 rows=[dict(r,xml=mark(r["xml"])) if r.get("xml") else r for r in rows]
-    result = pc.batch_what_if_pob_xml(steady(xml), rows, **kwargs)
+    # A different listing or price can produce exactly the same PoB input.
+    # Reuse only within this call, with identical XML and modifiers.
+    unique, aliases, first = [], {}, {}
+    for row in rows:
+        if row.get("id") and row.get("xml") and set(row) <= {"id", "xml", "custom_mods"}:
+            key = (row["xml"], row.get("custom_mods") or "")
+            if key in first:
+                aliases[row["id"]] = first[key]
+                continue
+            first[key] = row["id"]
+        unique.append(row)
+    result = pc.batch_what_if_pob_xml(steady(xml), unique, **kwargs)
+    if aliases and result.get("ok"):
+        from copy import deepcopy
+        batch_rows = result.get("batch", {})
+        for alias, original in aliases.items():
+            if original in batch_rows:
+                batch_rows[alias] = deepcopy(batch_rows[original])
+                if "id" in batch_rows[alias]:
+                    batch_rows[alias]["id"] = alias
     if expected is not None and result.get("ok"):
         for row in result.get("batch",{}).values():
             actual = (row.get("main_skill") or "").strip().casefold()
@@ -142,6 +161,15 @@ def mana_issue(a,b):
     if old and new and new["net"]<min(0,old["net"])-1e-6:
         return f"每秒魔力缺口 {max(0,-old['net']):.2f} → {-new['net']:.2f}"
     return None
+
+
+def swap_risk(before, after):
+    """Single-item warnings for a conservative search, never a whole-set veto."""
+    a, b = (r.get("metrics") or r.get("stats") or {} for r in (before, after))
+    return bool(mana_issue(a, b) or any(
+        a.get(k) is not None and b.get(k) is not None and sign * (b[k] - a[k]) > 1e-6
+        for k, sign in (("EffectiveMovementSpeedMod", -1), ("LifeCost", 1))
+    ))
 
 
 def tradeoffs(before, after, *, confirm=False):

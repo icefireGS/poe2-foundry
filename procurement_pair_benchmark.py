@@ -361,6 +361,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 extra_probes.add((i, key))
             picked[key] = bundle["options"][key]
         for key, o in picked.items():
+            if budgets and units(o.get("price_ex")) > units(max(budgets) * div):
+                continue
             token = "p" + str(len(probes))
             probes[token] = fitted(
                 xml, dict(s, bundles=[bundle]), {"ids": [key], "runes": []}
@@ -414,6 +416,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             refs[key]["fit"] = {
                 "baseline": 0,
                 "trial": {"dps": gain[0], "ehp": gain[1]},
+                "swap_risk": ev.swap_risk(base, row),
             }
     report.update(probes=len(probes), positive_probes=len(singles))
     report["band_trials"] = [
@@ -458,6 +461,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             if economical:
                 controls.append(economical)
             if goal == "balanced":
+                controls.extend(staged.conservative(guided, remaining))
                 measured = staged.economical(guided, remaining, measured=True)
                 if measured:
                     controls.append(measured)

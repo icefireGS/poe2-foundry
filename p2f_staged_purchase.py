@@ -106,3 +106,22 @@ def economical(s, remaining, *, measured=False):
     ):
         return plan
     return None
+
+
+def conservative(s, remaining):
+    """One extra measured control without costly skill or movement changes."""
+    if remaining is None or remaining < 0 or s.get("jewels_only"):
+        return
+    restricted = []
+    removed = False
+    for b in s["bundles"]:
+        if b["lock"] is not None:
+            restricted.append(b)
+            continue
+        opts = {k: o for k, o in b["options"].items() if not k or not (o.get("fit") or {}).get("swap_risk")}
+        removed |= len(opts) != len(b["options"])
+        restricted.append(dict(b, options=opts))
+    if removed:
+        alt = economical(dict(s, bundles=restricted), remaining, measured=True)
+        if alt:
+            yield alt

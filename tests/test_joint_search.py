@@ -6,6 +6,25 @@ import p2f_search_planner as planner
 
 
 class Resources(unittest.TestCase):
+    def test_boot_retry_preserves_resistance_repair_until_relaxed(self):
+        b = dict(slot="鞋子", entry=dict(slot="鞋子", rarity="rare"), lock=None,
+                 query={"query":{}}, options={"":dict(own=dict(fire=19), mods=["移动速度提高 35%"])})
+        s = dict(bundles=[b],profile={},paid={},excluded=[],prior=0,retired=[],budget=500)
+        before = dict(metrics=dict(EffectiveMovementSpeedMod=1.325),resTotal=[72,80,80])
+        after = dict(metrics=dict(EffectiveMovementSpeedMod=1.277),resTotal=[75,80,80])
+        plans = [dict(pob=dict(before=before,after=after))]
+        stats = {"explicit.speed":dict(text="移动速度提高 #%",key="boots_ms",roll=35,side="前缀"),
+                 "explicit.fire":dict(text="火焰抗性 +#%",key="resists",roll=40,side="后缀")}
+        with patch.object(planner.pools,"for_item",return_value=dict(item_stats=stats)):
+            def filters(relax):
+                query = search.feedback_routes(s,plans,relax=relax)[0][2]["query"]
+                return {r["id"]:r["value"]["min"] for r in query["stats"][0]["filters"]}
+            self.assertEqual(filters(False),{"explicit.speed":35,"explicit.fire":22})
+            self.assertEqual(list(filters(True)),["explicit.speed"])
+            b["entry"]["max_affixes"] = 1
+            self.assertEqual(list(filters(False)),["explicit.speed"])
+
+
     def test_only_shared_points_and_affordable_sockets(self):
         pool = {
             "nodes": {"str": [1]},

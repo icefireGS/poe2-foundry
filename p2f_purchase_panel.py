@@ -1392,6 +1392,7 @@ def verified_plan(s, p):
                                    and economy["runes"] == q["runes"] for q in plans):
                 guided.append(economy)
             controls = list(staged.candidates(s, balance))
+            controls.extend(staged.conservative(s, balance))
             measured = staged.economical(s, balance, measured=True)
             if measured:
                 controls.append(measured)

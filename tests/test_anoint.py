@@ -75,7 +75,8 @@ class AnointTests(unittest.TestCase):
             patch.object(oils, "shortlist", return_value=[oils.quote(self.row, self.market)]),
             patch.object(oils, "solve", return_value=chosen) as solve,
             patch.object(tree, "locked_xml", return_value="xml"),
-            patch.object(tree, "variant", return_value="xml"),
+            # The original kit and cheaper control have distinct PoB inputs.
+            patch.object(tree, "variant", side_effect=["<base/>", "<control/>"]),
             patch("p2f_pob_calc.batch_what_if_pob_xml", return_value={"ok": True, "batch": rows}),
         ):
             plan = oils.compete(self.state, self.plan, lambda *_: None)

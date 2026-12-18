@@ -365,6 +365,19 @@ class PanelTests(unittest.TestCase):
         panel.continuity_search(s)
         self.fetch.assert_not_called()
 
+    def test_conservative_control_keeps_paid_and_ordinary_options(self):
+        s = self.start(bundle("头盔", gear("risk", 10), gear("safe", 30)), bundle("腰带", gear("paid", 20)))
+        s.update(paid={"paid": 200}, goal="balanced")
+        s["bundles"][1]["lock"] = "paid"
+        for key, d in (("risk", 25), ("safe", 10)):
+            s["bundles"][0]["options"][key]["fit"] = dict(
+                trial=dict(dps=d, ehp=2), baseline=0, swap_risk=key=="risk")
+        plan, = panel.staged.conservative(s, 0)
+        self.assertEqual(plan["ids"], ["safe","paid"])
+        self.assertIn("risk", s["bundles"][0]["options"])
+        for changes in (dict(budget=499),dict(excluded=["safe"])):
+            self.assertFalse(list(panel.staged.conservative(dict(s,**changes), 0)))
+
     def test_joint_compensating_swaps_respect_locks(self):
         s = self.start(
             bundle("头盔", gear("a", 30)), bundle("手套", gear("b", 40)), bundle("腰带", gear("paid", 20))

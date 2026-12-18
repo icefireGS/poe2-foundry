@@ -405,3 +405,5 @@ def rate(s):
             change = evidence.gain(rows.get(ref, {}), rows.get(token, {}))
             if change:
                 fit[name] = dict(dps=round(change[0], 3), ehp=round(change[1], 3))
+                if name == "trial":
+                    fit["swap_risk"] = evidence.swap_risk(rows[ref], rows[token])
