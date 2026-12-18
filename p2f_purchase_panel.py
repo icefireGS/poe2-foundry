@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import p2f_purchase_attributes as attributes
 import p2f_purchase_evidence as evidence
 import json
 import re
@@ -248,6 +249,19 @@ def refill_query(s, b):
                 need = o["req"].get("req_" + a, 0)
                 if need:
                     needs[a] = max(needs[a], need + o["own"][a])
+    pool = s.get("attr_pool", {})
+    for a, floor in pool.get("skills", {}).items():
+        needs[a] = max(needs[a], floor)
+    # Do not spend a suffix searching for a gap an existing shared choice can cover.
+    for pair, move in sorted(pool.get("moves", {}).items(), key=lambda x: -min(x[1]["dps"], x[1]["ehp"])):
+        src, dst = pair[:3], pair[3:]
+        if move["dps"] < -0.5 or move["ehp"] < -0.5:
+            continue
+        for _ in pool["nodes"][src]:
+            if stats[dst] >= needs[dst] or stats[src]+move["diff"][src] < needs[src]:
+                break
+            for k, v in move["diff"].items():
+                stats[k] += v
     gaps = [(needs[a] - stats[a], name) for a, name in zip(ATTR, ("力量", "敏捷", "智慧"))]
     gaps += [(75 - stats[a], "% " + name + "抗性") for a, name in zip(RES, ("火焰", "冰霜", "闪电"))]
     filters = []
@@ -502,7 +516,7 @@ def simulate(s, plan, alternatives=()):
             def native(p):
                 xml = tree.locked_xml(dict(s, current=p))
                 return tree.variant(
-                    xml, set(map(str, seed["node_ids"])), set(), seed.get("attr_choices") or {}
+                    xml, set(map(str, seed["node_ids"])), set(), attributes.layout(seed, p)
                 )
 
             baseline = native({"ids": [""] * len(s["bundles"]), "runes": []})
@@ -526,6 +540,8 @@ def simulate(s, plan, alternatives=()):
         return {
             key: {
                 **{k: result["batch"][key].get(k) for k in ("dps_after", "ehp_after", "main_skill")},
+                "attributes": {k: result["batch"][key].get("stats", {}).get(k)
+                               for k in ("Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt")},
                 "metrics": {
                     k: result["batch"][key].get("stats", {}).get(k)
                     for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield")
@@ -861,6 +877,10 @@ def replan(s, failed=None, retry=False, refresh=False):
         if reserved > 0:
             s.setdefault("floors", {})
             s["floors"]["spirit"] = max(s["floors"].get("spirit", 0), reserved)
+    try:
+        attributes.prepare(s)
+    except (OSError, ValueError, TypeError, RuntimeError, TimeoutError, KeyError, ET.ParseError) as exc:
+        s["notice"] += "未取得属性点实算，按已知三维筛选。"
     refresh_pool_queries(s)
     if refresh:
         # Drop stale listings even when a market request fails. Rescue cannot use them either.
@@ -894,6 +914,11 @@ def replan(s, failed=None, retry=False, refresh=False):
             expand_market(s)
             s["searchedFloors"] = dict(s["floors"])
     rate_random_uniques(s)
+    import p2f_item_value
+    try:
+        p2f_item_value.rate(s)
+    except (OSError, ValueError, KeyError, RuntimeError, TimeoutError, ET.ParseError) as exc:
+        s["notice"] += "未完成同条件换装对比，已用本地评分初筛。"
     local = dict(s)
     if (s.get("tree_context") or {}).get("seed") and not s.get("jewels_only"):
         control = solve(s) or {"ids": [""] * len(s["bundles"]), "runes": []}
@@ -986,7 +1011,7 @@ def verified_plan(s, p):
         plan["pob"] = (
             {"before": batch["before"], "after": batch[key]} if key in batch and "before" in batch else {}
         )
-        errors = needs.verify(s, plan)
+        errors = needs.verify(s, plan) + attributes.check(s, plan)
         if errors:
             continue
         verified.append(plan)
@@ -1122,6 +1147,7 @@ def _plan_order(s, failed, retry, refreshed=False):
             if (
                 not alt.get("goal_notice")
                 and not needs.verify(s, alt)
+                and not attributes.check(s, alt)
                 and not any(row["source"] == "估算" for row in alt["checks"])
             ):
                 p = alt
@@ -1148,7 +1174,7 @@ def conditional_preview(s, plan):
     seed = s["tree_context"]["seed"]
     try:
         xml = tree.variant(tree.locked_xml(dict(s, current=plan)),
-                           set(map(str, seed["node_ids"])), set(), seed.get("attr_choices") or {})
+                           set(map(str, seed["node_ids"])), set(), attributes.layout(seed, plan))
         scenarios = [dict(id="imported", xml=xml)]
         root = ET.fromstring(evidence.steady(xml))
         for node in root.iter("Input"):
@@ -1529,6 +1555,8 @@ def view(s):
     result["augmentInfo"] = s.get("augment_info")
     result["finishes"] = p.get("finishes", [])
     result["anoint"] = p.get("anoint")
+    original = ((s.get("tree_context") or {}).get("seed") or {}).get("attr_choices", {})
+    result["transfers"] = [dict(node=k, old=original.get(k), new=v) for k, v in p.get("transfers", {}).items()]
     result["oilNote"] = p.get("oil_note", "")
     result["placements"] = p.get("placements", [])
     result["notice"] += p.get("goal_notice", "")
@@ -1588,6 +1616,7 @@ def view(s):
                 "dead": key in s["excluded"],
                 "url": o.get("exact_trade_url") or o.get("trade_url") or "",
                 "tag": o.get("req_tag", ""),
+                "fit": o.get("fit"),
             }
         )
     return result

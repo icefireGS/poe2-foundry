@@ -1,5 +1,6 @@
 """Closed list of deterministic finishing operations. No EV or default prices."""
 
+import p2f_purchase_attributes as attributes
 import p2f_purchase_evidence as evidence
 import json
 import math
@@ -116,7 +117,7 @@ def prepare(s, control):
                         tree.locked_xml(dict(s, current=dict(ids=ids, runes=[], finishes=ops))),
                         set(map(str, seed["node_ids"])),
                         set(),
-                        seed.get("attr_choices") or {},
+                        attributes.layout(seed, control),
                     )
                     for ops in ([], [op])
                 ]

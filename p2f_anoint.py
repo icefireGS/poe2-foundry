@@ -1,5 +1,6 @@
 """Compare complete purchases with and without a priced amulet instillation."""
 
+import p2f_purchase_attributes as attributes
 import p2f_purchase_evidence as evidence
 import json
 import math
@@ -201,7 +202,7 @@ def compete(s, base, add_bonus):
 
     def template(p):
         xml = tree.locked_xml(dict(s, current=p))
-        return tree.variant(xml, set(map(str, seed["node_ids"])), set(), seed.get("attr_choices") or {})
+        return tree.variant(xml, set(map(str, seed["node_ids"])), set(), attributes.layout(seed, p))
 
     main = template(base)
     scenarios = [{"id": "base", "xml": main}]

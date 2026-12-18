@@ -224,7 +224,7 @@ def collect(entries, db=None):
                 targets[e["slot"]] = match(e, pools[cat])
     if not pools:
         return {}
-    digest = hashlib.sha256(json.dumps([2, slots, pools, targets], sort_keys=True).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(json.dumps([3, slots, pools, targets], sort_keys=True).encode()).hexdigest()[:16]
     return dict(slots=slots, pools=pools, targets=targets, digest=digest)
 
 
@@ -267,6 +267,33 @@ def prompt(data):
             for cat, rows in data["pools"].items()}
 
 
+def inherited(text, profile):
+    """Only inherit unconditional utility. Explicit model zeros and unknown conditions stay neutral."""
+    weights = profile.get("stat_weights", {})
+    life, mana = weights.get("life", 0), weights.get("mana_regen", 0)
+    norm = priorities.normalize(text)
+    if norm == "物品稀有度提高#%":
+        return .12
+    if norm == "生命每秒再生#":
+        return .35 * life
+    if norm == "攻击每击中一名敌人获得#点生命" and profile.get("is_attack"):
+        return .45 * life
+    if norm == "每击败一名敌人获得#点生命":
+        return .15 * life
+    if norm == "魔力消耗效能提高#%":
+        return .4 * mana
+    if norm == "#全属性":
+        return sum(weights.get(k+"_stack", 0) for k in ("str","dex","int")) / 3
+    if norm == "#点闪避值":
+        return .4 * weights.get("evasion", 0)
+    if norm == "技能的保留效能提高#%":
+        return .45 * weights.get("spirit", 0)
+    if re.fullmatch("物理攻击伤害的#%转化为(生命|魔力)偷取", norm):
+        if profile.get("is_attack") and weights.get("inc_phys", 0) > 0:
+            return .5 * (life if "生命" in norm else mana)
+    return 0
+
+
 def assign(profile, data, overrides=None):
     if not data:
         return
@@ -289,6 +316,8 @@ def assign(profile, data, overrides=None):
         for i, row in enumerate(rows):
             key = row["key"]
             w = base.get(key, 0)
+            if not key and cat not in unique.NAMES:
+                w = min(1, inherited(row["text"], profile))
             side_weights = chosen.get(row["side"], chosen) if isinstance(chosen, dict) else {}
             explicit = side_weights.get(str(i)) if isinstance(side_weights, dict) else None
             if explicit is None and len(by_index[str(i)]) == 1:

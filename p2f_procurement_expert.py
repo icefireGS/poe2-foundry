@@ -307,7 +307,8 @@ def _extract_mod_texts_and_rolls(
             ids = {mg.get("hash") for md in m.get("mods") or [] if isinstance(md, dict)
                    for mg in md.get("magnitudes") or [] if isinstance(mg, dict) and mg.get("hash")}
             mod_metas.append({
-                "stat_id": m.get("id") or (next(iter(ids)) if len(ids) == 1 else None),
+                "stat_id": m.get("id") or (next(iter(ids)) if len(ids) == 1 else None)
+                           or (m["hash"][5:] if re.fullmatch(r"stat\.\w+\.stat_\d+", str(m.get("hash"))) else None),
                 "tier_num": tier_num,
                 "tier_raw": tier_raw,
                 "roll_pct": m_roll_pct,
@@ -1043,7 +1044,7 @@ def _score_live_listing(
     char_lvl: int = 0,
     *, owned: bool = False,
 ) -> dict[str, Any] | None:
-    """对单条国服实时挂单做完整解析：真实独立穿戴门槛 + BD自适应伤害分(offense) + 生存分(defense) + 综合品质分(0~100)。"""
+    """对单条国服实时挂单做完整解析：真实独立穿戴门槛 + BD自适应伤害分(offense) + 生存分(defense) + 综合实战评分。"""
     listing = row.get("listing") or {}
     item = row.get("item") or {}
     p = listing.get("price") or {}
@@ -1255,7 +1256,7 @@ def _score_live_listing(
 
         r_key = _slot_ratio_key(slot_str, entry)
         r_off = float(sr.get(r_key, 0.64 if offense_slot else 0.24))
-        practical_score = 18.0 + r_off * offense_score + (1.0 - r_off) * defense_score + (3.0 if not corrupted else -2.0)
+        practical_score = 18.0 + r_off * offense_score + (1.0 - r_off) * defense_score
         quality = round(practical_score, 1)
 
         # 亮点摘要：进攻槽优先亮伤害，防御槽优先亮本BD核心生存（生命/ES/魔力/移速/咒符位）
@@ -1308,7 +1309,7 @@ def _score_live_listing(
 
     if rarity_want != "unique" or random_roll:
         quality += affix_pools.bonus(prof, mod_texts, [m.get("stat_id") for m in mod_metas])
-    quality = round(max(10.0, min(99.0, quality)), 1)
+    quality = round(max(0.0, quality), 1)
     wearable_lvl_ok = (char_lvl <= 0) or (int(live_reqs.get("req_level") or 0) <= char_lvl)
     # 常规打孔免费。瓦出的额外孔只认挂单实物，其溢价已含在挂单价内。
     sl_sk = f"{slot_str} {entry.get('base_type', '')}".lower()
@@ -1325,7 +1326,14 @@ def _score_live_listing(
     missing_sockets = max(0, max_sockets - sockets_n)
     socket_craft_ex = 0.0
     corrupted_missing_sockets = missing_sockets if (missing_sockets > 0 and corrupted) else 0
+    from p2f_item_value import capacity
+    from p2f_wegame_importer import equipment_metadata
+    props = _format_item_props(item.get("properties")) if isinstance(item.get("properties"), list) else []
+    metadata = equipment_metadata(item, props)
     return {
+        "item_quality": metadata["item_quality"],
+        "capacity": capacity(item, entry),
+        "mod_meta": mod_metas,
         "price_ex": round(price_ex, 1),
         "price_amount": amt,
         "price_currency": cur,
@@ -1354,7 +1362,7 @@ def _score_live_listing(
         "corrupted": corrupted,
         "sockets": sockets_n,
         "socket_kind": "jewel" if jewel else "augment",
-        "props": _format_item_props(item.get("properties")) if isinstance(item.get("properties"), list) else None,
+        "props": props if props or isinstance(item.get("properties"), list) else None,
         "rarity": live_rarity,
         "sanctified": bool(item.get("sanctified")),
         "socketed_items": socketed_names,

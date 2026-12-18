@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import p2f_purchase_attributes as attributes
 import json
 import math
 import re
@@ -886,7 +887,7 @@ def optimize(s, report=lambda message: None):
             }
 
     report("正在校验锁定装备与基准天赋")
-    initial = bi._fill_attr_choices_for_plan(sorted(main), g["nodes"], seed["attr_choices"], {})
+    initial = bi._fill_attr_choices_for_plan(sorted(main), g["nodes"], attributes.layout(seed, s["current"]), {})
     evaluate([(main, initial, "control")])
     if not records:
         raise ValueError(budget.stop or "未获得全部武器组的有效 PoB 基线，请检查技能、武器和配置。")

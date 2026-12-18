@@ -256,8 +256,21 @@
      }
      for(const r of s.rows){
         const url=/^https?:\/\//i.test(r.url)?'<a href="'+esc(r.url)+'" target="_blank" rel="noopener noreferrer">市集 ↗</a>':'';
+        const fit=r.fit;
+        const fitDetail=()=>{
+          if(!fit)return '';
+          const ref=fit.reference,space=fit.space;
+          const panels=Object.entries({pdps:'物理 DPS',dps:'总 DPS',armour:'护甲',es:'能盾',evasion:'闪避'})
+            .filter(([k])=>ref[k]>0).map(([k,label])=>label+' '+esc(ref[k]));
+          const gain=(label,row)=>row?'<div>'+label+' · DPS '+Number(row.dps).toFixed(2)+'% · EHP '+Number(row.ehp).toFixed(2)+'%</div>':'';
+          return details('评分依据',gain('换下现穿 · 初筛',fit.trial)+gain('去品质与原增幅器估算',fit.equal)+
+            (ref.uncertain?'<small>品质或增幅器效果未能可靠剥离，仅参考原装。</small>':panels.length?'<div>零品质参考 · '+panels.join(' / ')+'</div>':'')+
+            (fit.oil?'<div>自带涂油 · '+esc(fit.oil)+'</div>':'')+
+            (space?'<div>空前缀 '+space.prefix+' / 空后缀 '+space.suffix+' · 潜力 +'+fit.potential+' 分，不计入属性</div>':'')+
+            fit.rows.map(x=>'<div>'+esc(x.text)+'　<small>'+esc([x.tier,x.side,x.reason,x.weight!=null?'权重 '+x.weight:''].filter(Boolean).join(' · '))+'</small></div>').join(''));
+        };
         const ops=r.paid?'<span class="good">'+(r.owned?'已取用':'已购')+'</span>'+(s.pending||s.treeStatus||s.finalTree?'':button('undo','撤销',r.i)):r.dead?'已失效':s.blocked?'':url+button('buy',r.owned?'已取用':'已买',r.i,'primary')+button('miss',r.owned?'已移走':'没买到',r.i);
-        html+='<div class="pr"><div class="grow" title="'+esc([...r.mods,r.tag].join('\n'))+'"><small>'+esc(r.slot+(r.owned?' · '+r.owned:''))+'</small><br>'+esc(r.name)+(r.function?'<br><small>'+esc(r.function)+'</small>':'')+(r.contribution?'<br><small>'+esc(r.contribution)+'</small>':'')+'</div>'+
+        html+='<div class="pr"><div class="grow" title="'+esc([...r.mods,r.tag].join('\n'))+'"><small>'+esc(r.slot+(r.owned?' · '+r.owned:''))+'</small><br>'+esc(r.name)+(r.function?'<br><small>'+esc(r.function)+'</small>':'')+(r.contribution?'<br><small>'+esc(r.contribution)+'</small>':'')+fitDetail()+'</div>'+
           (r.weapon?.dps?'<small>物理 '+esc(r.weapon.pdps)+' · 元素 '+esc(r.weapon.edps)+' · 总 DPS '+esc(r.weapon.dps)+'</small>':'')+'<span class="money">'+money(r.price)+'</span><div class="pa">'+ops+'</div></div>';
      }
      if(s.stats&&(!s.blocked||s.pending)&&!s.finalTree){
@@ -272,7 +285,8 @@
         html+=details('装备增幅器与属性点',s.runes.map(g=>esc(g.name)+' × '+g.cnt+'　'+g.cost_ex+' E').join('<br>')+
          (s.augmentInfo?'<div>材料报价 '+esc(s.augmentInfo.time||'时间未知')+' · PoB 试算 '+esc(s.augmentInfo.tested)+' 种效果</div>':'')+
          (s.placements||[]).map(x=>'<div>'+esc(x.slot)+' · '+esc(x.action)+' · '+esc(x.old?x.old+' → '+x.name:x.name)+(x.effect?'　'+esc(x.effect):'')+'</div>').join('')+
-         '<div>新增 +5 小点　力 '+s.points.str+' / 敏 '+s.points.dex+' / 智 '+s.points.int+'</div>');
+         (s.transfers?.length?s.transfers.map(x=>'<div>属性点 '+esc(x.node)+' · '+esc({str:'力量',dex:'敏捷',int:'智慧'}[x.old])+' → '+esc({str:'力量',dex:'敏捷',int:'智慧'}[x.new])+'</div>').join(''):
+         '<div>新增 +5 小点　力 '+s.points.str+' / 敏 '+s.points.dex+' / 智 '+s.points.int+'</div>'));
         const pct=n=>(n>0?'+':'')+Number(n).toFixed(2)+'%';
         const preview=s.pob.steady?'<br>采购按保守条件比较，未计入预设满怒、满球和近期触发。'
           +(s.pob.oneRage!=null?'<br>1 点怒火 DPS　'+val(s.pob.oneRage):'')

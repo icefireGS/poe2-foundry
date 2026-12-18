@@ -2,6 +2,7 @@
 Read slot effects and limits from the installed engine, never from display labels.
 """
 
+import p2f_purchase_attributes as attributes
 import p2f_purchase_evidence as evidence
 import json
 import math
@@ -248,7 +249,7 @@ def prepare(s, plan):
         tree.locked_xml(dict(s, current=plan)),
         set(map(str, seed["node_ids"])),
         set(),
-        seed.get("attr_choices") or {},
+        attributes.layout(seed, plan),
     )
     trials = [{"id": "base", "xml": xml}]
     results = defaultdict(list)

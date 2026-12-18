@@ -75,7 +75,9 @@ def option_score(s, bundle, option, goal):
     entry = bundle.get("entry", {})
     if entry.get("swap_role"):
         return roles.score(entry["swap_role"], option, s)
-    return weapons.score(option, entry.get("weapon"), goal)
+    import p2f_item_value
+    raw = weapons.score(option, entry.get("weapon"), goal)
+    return p2f_item_value.score(option, raw, goal)
 
 
 def solve(s, rescue=False, allow_shortfall=False):
@@ -191,6 +193,8 @@ def solve(s, rescue=False, allow_shortfall=False):
 
     # Remove the active pair before checking the other weapon groups. A weapon cannot
     # use its own bonuses to qualify, but its paired item may contribute.
+    import p2f_purchase_attributes as attributes
+    transfers = attributes.joint(s, model, lp, stats, scores)
     shared = {a: stats[a].copy() for a in ATTR}
     pairs = {slot: {a: lp.LpAffineExpression() for a in ATTR} for slot in ws.SWAPS}
     for i, available in choices.items():
@@ -380,6 +384,7 @@ def solve(s, rescue=False, allow_shortfall=False):
         "extra": max(0, full - s["budget"]) if s["budget"] is not None else 0,
         "stats": {k: round(lp.value(v), 1) for k, v in stats.items()},
         "points": {k: round(x.value()) for k, x in points.items()},
+        "transfers": attributes.selected(s, transfers),
         "sockets": 0,
         "placements": placements,
         "removed_rune_lines": removed,
