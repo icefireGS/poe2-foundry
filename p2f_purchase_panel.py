@@ -300,6 +300,12 @@ def refill(s, indices, payload=None):
         return False
     idx = sl._load_requirements_index()
     retry_budget = {"remaining": 4 if payload is None else 0}
+    plans = {}
+    if payload is None and "_refresh" in s:
+        entries = [dict(b["entry"],slot=b["slot"]) for i in indices
+                   if (b:=s["bundles"][i]).get("query") and b["lock"] is None]
+        cap = None if s["budget"] is None else (s["budget"] - spent(s))/10
+        plans = pe.planner.prepare(entries,s["profile"],s.get("xml"),cap,s)
     for i in indices:
         b = s["bundles"][i]
         if not b.get("query"):
@@ -336,10 +342,15 @@ def refill(s, indices, payload=None):
             char_lvl=s["level"],
             budget_ex=None if s["budget"] is None else (s["budget"] - spent(s)) / 10,
             retry_budget=retry_budget,
+            search_plan=plans.get(b["slot"]),
+            worn_score=pe.goals.utility(b["options"][""],s.get("goal")) if b["slot"] in plans else None,
             # An infeasible bundle needs new candidates, not a repeat of page one.
             unavailable=set(s["excluded"]) | set(s["paid"]) | (
                 set() if "_refresh" in s and payload is None else set(b["options"])),
         )
+        if "_refresh" in s and payload is None:
+            b["exploration"] = result.get("exploration")
+            b["search_rounds"] = 1
         b["search_rounds"] = max(b.get("search_rounds", 1), result.get("rounds", 1))
         if result.get("total") is None or "预估" in result.get("price_source", ""):
             s["notice"] = "部分市集查询未成功，仅按已取得的挂单计算。"
@@ -1333,6 +1344,7 @@ def create(
             "entry": e,
             "query": bundle.get("query"),
             "search_rounds": (bundle.get("live_info") or {}).get("rounds", 1),
+            "exploration": (bundle.get("live_info") or {}).get("exploration"),
             "lock": "" if fixed else None,
             "required": not fixed
             and (
@@ -1519,7 +1531,8 @@ def view(s):
         planScope=s["scope"],
         fullyPaid=fully_paid(s),
         previousArchived=bool(s.get("previous_order")),
-        relaxed=[f"{b['slot']} · {b['search_rounds']} 轮" for b in s["bundles"] if b.get("search_rounds", 1) > 1],
+        searches=[dict(b["exploration"],slot=b["slot"]) for b in s["bundles"] if b.get("exploration")],
+        relaxed=[f"{b['slot']} · {b['search_rounds']} 轮" for b in s["bundles"] if not b.get("exploration") and b.get("search_rounds", 1) > 1],
         requiredSlots=s.get("required_slots", []),
         manualRes=s.get("manualRes", {}),
         panelCheck=s.get("panelCheck"),

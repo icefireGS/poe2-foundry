@@ -1,0 +1,547 @@
+"""Bounded, order-local market exploration. Virtual items never enter the purchase pool."""
+
+import copy
+import itertools
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+
+import p2f_affix_pools as pools
+import p2f_affix_rules as rules
+import p2f_purchase_evidence as evidence
+import p2f_purchase_goals as goals
+import p2f_stat_priorities as priorities
+import p2f_weapon_sets as ws
+
+DEF = {"armour": "ar", "es": "es", "evasion": "ev"}
+RES = {"resists", "chaos_res", "str_stack", "dex_stack", "int_stack", "spirit", "mana"}
+ARMOUR = ("头盔", "手套", "胸甲", "鞋子", "副手")
+JEWELRY = ("左戒", "右戒", "项链")
+
+
+def routes(entry, profile):
+    slot = entry["slot"]
+    stats = profile.get("item_stats") or {}
+    caps = rules.limits(entry)
+    named = pools.unique.special(entry.get("name"))
+    if not stats or entry.get("weapon") or slot in ws.SWAPS or entry.get("swap_role"):
+        return []
+    if not named and str(entry.get("rarity") or "rare").lower() != "rare":
+        return []
+
+    def rank(i):
+        r = stats[i]
+        defensive = r["key"] in {*DEF, "life", "block", "deflect", *RES}
+        aim = profile.get("goal")
+        return r["weight"] * (
+            1.3 if aim in ("offense", "defense") and defensive == (aim == "defense") else 1
+        )
+
+    ids = sorted(
+        (
+            i
+            for i, r in stats.items()
+            if r["weight"] > 0
+            and not (
+                not r.get("reason")
+                and r["key"] in ("resists", "chaos_res")
+                and any(
+                    label in r["text"] and profile.get("res_caps", {}).get(k) == 0
+                    for label, k in zip(
+                        ("火焰", "冰霜", "闪电", "混沌"), ("fire", "cold", "light", "chaos")
+                    )
+                )
+            )
+        ),
+        key=lambda i: (-rank(i), i),
+    )
+    out = {}
+
+    def add(name, seq, boost=0, sort="", loose=False):
+        seq = tuple(dict.fromkeys(seq))
+        if not seq and not sort:
+            return
+        if not named and not rules.fits(seq, stats, caps):
+            return
+        key = (tuple(sorted(seq)), sort, loose)
+        weight = sum(map(rank, seq)) / max(1, len(seq)) + boost
+        if key not in out or out[key]["score"] < weight:
+            out[key] = {
+                "caps": caps,
+                "name": name,
+                "ids": seq,
+                "sort": sort,
+                "loose": loose,
+                "score": weight,
+            }
+
+    if named:
+        for sid in ids[:4]:
+            add("暗金随机词缀", [sid])
+        return list(out.values())
+
+    def by(*keys):
+        return [i for i in ids if stats[i]["key"] in keys]
+
+    def pair(name, left, right, boost=0):
+        for a, b in itertools.product(left[:5], right[:6]):
+            if a != b and rules.fits([a, b], stats, caps):
+                add(name, [a, b], boost)
+                return
+
+    dmg = [
+        i
+        for i in ids
+        if stats[i]["key"] not in {*DEF, *RES, "life", "boots_ms", "block", "deflect"} and stats[i]["key"]
+    ]
+    tank = by("life", *DEF, "block", "deflect")
+    need = [i for i in ids if stats[i].get("remaining") or stats[i].get("reason")]
+    lv = [i for i in ids if str(stats[i]["key"]).startswith("plus_")]
+    flat = [i for i in ids if str(stats[i]["key"]).startswith("flat_")]
+    speed = by("attack_speed", "cast_speed")
+    anchor = by("boots_ms") if slot == "鞋子" else lv
+    if anchor:
+        add("移速" if slot == "鞋子" else "技能等级", anchor[:1])
+        pair("核心与生存", anchor, tank)
+    pair("攻速点伤", speed, flat, 0.35)
+    pair("点伤叠加", flat, flat)
+    pair("暴击组合", by("crit_chance"), by("crit_multi"))
+    pair("攻防混合", dmg, tank, 0.25)
+    pair("资源与生存", by("spirit", "mana"), tank)
+    pair("属性抗性", by(*RES), by(*RES))
+    pair("防御组合", tank, tank)
+    if need:
+        add("需求补齐", need[:1], 2)
+        pair("需求组合", need, ids, 1)
+    if slot in ARMOUR:
+        for k in sorted(DEF, key=lambda k: -profile.get("stat_weights", {}).get(k, 0)):
+            if by(k) or profile.get("stat_weights", {}).get(k, 0) > 0:
+                add("防御面板", [], 1.8 + min(1, profile.get("stat_weights", {}).get(k, 0)), DEF[k])
+    if slot == "主手武器":
+        pair("物理复合", by("flat_phys"), by("inc_phys"))
+        for metric in ("pdps", "dps", "edps", "aps", "crit"):
+            if by(
+                *{
+                    "crit": ("crit_chance", "crit_multi"),
+                    "aps": ("attack_speed",),
+                    "pdps": ("flat_phys", "inc_phys"),
+                    "edps": ("flat_fire", "flat_light", "flat_cold"),
+                    "dps": ("attack_speed", "flat_phys", "flat_fire", "flat_light", "flat_cold"),
+                }[metric]
+            ):
+                add("武器面板", [], 2, metric)
+    # Test legal singles before expanding the most promising pairs.
+    for a, b in itertools.islice(
+        ((a, b) for a, b in itertools.combinations(ids[:8], 2) if rules.fits([a, b], stats, caps)), 3
+    ):
+        add("高权重组合", [a, b])
+    for sid in ids[:5]:
+        add("核心单词缀", [sid])
+    if ids:
+        add("宽松探索", ids[:1], -0.3, loose=True)
+        if "珠宝" not in slot and "jewel" not in slot.lower():
+            add("高阶核心与空位", ids[:1], 0.05, sort="price")
+    return sorted(out.values(), key=lambda r: -r["score"])
+
+
+def mod(row):
+    import p2f_pob_calc as pc
+
+    text = re.sub(r"\((\d+)[—–-](\d+)\)", lambda m: str((int(m[1]) + int(m[2])) // 2), row["text"])
+    key = row["key"]
+    val = round(row.get("roll") or 0)
+    if not val or re.search(r"每|条件|击败|近期|期间|若|时|[\n]", text):
+        return
+    if key in DEF:
+        label = {"armour": "Armour", "es": "Energy Shield", "evasion": "Evasion Rating"}[key]
+        return f"{val}% increased {label}" if "%" in text else f"+{val} to {label}"
+    line = pc._cn_mod_to_pob_en(text)
+    if line:
+        return line
+    sample = priorities.PROBES.get(key)
+    if sample and not key.startswith("flat_") and ("%" in sample) == ("%" in text):
+        return re.sub(r"\d+", str(val), sample, count=1)
+
+
+def template(xml, slot):
+    """Keep the original base/implicits and swap out all explicits on a disposable rare."""
+    import p2f_purchase_panel as panel
+
+    root = ET.fromstring(xml)
+    if root.find("Items") is None:
+        return
+    active = ws.container(root.find("Items"))
+    target = next(
+        (s.get("itemId") for s in active.findall("Slot") if s.get("name") == panel.SLOTS.get(slot)), None
+    )
+    if match := re.search(r"珠宝\(孔(\d+)\)", slot):
+        import p2f_tree_optimizer as tree
+
+        if root.find("Tree/Spec") is None:
+            return
+        target = next(
+            (
+                v.get("itemId")
+                for v in tree.spec_of(root).findall("Sockets/Socket")
+                if v.get("nodeId") == match[1]
+            ),
+            None,
+        )
+    elif slot == "珠宝(武器宝石孔)":
+        target = next(
+            (s.get("itemId") for s in active.findall("Slot") if s.get("name") == "Weapon 1 Jewel Socket 1"),
+            None,
+        )
+    if not target:
+        return
+    item = root.find(f"./Items/Item[@id='{target}']")
+    if item is None or not item.text or not item.text.strip().upper().startswith("RARITY: RARE"):
+        return
+    lines = item.text.strip().splitlines()
+    for i, line in enumerate(lines):
+        if match := re.fullmatch(r"Implicits: (\d+)", line.strip()):
+            prefix = lines[: i + 1 + int(match[1])]
+            item.text = "\n".join(prefix + ["__P2F_PROBE__"])
+            return ET.tostring(root, encoding="unicode")
+
+
+def measure(plans, xml, goal, cap, state):
+    if not plans or not isinstance(xml, str) or "<Build" not in xml:
+        return
+    from xml.sax.saxutils import escape
+
+    checks = {}
+    for slot, (rows, stats) in plans.items():
+        if not rows or not any(r["ids"] for r in rows):
+            continue
+        source = template(xml, slot)
+        if not source or all(r["name"] == "暗金随机词缀" for r in rows):
+            continue
+        options = []
+        for r in rows:
+            if r["sort"] or r["loose"]:
+                continue
+            lines = [mod(stats[i]) for i in r["ids"]]
+            if all(lines):
+                options.append((r, lines))
+        if options:
+            checks[slot] = (source, options)
+    if not checks:
+        return
+    scenarios, probes = [], []
+
+    def trial(slot, r, lines, tag="gain"):
+        token = "route" + str(len(scenarios))
+        scenarios.append(
+            {"id": token, "xml": checks[slot][0].replace("__P2F_PROBE__", escape("\n".join(lines)))}
+        )
+        probes.append((slot, r, tag, token))
+
+    for slot, (_, opts) in checks.items():
+        trial(slot, None, [])
+        singles = [o for o in opts if len(o[1]) == 1]
+        pairs = [o for o in opts if len(o[1]) > 1]
+        for r, lines in singles[:2] + pairs[:2]:
+            trial(slot, r, lines)
+
+    def run():
+        if not scenarios:
+            return
+        res = evidence.batch(xml, scenarios, timeout_sec=20)
+        data = res.get("batch", {}) if res.get("ok") else {}
+        for slot, r, tag, token in probes:
+            if r is None:
+                controls[slot] = data.get(token, {})
+                continue
+            delta = evidence.gain(controls.get(slot, {}), data.get(token, {}))
+            if delta is None:
+                continue
+            d, e = delta
+            net = evidence.net(d, e, 0, {"goal": goal})
+            if tag in r and evidence.net(*r[tag], 0, {"goal": goal}) >= net:
+                continue
+            r[tag] = [round(d, 2), round(e, 2)]
+            if tag == "gain":
+                r["score"] += max(-1, min(2, net / 6))
+            else:
+                bonus = max(0, min(0.4, (net - evidence.net(*r["gain"], 0, {"goal": goal})) / 6))
+                r["score"] += max(0, bonus - r.get("finish_bonus", 0))
+                r["finish_bonus"] = max(bonus, r.get("finish_bonus", 0))
+        scenarios.clear()
+        probes.clear()
+
+    controls = {}
+    run()
+    for slot, (_, opts) in checks.items():
+        measured = [(r, ls) for r, ls in opts if r.get("gain")]
+        if not measured:
+            continue
+        winner, lines = max(measured, key=lambda v: v[0]["score"])
+        rows, stats = plans[slot]
+        for r, ls in opts:
+            ids = tuple(dict.fromkeys(winner["ids"] + r["ids"]))
+            if len(ids) != len(winner["ids"]) + 1 or not rules.fits(ids, stats, winner["caps"]):
+                continue
+            if any(set(x["ids"]) == set(ids) and x.get("gain") for x in rows):
+                continue
+            combo = {
+                "name": "优胜扩展",
+                "ids": ids,
+                "sort": "",
+                "loose": False,
+                "score": winner["score"] * 0.8,
+            }
+            existing = next(
+                (x for x in rows if set(x["ids"]) == set(ids) and not x["loose"] and not x["sort"]), None
+            )
+            if existing:
+                combo = existing
+            else:
+                rows.append(combo)
+            trial(slot, combo, [mod(stats[i]) for i in ids])
+            break
+        if slot in JEWELRY:
+            import p2f_anoint as oils
+            import p2f_finishing as finish
+
+            life = next(
+                ((r, ls) for r, ls in measured if any(stats[i]["key"] == "life" for i in r["ids"])), None
+            )
+            if life and state.get("allow_finishing", True) and goal not in ("cost", "value"):
+                r, ls = life
+                item = {
+                    "name": "试算",
+                    "rarity": "rare",
+                    "corrupted": False,
+                    "props": [],
+                    "mods": [
+                        f"+{round(stats[i]['roll'])} 生命上限"
+                        for i in r["ids"]
+                        if stats[i]["key"] == "life"
+                    ],
+                }
+                recipe = finish.recipe(slot, item, finish.market())
+                if recipe and (cap is None or recipe["cost"] <= cap * 10):
+                    trial(slot, r, ls + [recipe["line"]], "catalyst")
+            if slot == "项链" and state.get("allow_anoint", True) and goal not in ("cost", "value"):
+                seed = (state.get("tree_context") or {}).get("seed") or {"node_ids": []}
+                ctx = dict(
+                    state, xml=xml, tree_context=state.get("tree_context") or {}, oil_market=oils.prices()
+                )
+                for oil in oils.shortlist(ctx, seed, cap * 10 if cap is not None else float("inf"))[:2]:
+                    trial(slot, winner, lines + [oils.line(oil)], "oil")
+    run()
+
+
+def prepare(entries, profile, xml, cap, state=None):
+    plans = {}
+    for e in entries:
+        slot = e["slot"]
+        local = pools.for_item(profile, e, slot)
+        rows = routes(e, local)
+        if rows:
+            plans[slot] = (rows, local["item_stats"])
+    warning = ""
+    try:
+        measure(plans, xml, profile.get("goal"), cap, state or {"profile": profile})
+    except (ValueError, KeyError, IndexError, OSError, RuntimeError, ET.ParseError, TypeError) as exc:
+        warning = type(exc).__name__
+    # Distribute a bounded number of extra requests before sending the first query.
+    n = len(plans)
+    allowance = min(18, max(5, 3 * n))
+    # Each slot keeps a guaranteed search. Spend surplus on productive or empty routes.
+    shared = {"remaining": max(0, min(4, allowance - 2 * n)) if n > 2 else 0}
+    allowance -= shared["remaining"]
+    ordered = sorted(plans, key=lambda k: -max(r["score"] for r in plans[k][0]))
+    result = {}
+    for index, slot in enumerate(ordered):
+        rows, stats = plans[slot]
+        ordered_rows = sorted(rows, key=lambda r: -r["score"])
+        first = []
+        for match in (
+            lambda r: r["name"].startswith("需求"),
+            lambda r: True,
+            lambda r: r["sort"] and r["sort"] != "price",
+            lambda r: len(r["ids"]) >= 2,
+            lambda r: r["name"] == "高阶核心与空位",
+            lambda r: r["loose"],
+        ):
+            candidate = next((r for r in ordered_rows if match(r) and r not in first), None)
+            if candidate:
+                first.append(candidate)
+        result[slot] = {
+            "rows": first + [r for r in ordered_rows if r not in first],
+            "stats": stats,
+            "limit": min(5, allowance // n + int(index < allowance % n)),
+            "shared": shared,
+            "warning": warning,
+        }
+    return result
+
+
+def query(base, route, stats, cap, factor=0.55):
+    p = copy.deepcopy(base)
+    q = p["query"]
+    fs = []
+    for sid in route["ids"]:
+        r = stats[sid]
+        f = {"id": sid}
+        if r.get("remaining") and r.get("minimum") is not None:
+            f["value"] = {"min": r["minimum"]}
+        elif not route["loose"] and r.get("roll", 0) >= 1 and r.get("key"):
+            f["value"] = {"min": max(1, int(r["roll"] * factor))}
+        fs.append(f)
+    q["stats"] = [{"type": "and", "filters": fs}] if fs else []
+    if route["name"] == "高阶核心与空位":
+        # No trusted free-prefix filter on CN. Fetch uncorrupted high rolls; verify groups locally.
+        misc = q.setdefault("filters", {}).setdefault("misc_filters", {}).setdefault("filters", {})
+        misc.setdefault("corrupted", {"option": "false"})
+        p["sort"] = {"price": "asc"}
+    elif route["sort"]:
+        p["sort"] = {route["sort"]: "desc"}
+    if cap and cap > 0:
+        trade = q.setdefault("filters", {}).setdefault("trade_filters", {}).setdefault("filters", {})
+        if "price" not in trade:
+            trade["price"] = {"max": round(cap, 2)}
+    return p
+
+
+def explore(base, plan, fetch, cap, goal, unavailable, worn):
+    """Only called for auto-generated filters. Never rewrite a targeted refill."""
+    stats = plan["stats"]
+    queue = [(r, 0.85 if r["name"] == "高阶核心与空位" else 0.55) for r in plan["rows"]]
+    pool, used, history = {}, set(), []
+    result = None
+    best = initial = worn or 0
+    upgrades = set()
+    eligible = set()
+    pending = [(None, 0)]
+    covered = set()
+    partial = False
+    limit = plan["limit"]
+    shared = plan.get("shared", {})
+    while (pending or queue) and len(history) <= limit:
+        route, factor = (pending or queue).pop(0)
+        payload = query(base, route, stats, cap, factor) if route else base
+        signature = json.dumps(payload, sort_keys=True)
+        if signature in used:
+            continue
+        if used:
+            time.sleep(1.1)
+        used.add(signature)
+        page = fetch(payload)
+        if page.get("total") is None or "预估" in page.get("price_source", ""):
+            if not result:
+                return page
+            partial = True
+            break
+        if result is None or (not result.get("listings") and page.get("listings")):
+            result = page
+        before = best
+        added = valid = 0
+        for o in page.get("listings", []):
+            key = o.get("listing_id")
+            if not key or key in unavailable:
+                continue
+            if key not in pool:
+                pool[key] = o
+                added += 1
+            if (
+                not o.get("wearable_lvl_ok", True)
+                or o["price_ex"] <= 0
+                or (cap is not None and o["price_ex"] > cap)
+            ):
+                continue
+            valid += 1
+            eligible.add(key)
+            value = goals.utility(o, goal)
+            if value > initial:
+                upgrades.add(key)
+            best = max(best, value)
+        name = "原始查询"
+        if route:
+            axis = {
+                "ar": "护甲",
+                "ev": "闪避",
+                "es": "能量护盾",
+                "pdps": "物理 DPS",
+                "edps": "元素 DPS",
+                "dps": "总 DPS",
+                "aps": "攻速",
+                "crit": "暴击",
+            }.get(route["sort"])
+            name = route["name"] + ("·" + axis if axis else "")
+            if route in plan["rows"]:
+                covered.add(plan["rows"].index(route))
+        filters = (payload["query"].get("stats") or [{}])[0].get("filters", [])
+        labels = [
+            stats[f["id"]]["text"]
+            + (" ≥" + str(f["value"]["min"]) if "min" in (f.get("value") or {}) else "")
+            for f in filters
+            if f.get("id") in stats
+        ]
+        history.append(
+            {
+                "name": name,
+                "matched": page["total"],
+                "added": added,
+                "valid": valid,
+                "delta": round(best - before, 2),
+                "factor": factor,
+                "filters": labels,
+            }
+        )
+        if not route:
+            continue
+        if (
+            len(history) == limit + 1
+            and limit == plan["limit"]
+            and shared.get("remaining", 0)
+            and (not eligible or (added and best > before))
+        ):
+            shared["remaining"] -= 1
+            limit += 1
+        # Cheap crowded pages get a higher roll floor, empty/overpriced ones a softer one.
+        # Duplicate pages relinquish their refinement to another family.
+        if factor == 0.55 and route["ids"] and not route["loose"]:
+            if not valid:
+                # Prefer dropping the weakest affix to retrying an impossible intersection.
+                if len(route["ids"]) > 1:
+                    core = sorted(
+                        route["ids"],
+                        key=lambda i: (bool(stats[i].get("remaining")), stats[i]["weight"]),
+                        reverse=True,
+                    )[:-1]
+                    queue.insert(1, (dict(route, ids=tuple(core), name="保留核心"), 0.42))
+                else:
+                    queue.insert(1, (route, 0.32))
+            elif page["total"] > 10 and added:
+                queue.insert(1 if best > before else 2, (route, 0.82))
+            elif not added:
+                queue = [(r, f) for r, f in queue if r["name"] != route["name"]]
+    out = dict(result, listings=list(pool.values()), rounds=len(history))
+    out["exploration"] = {
+        "history": history,
+        "covered": len(covered),
+        "planned": len(plan["rows"]),
+        "eligible": len(eligible),
+        "unique": len(pool),
+        "upgrades": len(upgrades),
+        "improvements": sum(h["delta"] > 0 for h in history),
+        "per_query": round((best - initial) / len(history), 2),
+        "partial": partial,
+        "warning": plan["warning"],
+        "trials": [
+            {
+                "name": r["name"],
+                "gain": r["gain"],
+                "oil": r.get("oil"),
+                "catalyst": r.get("catalyst"),
+                "mods": [stats[i]["text"] for i in r["ids"]],
+            }
+            for r in plan["rows"]
+            if r.get("gain")
+        ],
+    }
+    return out

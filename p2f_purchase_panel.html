@@ -180,6 +180,20 @@
      if(s.ownedNote)html+=note(s.ownedNote);
      if(s.fullyPaid&&s.blocked)html+=note('原单已购齐，以下提示仅涉及原单上次重算。');
      if(s.notice)html+=note(s.notice);
+     if(s.searches?.length){
+       const pct=(a,b)=>b?Math.round(100*a/b)+'%':'—';
+       const probes=t=>esc(t.mods.join(' + '))+' · DPS '+esc(t.gain[0])+'% / EHP '+esc(t.gain[1])+'%'+
+         (t.catalyst?' · 催化后 '+esc(t.catalyst.join('% / '))+'%':'')+(t.oil?' · 涂油后 '+esc(t.oil.join('% / '))+'%':'');
+       html+=details('查价策略 · '+s.searches.length+' 个部位',s.searches.map(a=>{
+         const rows=a.history.map(h=>esc(h.name)+(h.filters.length?' · '+esc(h.filters.join(' + ')):'')+
+           ' · 命中 '+h.matched+'，新增 '+h.added+'，预算与等级合格 '+h.valid+'，最佳初评分 +'+h.delta);
+         return details(esc(a.slot)+' · 去重 '+a.unique+' 件'+(a.partial?' · 查询中断':''),[
+           '路线覆盖 '+a.covered+'/'+a.planned+' · 合格率 '+pct(a.eligible,a.unique)+' · 高于现穿初评分 '+a.upgrades+' 件',
+           '提升轮次 '+pct(a.improvements,a.history.length)+' · 每次查询平均提升 '+a.per_query+' 分',
+           ...rows,a.trials.length?details('虚拟组合试算 · 相对同底材无显式词缀，非换装收益',a.trials.map(probes).join('<br>')):'本部位按词缀与面板规划，未取得虚拟试算'
+         ].join('<br>'));
+       }).join(''));
+     }
      if(s.relaxed?.length)html+=details('按权重放宽查价 · '+s.relaxed.length,s.relaxed.map(esc).join('<br>'));
      if(s.affixIssues?.length)html+='<details><summary>有 '+s.affixIssues.length+' 条词缀需核对</summary>'+
        s.affixIssues.map(x=>'<div>'+esc(x.slot+' · '+x.text+'（'+x.reason+'）')+'</div>').join('')+'</details>';

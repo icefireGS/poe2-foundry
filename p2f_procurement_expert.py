@@ -36,6 +36,7 @@ from typing import Any
 import p2f_shopping_list as sl
 import p2f_weight_architect as wa
 import p2f_stat_priorities as priorities
+import p2f_search_planner as planner
 
 P2F_ROOT = Path(__file__).resolve().parent
 from p2f_paths import P2V_ROOT
@@ -1527,6 +1528,7 @@ def _fetch_and_pareto_prune(
     retry_budget=None,
     unavailable=(),
     worn_score=None,
+    search_plan=None,
 ) -> dict[str, Any]:
     """One exact query and up to two bounded retries, retaining every valid market candidate."""
     offense_profile = affix_pools.for_item(offense_profile or {}, entry)
@@ -1542,6 +1544,12 @@ def _fetch_and_pareto_prune(
             anchor = None
     from p2f_affix_rules import legal
     current = legal(current, entry, offense_profile)
+    if search_plan and not weapon_scan:
+        def fetch(request):
+            return _fetch_market_page(request, entry, base_url, league, cookie, div_rate, rates,
+                                      offense_profile, req_mods, char_lvl, enforce_wearable_now, False)
+        return planner.explore(current, search_plan, fetch, budget_ex, offense_profile.get("goal"),
+                               unavailable, worn_score)
     pooled = {}
     for step in range(3):
         result = _fetch_market_page(current, entry, base_url, league, cookie, div_rate, rates,
@@ -3759,12 +3767,19 @@ def run_optimize_budget_purchase(
         if not has_target_jewels and ("珠宝" in required or
                 (selected == ["珠宝"] and not any(panel.jewel_slot(k) for k in my_slots))):
             return {"ok": False, "error": "构筑中未找到可购买的珠宝孔，请检查目标 PoB 和当前天赋方案。"}
+    plans = {}
+    if interactive and cookie:
+        active = [e for e in entries if focus is None or panel.slot_of(e) in focus
+                  or e["slot"] in required or ("珠宝" in focus and panel.jewel_slot(e["slot"]))
+                  or any(r.get("remaining") for r in offense_profile["purchase_bias"].get(e["slot"],{}).values())]
+        plans = planner.prepare(active,offense_profile,xml,None if no_cap else budget_ex,
+                                dict(settings,profile=offense_profile))
     retry_budget = {"remaining": 6}
 
     def collect_market(*args, **kwargs):
         result = _fetch_and_pareto_prune(*args, **kwargs, budget_ex=None if no_cap else budget_ex,
                                          retry_budget=retry_budget,
-                                         worn_score=goals.utility(keep_opt, direction) if worn and is_jewel_entry else None)
+                                         worn_score=goals.utility(keep_opt, direction) if worn and (is_jewel_entry or kwargs.get("search_plan")) else None)
         if interactive:
             pool.extend(result.get("listings") or [])
         return result
@@ -3878,6 +3893,7 @@ def run_optimize_budget_purchase(
         elif not already_owned:
             live_info = collect_market(
                 payload, entry, base_url, league, cookie, div_rate,
+                search_plan=plans.get(panel.slot_of(entry)) if interactive else None,
                 rates=currency_rates,
                 offense_profile=offense_profile,
                 req_mods=req_mods,
@@ -3947,7 +3963,7 @@ def run_optimize_budget_purchase(
                         new_opts.append(trans)
                         for rk in ("fire", "cold", "light", "chaos"):
                             rem_res_gaps[rk] = max(0.0, rem_res_gaps[rk] - float((trans.get("res") or {}).get(rk) or 0) * 0.7)
-                elif not is_jewel_entry:
+                elif not is_jewel_entry and not live_info.get("exploration"):
                     # 稀有装（如 +2近战+火伤+生命 三词缀手套要 3D）：逐级减少词缀数（3->2->1，保留第 1 核心词缀）实盘搜出预算内过渡件！
                     orig_stats = (((payload.get("query") or {}).get("stats") or [{}])[0].get("filters") or [])
                     if len(orig_stats) >= 2:
@@ -3984,7 +4000,7 @@ def run_optimize_budget_purchase(
                 and budget_ex >= 40.0
             )
             if (
-                cookie
+                cookie and not live_info.get("exploration")
                 and str(entry.get("rarity") or "").lower() == "rare"
                 and not is_jewel_entry
                 and _is_offense_slot(slot, entry)
@@ -4059,7 +4075,7 @@ def run_optimize_budget_purchase(
 
             # 全部位「多词缀组合 (count >= 2/3)」补采：不再只限戒指！按部位+权重蓝图自动组合进攻/防御词缀池搜高性价比多词缀成品！
             if (
-                cookie
+                cookie and not live_info.get("exploration")
                 and str(entry.get("rarity") or "").lower() == "rare"
                 and not is_jewel_entry
                 and budget_ex >= 40.0
