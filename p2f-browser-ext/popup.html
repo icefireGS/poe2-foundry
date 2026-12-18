@@ -237,6 +237,12 @@
       <option value="balanced">均衡</option><option value="offense">输出优先</option><option value="defense">生存优先</option><option value="cost">最低成本</option><option value="value">性价比</option>
     </select>
   </label>
+  <label style="display:block;margin:8px 0">搜索档位
+    <select id="purchase-depth" style="background:#1b1e23;color:#ddd;border:1px solid #665842;padding:4px 8px;border-radius:5px">
+      <option value="">跟随 P2F（默认低档）</option><option value="low">低档 · 常规</option>
+      <option value="high">高档 · 深搜（耗时更长）</option>
+    </select>
+  </label>
   <details id="scope-box" style="margin:10px 0;font-size:12px;color:#d4a64a">
     <summary id="scope-title" style="cursor:pointer">采购范围 · 跟随 P2F</summary>
     <div id="scope-slots" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px 3px;color:#ddd;margin:10px 0;accent-color:#d4a64a"></div>

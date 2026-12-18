@@ -3707,6 +3707,7 @@ def run_optimize_budget_purchase(
     _legacy_prof = _infer_build_offense_profile(build_name, target_items)
     offense_profile = dict(_legacy_prof)
     offense_profile.update(weight_profile)
+    offense_profile["search_depth"] = settings.get("search_depth", "low")
     request = optimization_goal if optimization_goal is not None else (panel.preference() if interactive else "auto")
     recommendation = expert_goal or weight_profile.get("expert_goal")
     direction, _ = goals.resolve_goal(request, recommendation)

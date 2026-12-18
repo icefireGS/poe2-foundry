@@ -23,6 +23,9 @@ wgLink.oninput = () => { wgMine.checked=false; updateBudgetUI(); };
 wgMine.onchange = updateBudgetUI;
 let activeTab = null;
 const slotNames = ["主手武器","副手","头盔","胸甲","手套","鞋子","项链","左戒","右戒","腰带","珠宝","武器组2主手","武器组2副手","武器组3主手","武器组3副手"];
+const purchaseDepth = document.getElementById("purchase-depth");
+purchaseDepth.value = localStorage.getItem("p2f_purchase_depth") || "";
+purchaseDepth.onchange = () => localStorage.setItem("p2f_purchase_depth", purchaseDepth.value);
 const purchaseGoal = document.getElementById("purchase-goal");
 purchaseGoal.value = localStorage.getItem("p2f_purchase_goal") || "";
 purchaseGoal.onchange = () => localStorage.setItem("p2f_purchase_goal", purchaseGoal.value);
@@ -458,6 +461,7 @@ elBtn.addEventListener("click", async () => {
     if (budgetVal) {
       const baseQ = rawQuestion || "请深度拆解这套 BD 的核心机制、主输出技能与辅助连线逻辑、关键暗金/装备协同、升华与天赋路线，并给出成型优先级与避坑建议";
       extracted.question = `${baseQ}；并在拆解完成后直接按总预算【${budgetVal}】执行权重拆解与国服实盘比价，在交互面板展示采购结果，聊天不要列清单。`;
+      if (purchaseDepth.value) extracted.search_depth = purchaseDepth.value;
       if (purchaseGoal.value) {
         extracted.optimization_goal = purchaseGoal.value;
         extracted.question += " 采购方向采用"+purchaseGoal.selectedOptions[0].text+"。";

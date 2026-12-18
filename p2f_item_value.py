@@ -254,6 +254,8 @@ def rate(s):
             priority.insert(1, best(lambda o: o["fit"].get("defence", 0)))
             for k in DEF:
                 priority.append(best(lambda o: o["fit"]["reference"].get(k, 0)))
+        if s["profile"].get("search_depth") == "high":
+            priority.extend(k for k, _ in sorted(offers, key=lambda pair: -pair[1].get("quality", 0))[:12])
         groups.append((i, list(dict.fromkeys(priority))))
     if not groups or not seed or not s.get("xml"):
         return
@@ -275,9 +277,11 @@ def rate(s):
         if picked:
             keys.insert(0, picked)
         keys[:] = list(dict.fromkeys(["", *keys]))
-    for depth in range(9):
+    from p2f_purchase_depth import budget
+    effort = budget(s.get("profile"))
+    for depth in range(max(len(keys) for _,keys in groups) if effort.swap_cases > 24 else 9):
         for i, keys in groups:
-            if depth >= len(keys) or len(cases) >= 24:
+            if depth >= len(keys) or len(cases) >= effort.swap_cases:
                 continue
             key = keys[depth]
             selected = plan["ids"].copy()
@@ -306,7 +310,7 @@ def rate(s):
                 continue
     if len(trials) < 2:
         return
-    result = evidence.batch(base, trials, timeout_sec=25)
+    result = evidence.batch(base, trials, timeout_sec=effort.swap_seconds)
     if not result.get("ok"):
         return
     rows = result["batch"]

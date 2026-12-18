@@ -13,6 +13,7 @@ import p2f_purchase_evidence as evidence
 import p2f_purchase_goals as goals
 import p2f_stat_priorities as priorities
 import p2f_weapon_sets as ws
+from p2f_purchase_depth import HIGH, budget
 
 DEF = {"armour": "ar", "es": "es", "evasion": "ev"}
 RES = {"resists", "chaos_res", "str_stack", "dex_stack", "int_stack", "spirit", "mana"}
@@ -23,6 +24,7 @@ JEWELRY = ("左戒", "右戒", "项链")
 def routes(entry, profile):
     slot = entry["slot"]
     stats = profile.get("item_stats") or {}
+    deep = budget(profile) is HIGH
     caps = rules.limits(entry)
     named = pools.unique.special(entry.get("name"))
     if not stats or entry.get("weapon") or slot in ws.SWAPS or entry.get("swap_role"):
@@ -133,10 +135,15 @@ def routes(entry, profile):
                 add("武器面板", [], 2, metric)
     # Test legal singles before expanding the most promising pairs.
     for a, b in itertools.islice(
-        ((a, b) for a, b in itertools.combinations(ids[:8], 2) if rules.fits([a, b], stats, caps)), 3
+        (
+            (a, b)
+            for a, b in itertools.combinations(ids[: 14 if deep else 8], 2)
+            if rules.fits([a, b], stats, caps)
+        ),
+        10 if deep else 3,
     ):
         add("高权重组合", [a, b])
-    for sid in ids[:5]:
+    for sid in ids[: 10 if deep else 5]:
         add("核心单词缀", [sid])
     if ids:
         add("宽松探索", ids[:1], -0.3, loose=True)
@@ -229,6 +236,7 @@ def measure(plans, xml, goal, cap, state):
             checks[slot] = (source, options)
     if not checks:
         return
+    effort = budget(state.get("profile"))
     scenarios, probes = [], []
 
     def trial(slot, r, lines, tag="gain"):
@@ -242,13 +250,13 @@ def measure(plans, xml, goal, cap, state):
         trial(slot, None, [])
         singles = [o for o in opts if len(o[1]) == 1]
         pairs = [o for o in opts if len(o[1]) > 1]
-        for r, lines in singles[:2] + pairs[:2]:
+        for r, lines in singles[: effort.probes] + pairs[: effort.probes]:
             trial(slot, r, lines)
 
     def run():
         if not scenarios:
             return
-        res = evidence.batch(xml, scenarios, timeout_sec=20)
+        res = evidence.batch(xml, scenarios, timeout_sec=effort.probe_seconds)
         data = res.get("batch", {}) if res.get("ok") else {}
         for slot, r, tag, token in probes:
             if r is None:
@@ -277,13 +285,15 @@ def measure(plans, xml, goal, cap, state):
         measured = [(r, ls) for r, ls in opts if r.get("gain")]
         if not measured:
             continue
+        remaining = 3 if effort is HIGH else 1
+        expanded = set()
         winner, lines = max(measured, key=lambda v: v[0]["score"])
         rows, stats = plans[slot]
         for r, ls in opts:
             ids = tuple(dict.fromkeys(winner["ids"] + r["ids"]))
             if len(ids) != len(winner["ids"]) + 1 or not rules.fits(ids, stats, winner["caps"]):
                 continue
-            if any(set(x["ids"]) == set(ids) and x.get("gain") for x in rows):
+            if frozenset(ids) in expanded or any(set(x["ids"]) == set(ids) and x.get("gain") for x in rows):
                 continue
             combo = {
                 "name": "优胜扩展",
@@ -300,7 +310,10 @@ def measure(plans, xml, goal, cap, state):
             else:
                 rows.append(combo)
             trial(slot, combo, [mod(stats[i]) for i in ids])
-            break
+            expanded.add(frozenset(ids))
+            remaining -= 1
+            if not remaining:
+                break
         if slot in JEWELRY:
             import p2f_anoint as oils
             import p2f_finishing as finish
@@ -329,7 +342,9 @@ def measure(plans, xml, goal, cap, state):
                 ctx = dict(
                     state, xml=xml, tree_context=state.get("tree_context") or {}, oil_market=oils.prices()
                 )
-                for oil in oils.shortlist(ctx, seed, cap * 10 if cap is not None else float("inf"))[:2]:
+                for oil in oils.shortlist(ctx, seed, cap * 10 if cap is not None else float("inf"))[
+                    : effort.probes
+                ]:
                     trial(slot, winner, lines + [oils.line(oil)], "oil")
     run()
 
@@ -349,7 +364,8 @@ def prepare(entries, profile, xml, cap, state=None):
         warning = type(exc).__name__
     # Distribute a bounded number of extra requests before sending the first query.
     n = len(plans)
-    allowance = min(18, max(5, 3 * n))
+    effort = budget(profile)
+    allowance = min(effort.extra_queries, max(effort.single_slot, effort.per_slot * n))
     # Each slot keeps a guaranteed search. Spend surplus on productive or empty routes.
     shared = {"remaining": max(0, min(4, allowance - 2 * n)) if n > 2 else 0}
     allowance -= shared["remaining"]
@@ -373,7 +389,7 @@ def prepare(entries, profile, xml, cap, state=None):
         result[slot] = {
             "rows": first + [r for r in ordered_rows if r not in first],
             "stats": stats,
-            "limit": min(5, allowance // n + int(index < allowance % n)),
+            "limit": min(effort.single_slot, allowance // n + int(index < allowance % n)),
             "shared": shared,
             "warning": warning,
         }

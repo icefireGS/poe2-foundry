@@ -32,6 +32,14 @@ class PlannerTests(unittest.TestCase):
         self.fetch = Mock(side_effect=pages)
         return planner.explore(BASE, PLAN, self.fetch, 20, "balanced", {"excluded"}, 40)
 
+    def test_depth_increases_shared_and_single_slot_search(self):
+        for count, expected in [(1, (5, 12)), (8, (18, 42))]:
+            entries = [dict(slot=f"珠宝(孔{n})") for n in range(count)]
+            for depth, limit in zip(("low", "high"), expected):
+                plans = planner.prepare(entries, {"item_stats": STATS, "search_depth": depth}, "", 20)
+                shared = next(iter(plans.values()))["shared"]
+                self.assertEqual(sum(p["limit"] for p in plans.values()) + shared["remaining"], limit)
+
     def test_legal_pools_and_budget(self):
         entries = [{"slot": f"珠宝(孔{n})"} for n in range(5)]
         plans = planner.prepare(entries, {"item_stats": STATS}, "", 20)

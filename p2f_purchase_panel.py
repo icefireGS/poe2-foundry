@@ -15,6 +15,7 @@ from pathlib import Path
 
 import p2f_procurement_expert as pe
 import p2f_purchase_goals as goals
+import p2f_purchase_depth as depth
 import p2f_purchase_preferences as prefs
 import p2f_swap_roles as roles
 import p2f_global_needs as needs
@@ -389,7 +390,7 @@ def prepare_swap_roles(s, retry, failed):
 
 
 def expand_preferences(s):
-    deadline = time.monotonic() + 18
+    deadline = time.monotonic() + depth.budget(s.get("profile")).preference_seconds
     for indices, query in prefs.queries(s):
         if time.monotonic() >= deadline:
             s["notice"] += "词条补查达到时间上限，已保留现有候选。"
@@ -408,9 +409,10 @@ def expand_market(s):
     if not s.get("matrix") or s.get("jewels_only"):
         return
     smap = sl._load_cn_stats_map()
-    deadline = time.monotonic() + 22
+    effort = depth.budget(s.get("profile"))
+    deadline = time.monotonic() + effort.demand_seconds
     seen = set()
-    for feedback, cap in ((False, 6), (True, 10)):
+    for feedback, cap in ((False, 2 * effort.per_slot), (True, 2 * effort.single_slot)):
         incumbent = solve(s) if feedback and seen else None
         for i, q in needs.directions(s, smap, sl._match_stat_id_and_val, feedback, incumbent):
             token = (i, json.dumps(q, sort_keys=True))
@@ -535,7 +537,7 @@ def simulate(s, plan, alternatives=()):
                 baseline,
                 [{"id": "before", "xml": baseline}, {"id": "after", "xml": native(plan)}]
                 + [{"id": f"alt{i}", "xml": native(alt)} for i, alt in enumerate(alternatives)],
-                timeout_sec=35,
+                timeout_sec=depth.budget(s.get("profile")).final_seconds,
             )
         else:
             result = evidence.batch(
@@ -544,7 +546,7 @@ def simulate(s, plan, alternatives=()):
                     {"id": "before", "custom_mods": "\n".join(before)},
                     {"id": "after", "custom_mods": "\n".join(after)},
                 ],
-                timeout_sec=35,
+                timeout_sec=depth.budget(s.get("profile")).final_seconds,
             )
         if not result.get("ok"):
             return {}
@@ -1005,7 +1007,7 @@ def verified_plan(s, p):
                     keep["total"] += p["anoint"]["cost"]
                 if s["budget"] is None or keep["total"] <= s["budget"]:
                     plans.append(keep)
-        for _ in range(4 - len(plans)):
+        for _ in range(depth.budget(s.get("profile")).final_plans - len(plans)):
             alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
             if not alt or alt["deferred"]:
                 break
@@ -1266,6 +1268,7 @@ def create(
     idx = sl._load_requirements_index()
     tree = sl._compute_ai_tree_attr_adjustment() if char.get("ok") else {}
     base = {**dict.fromkeys(ATTR + RES, 0), **char.get("attrs", {}), **char.get("res", {})}
+    profile = dict(profile, search_depth=profile.get("search_depth", read("scope").get("search_depth", "low")))
     overrides = resistance.validate(read("scope").get("uncapped", {}))
     for k, v in overrides.items():
         if v < base[k]:
@@ -1478,6 +1481,8 @@ def view(s):
         "allowOwned": read("scope").get("allow_owned", True),
         "allowFinishing": read("scope").get("allow_finishing", True),
         "ownedNote": s.get("owned_note", ""),
+        "nextDepth": read("scope").get("search_depth", "low"),
+        "searchDepth": s.get("profile", {}).get("search_depth", "low") if s else "low",
         "allowAnoint": read("scope").get("allow_anoint", True),
         "scope": scope(),
         "rev": s.get("rev"),
@@ -1697,9 +1702,11 @@ def apply_conditions(s, body):
     goal = body.get("goal", s["profile"].get("goal_request", "auto"))
     preferences = prefs.validate(body["preferences"], SCOPE_SLOTS) if "preferences" in body else s.get("preferences", [])
     floors = needs.validate(body["floors"]) if "floors" in body else s.get("floors", {})
-    changed = (goal != s["profile"].get("goal_request", "auto") or
+    search = depth.validate(body.get("searchDepth", s["profile"].get("search_depth", "low")))
+    changed = (search != s["profile"].get("search_depth", "low") or goal != s["profile"].get("goal_request", "auto") or
                preferences != s.get("preferences", []) or floors != s.get("floors", {}))
     set_goal(s, goal)
+    s["profile"]["search_depth"] = search
     s.update(preferences=preferences, floors=floors)
     return changed
 
@@ -1714,6 +1721,7 @@ def action(body):
             save(
                 {
                     "slots": validate_scope(body["slots"]),
+                    "search_depth": depth.validate(body.get("searchDepth", read("scope").get("search_depth", "low"))),
                     "preferences": prefs.validate(body.get("preferences", read("scope").get("preferences", [])), SCOPE_SLOTS),
                     "allow_owned": body.get("allowOwned", read("scope").get("allow_owned", True)) is True,
                     "allow_finishing": body.get(

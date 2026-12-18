@@ -83,6 +83,7 @@
  });
  function draw(){
    if(!s.slots){root.textContent=error;return}
+   const depthSelect=(id,value)=>'<label> 搜索档位 <select id="'+id+'" title="高档扩大市集探索和 PoB 试算范围，耗时更长，不改变货币预算"><option value="low">低档 · 常规</option><option value="high" '+(value==='high'?'selected':'')+'>高档 · 深搜（耗时更长）</option></select></label>';
    const goalSelect=(id,value)=>'<select aria-label="采购优化方向" id="'+id+'">'+Object.entries(s.goals||{}).map(([key,label])=>'<option value="'+esc(key)+'" '+(key===value?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select>';
    const elements={fire:'火',cold:'冰',light:'电',chaos:'混'};
    const resistanceRow=group=>Object.keys(elements).map((k,i)=>elements[k]+' '+(group.res?.[i]??'—')+' / '+(group.resTotal?.[i]??'—')).join('　');
@@ -127,7 +128,7 @@
      }
      html+='</div>';
    }else if(edit){
-     html+='<div class="pc"><b>下一份清单</b>　优化方向　'+goalSelect('next-goal',s.preference)+prefEditor(s.nextPreferences)+floorEditor(s.nextFloors)+'<br><b>允许采购哪些部位？</b><br><small>勾选后按机制和预算择优购买，可保留现穿或空位。备用武器按已核实的功能、指定武器条件或对应部位词条选购，否则默认保留。不勾选表示全部。主手武器和副手属于第 1 组。</small><div class="scopegrid">'+
+     html+='<div class="pc"><b>下一份清单</b>　优化方向　'+goalSelect('next-goal',s.preference)+depthSelect('next-depth',s.nextDepth)+prefEditor(s.nextPreferences)+floorEditor(s.nextFloors)+'<br><b>允许采购哪些部位？</b><br><small>勾选后按机制和预算择优购买，可保留现穿或空位。备用武器按已核实的功能、指定武器条件或对应部位词条选购，否则默认保留。不勾选表示全部。主手武器和副手属于第 1 组。</small><div class="scopegrid">'+
        s.slots.map((k,i)=>'<label><input type="checkbox" value="'+i+'" '+(s.scope.includes(k)?'checked':'')+'>'+esc(k)+'</label>').join('')+
        '</div><label><input id="allow-owned" type="checkbox" '+(s.allowOwned?'checked':'')+'> 纳入 P2V 自用页装备（零购入价）</label><label><input id="allow-finish" type="checkbox" '+(s.allowFinishing?'checked':'')+'> 自用做装 · 确定性加工参与总预算</label><label><input id="allow-anoint" type="checkbox" '+(s.allowAnoint?'checked':'')+'> 项链涂油参与总预算（含保留的项链）</label><details><summary>现穿未封顶总抗（选填，仅下一单）</summary><small>填游戏角色面板总值，含生效部分，不填溢出值。按现穿差额校准本单 PoB，假设差额固定。留空按 WeGame 生效值保守估算。</small><div class="pa">'+
        Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(s.uncapped?.[k])+'">%</label>').join('')+
@@ -139,7 +140,7 @@
        '<div class="ph money"><span>预算 '+budgetLabel+'</span><span>已付 '+money(s.spent)+'</span><b class="gold">余额 '+money(s.budget==null?null:s.budget-s.spent)+'</b></div>'+
        '<progress value="'+done+'" max="'+(s.rows.length+deferred.length||1)+'"></progress>';
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
-       (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+button('replan','应用条件并重新查价')+'</div>':'')+'</div>';
+       (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+depthSelect('active-depth',s.searchDepth)+button('replan','应用条件并重新查价')+'</div>':'')+'</div>';
      if(!s.finalTree&&!s.treeStatus)html+=prefEditor(s.preferences)+floorEditor(s.floors);
      if(s.lastRefresh){
        const r=s.lastRefresh;
@@ -333,7 +334,7 @@
    try{
      const data=await fetch('/api/purchase',{cache:'no-store'}).then(r=>r.json());
      if(id!==counter)return;
-     if(auto&&data.rev===s.rev&&data.treeStatus===s.treeStatus&&data.preference===s.preference&&String(data.scope)===String(s.scope)&&JSON.stringify(data.nextPreferences)===JSON.stringify(s.nextPreferences))return;
+     if(auto&&data.rev===s.rev&&data.treeStatus===s.treeStatus&&data.preference===s.preference&&data.nextDepth===s.nextDepth&&String(data.scope)===String(s.scope)&&JSON.stringify(data.nextPreferences)===JSON.stringify(s.nextPreferences))return;
      const ready=s.treeStatus&&data.finalTree;
      if(data.rev&&data.rev!==s.rev)open=true;
      s=data;draw();window.bdPanel?.purchaseChanged();
@@ -384,6 +385,8 @@
    }
    if(['goal','replan','scope','increase','miss'].includes(action))req.floors=Object.fromEntries(Array.from(root.querySelectorAll('[data-floor]')).filter(x=>x.value!=='').map(x=>[x.dataset.floor,Number(x.value)]));
    if(['goal','replan','increase','miss'].includes(action))req.goal=root.querySelector('#active-goal')?.value||s.goalRequest;
+   if(['goal','replan','increase','miss'].includes(action))req.searchDepth=root.querySelector('#active-depth')?.value||s.searchDepth||'low';
+   if(action==='scope')req.searchDepth=root.querySelector('#next-depth').value;
    if(action==='scope')req.goal=root.querySelector('#next-goal').value;
    if(action==='scope')req.uncapped=Object.fromEntries(Array.from(root.querySelectorAll('[data-res]')).filter(x=>x.value!=='').map(x=>[x.dataset.res,x.value]));
    if(action==='scope'){

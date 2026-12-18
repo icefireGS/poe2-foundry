@@ -64,6 +64,20 @@ class DemandTests(unittest.TestCase):
 
 
 class PanelTests(unittest.TestCase):
+    def test_search_depth_scope_and_reprice(self):
+        self.assertEqual(panel.view({})["nextDepth"], "low")
+        panel.action(dict(action="scope", slots=[], searchDepth="high"))
+        state = self.start(bundle("左戒"))
+        self.assertEqual(panel.view(state)["searchDepth"], "high")
+        old = state["budget"]
+        self.assertFalse(panel.apply_conditions(state, {}))
+        self.assertTrue(panel.apply_conditions(state, {"searchDepth": "low"}))
+        self.assertFalse(panel.apply_conditions(state, {"searchDepth": "low"}))
+        self.assertEqual(state["budget"], old)
+        self.assertEqual(panel.view(state)["nextDepth"], "high")
+        with self.assertRaises(ValueError):
+            panel.apply_conditions(state, {"searchDepth": "invalid"})
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

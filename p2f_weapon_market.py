@@ -261,10 +261,11 @@ def scan(spec, *, entry=None, profile=None, modifiers=None, market=None, remaini
         requests = [(metric, low, None), ("price", low, None)]
     if market_order and profile and (cap is None or cap>0):
         weights = profile.get("stat_weights") or {}
+        axis_limit = 4 if profile.get("search_depth") == "high" else 2
         axes = {"pdps": ("inc_phys","flat_phys"), "edps": ("flat_fire","flat_cold","flat_light","inc_ele_atk"),
                 "aps": ("attack_speed",), "crit": ("crit_chance","crit_multi")}
         scores = {m:max(weights.get(k,0) for k in keys) for m,keys in axes.items() if m!=metric}
-        for axis in sorted((k for k,v in scores.items() if v>0),key=scores.get,reverse=True)[:2]:
+        for axis in sorted((k for k,v in scores.items() if v>0),key=scores.get,reverse=True)[:axis_limit]:
             requests.append((axis,low,dict(max=cap) if cap else None))
     samples = []
     pool = {}
