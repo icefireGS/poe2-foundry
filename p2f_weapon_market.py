@@ -182,7 +182,12 @@ def pob_choice(plans, goal, budget=None):
         strict = min(d,e) >= 1 and value > 1
         # A requested item counts as a small preference, never bypassing the protection checks.
         value *= 1 + 0.02 * p.get("preference_hits", 0)
-        ranked.append((not tradeoffs(before, after), strict, value, p.get("utility_score", 0), -p["total"], p))
+        risks = tradeoffs(before, after)
+        # When only proposed repairs remain, prefer fewer losses and smaller
+        # regressions before competing on upside. A keep is always a safe option.
+        loss = max(0, 1-d) + max(0, 1-e)
+        ranked.append((not risks, strict, -len(risks), -loss if risks else 0,
+                       value, p.get("utility_score", 0), -p["total"], p))
     return max(ranked, key=lambda v: v[:-1])[-1] if ranked else plans[0]
 
 

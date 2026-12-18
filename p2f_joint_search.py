@@ -317,6 +317,12 @@ def feedback_routes(s, plans, *, relax=False):
         missing = deficits(before, pob.get("after", {}))
         for k, v in missing.items():
             gaps[k] = max(gaps.get(k, 0), v)
+        if evidence.swap_risk(before, pob.get("after", {})):
+            # A candidate can cover the original gap at the cost of speed or sustain.
+            # Also try repairing that gap on another eligible piece.
+            for k, v in deficits(before, before).items():
+                if k in RES or k in ATTR or k == "spirit":
+                    gaps[k] = max(gaps.get(k, 0), v)
         if "boots_ms" in missing:
             # Replacing the slow boots must also preserve their resistance repair.
             for k, v in deficits(before, before).items():
@@ -338,6 +344,15 @@ def feedback_routes(s, plans, *, relax=False):
             continue
         local = pools.for_item(s["profile"], entry, b["slot"])
         stats = local.get("item_stats", {})
+        baseline = next(((p.get("pob") or {}).get("before") for p in plans if (p.get("pob") or {}).get("before")), {})
+        if baseline and "" in b["options"] and any(k in gaps for k in (*RES[:3], *ATTR, "spirit")):
+            route = repair_route(dict(entry,slot=b["slot"]), stats, b["options"][""], baseline, economy=relax)
+            cap = None if s["budget"] is None else (s["budget"]-spent(s))/10
+            if relax and route == repair_route(dict(entry,slot=b["slot"]), stats, b["options"][""], baseline):
+                route = None
+            if route and len(route["ids"])>2 and (cap is None or cap>0):
+                priority = -2 if boot_gaps and b["slot"] == "鞋子" else -0.5
+                routes.append((True,False,priority,0,0,i,"repair",planner.query(b["query"],route,stats,cap)))
         for key, gap in gaps.items():
             for sid, row in stats.items():
                 if not sid.startswith("explicit.") or not row.get("roll"):
@@ -392,6 +407,8 @@ def feedback_routes(s, plans, *, relax=False):
                             break
                 payload = planner.query(b["query"], route, stats, cap)
                 price = opportunity(b, key, s)
+                if key == "boots_ms" and len(route["ids"]) > 1:
+                    price = -1
                 routes.append((key != "spirit", key == "accuracy", price, -gap, -roll, i, key, payload))
                 break
     return [(i, k, q) for *_, i, k, q in sorted(routes, key=lambda r: r[:-1])]
@@ -401,6 +418,14 @@ def next_feedback(s, plans, searched):
     """Use a capped PoB-guided alternative when the first cheap page has no safe win."""
     profile = s.get("profile") or {}
     gains = (profile.get("marginal") or {}).get("gains")
+    # Before trying unrelated slots, drop the optional life floor on a cheap
+    # repair page. Keep the original resistance, movement and attribute filters.
+    if s.get("budget") and s.get("div") and 0 < s["budget"] - spent(s) <= 10 * s["div"]:
+        attempted = {i for i, k, relaxed in searched if k == "repair" and not relaxed}
+        if attempted:
+            for i, k, q in feedback_routes(s, plans, relax=True):
+                if i in attempted and k == "repair" and (i, k, True) not in searched:
+                    return i, k, q, True
     if gains and s.get("budget") and s.get("div"):
         if any(k == "budget" for _, k, _ in searched):
             for i, k, q in feedback_routes(s, plans):
@@ -700,3 +725,119 @@ def spirit_review(xml, limit=8):
     # Prefer the fewest changes and the smallest sufficient release.
     suggestions.sort(key=lambda r: (r["remaining"] < 0, len(r.get("groups", [0])), abs(r["remaining"])))
     return suggestions[:3]
+
+
+def upper_band(s):
+    """Fill missing expensive bands for the active scope, preserving identity and roll filters."""
+    from copy import deepcopy
+
+    div = s.get("div") or 0
+    if not div or not s.get("budget"):
+        return
+    available = (s["budget"] - spent(s)) / (10 * div)
+    if available < 100 or s.get("goal") == "cost":
+        return
+    candidates = []
+    for i, b in enumerate(s["bundles"]):
+        entry = b["entry"]
+        if b["lock"] is not None or entry.get("weapon") or entry.get("swap_role") or b["slot"] in ws.SWAPS:
+            continue
+        query = (b.get("query") or {}).get("query") or {}
+        if not query or not (
+            query.get("name") or query.get("type") or query.get("filters", {}).get("type_filters")
+        ):
+            continue
+        named = str(entry.get("rarity", "")).lower() in ("unique", "暗金")
+        if named and not query.get("name"):
+            continue
+        if not named and b["slot"] not in ("主手武器", "项链", "手套", "胸甲", "左戒", "右戒"):
+            continue
+        prices = [
+            o.get("price_ex", 0) / div
+            for k, o in b["options"].items()
+            if k
+            and k not in s["excluded"]
+            and k not in s["paid"]
+            and not o.get("owned_location")
+            and not o.get("is_transitional")
+            and not o.get("stale_reserved")
+        ]
+        for band, (low, high) in enumerate(((0.5, 1), (0.15, 0.5))):
+            if any(low * available < v <= high * available for v in prices):
+                continue
+            payload = deepcopy(b["query"])
+            q = payload["query"]
+            if named and entry.get("base_type"):
+                q["type"] = entry["base_type"]
+            trade = q.setdefault("filters", {}).setdefault("trade_filters", {})
+            trade["disabled"] = False
+            trade.setdefault("filters", {})["price"] = {
+                "option": "divine",
+                "min": round(low * available + 0.01, 2),
+                "max": math.floor(high * available * 100) / 100,
+            }
+            candidates.append((band, not named, b["slot"] not in ("主手武器", "项链"), i, payload))
+    for *_, i, payload in sorted(candidates, key=lambda v: v[:-1])[: depth.budget(s.get("profile")).probes]:
+        yield i, payload
+
+
+def repair_route(entry, stats, worn, before, *, relax=False, economy=False):
+    """Replace the removed item's contribution plus outstanding deficits, within affix limits."""
+    import p2f_affix_rules as rules
+
+    if str(entry.get("rarity", "rare")).lower() != "rare" or entry.get("swap_role") or entry.get("weapon"):
+        return None
+    own = worn.get("own") or {}
+    gaps = deficits(before, before)
+    if not any(k in gaps for k in (*RES[:3], *ATTR, "spirit")):
+        return None
+    totals = before.get("resTotal") or []
+    axes = []
+    for index, key in enumerate(RES):
+        value = own.get(key, 0)
+        if index < 3 and index < len(totals) and totals[index] is not None:
+            value += 75 - totals[index]
+        else:
+            value += gaps.get(key, 0)
+        if value > 0:
+            axes.append((key, math.ceil(value)))
+    axes.sort(key=lambda row: (row[0] not in gaps, -row[1]))
+    from p2f_staged_purchase import spirit
+
+    required = spirit(worn) + gaps.get("spirit", 0)
+    if required > 0:
+        axes.insert(0, ("spirit", required))
+    if entry["slot"] == "鞋子":
+        speed = worn.get("ms_val") or 0
+        for line in worn.get("mods") or ():
+            m = re.search(r"移动速度提高\s*(\d+)%|(\d+)% increased Movement Speed", str(line), re.I)
+            if m:
+                speed = max(speed, int(m[1] or m[2]))
+        if speed:
+            axes.insert(0, ("boots_ms", speed))
+    for key in ATTR:
+        if key in gaps:
+            axes.append((key, own.get(key, 0) + gaps[key]))
+    if not relax and not economy:
+        axes.append(("life", 90))
+    selected = {}
+    caps = rules.limits(entry)
+    for key, need in axes:
+        for sid, row in stats.items():
+            if not sid.startswith("explicit.") or not row.get("roll"):
+                continue
+            if key in RES:
+                if not row["text"].startswith(LABELS[key] + "抗性"):
+                    continue
+            elif row.get("key") != (key + "_stack" if key in ATTR else key):
+                continue
+            if not rules.fits([*selected, sid], stats, caps):
+                continue
+            selected[sid] = max(
+                1, min(int(row["roll"]), math.ceil(need * (0.7 if relax and key != "boots_ms" else 1)))
+            )
+            break
+        if len(selected) >= (3 if relax else 5):
+            break
+    if len(selected) >= 2:
+        return dict(ids=tuple(selected), minimums=selected, name="保留现穿贡献并补缺", sort="", loose=False)

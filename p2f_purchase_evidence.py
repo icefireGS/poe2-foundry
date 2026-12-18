@@ -212,6 +212,15 @@ def efficiency(before, after, cost_ex):
 
 
 def net(d, e, cost, state):
-    # A full budget should buy at least 5 percentage points of weighted improvement.
+    # Score verified gains over the same baseline. Penalize expensive marginal
+    # upgrades more near the cap. Preserve the existing full-budget hurdle.
     weight = {"offense": 0.8, "defense": 0.2}.get(state.get("goal"), 0.5)
-    return weight * d + (1 - weight) * e - (5 * cost / state["budget"] if state.get("budget") else 0)
+    gain = weight * d + (1 - weight) * e
+    cap = state.get("budget")
+    if not cap or cost <= 0:
+        return gain
+    share = cost / cap
+    # Bounded efficiency premium. A cheap microscopic gain cannot dominate the build.
+    per_budget = max(0, gain) / share
+    premium = min(1.0, max(0, gain) * .1) * per_budget / (per_budget + 20)
+    return gain - 5 * share + premium * max(0, 1-share)

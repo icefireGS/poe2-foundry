@@ -284,6 +284,7 @@
        html+='<div class="ph">'+button('finish',!s.rows.length?'按保留方案优化天赋':deferred.length?'按已购方案优化天赋':'确认购齐并用 PoB 优化天赋','','primary')+'<small>锁定装备、珠宝、加工、增幅器和涂油</small></div>';
      if(s.pending){
        html+='<div class="note"><b>采购调整 · 待确认</b>';
+       for(const risk of s.tradeoffs||[])html+='<div>预计影响 · '+esc(risk)+'</div>';
        for(const x of s.placements||[])if(x.old)html+='<div>'+esc(x.slot+' · '+x.old+' → '+x.name)+' · 原符文预计损失 '+money(x.loss)+'</div>';
        for(const c of s.changes){
          html+='<div>'+esc(c.paid==null?'替换现穿':'替换已购')+' · '+esc(c.slot)+'　'+esc(c.name)+' → '+esc(c.new)+'</div>';

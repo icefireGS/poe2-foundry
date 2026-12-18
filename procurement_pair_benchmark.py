@@ -371,7 +371,9 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             probe_slots[token] = (i, key)
     singles = []
     report["single_controls"] = []
-    for key, row in batch(xml, probes).items():
+    probe_rows = batch(xml, probes)
+    measured_xml = {v: probe_rows[k] for k,v in probes.items()}
+    for key, row in probe_rows.items():
         gain = ev.gain(base, row)
         if gain:
             if (
@@ -417,6 +419,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 "baseline": 0,
                 "trial": {"dps": gain[0], "ehp": gain[1]},
                 "swap_risk": ev.swap_risk(base, row),
+                "swap_gaps": search.deficits(base, row),
             }
     report.update(probes=len(probes), positive_probes=len(singles))
     report["band_trials"] = [
@@ -448,10 +451,11 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             search.reprice(s)
             primary = solve(s)
             plans = [primary] if primary else []
-            full.panel.regular_control(s, plans)
-            full.panel.single_upgrades(s, plans)
-            search.complementary(s, plans)
             guided.update(goal=goal, budget=s["budget"])
+            if primary or guided.get("attr_pool"):
+                full.panel.regular_control(s, plans)
+                full.panel.single_upgrades(guided, plans)
+                search.complementary(guided, plans)
             if amount not in extra:
                 extra[amount] = list(staged.candidates(dict(guided, goal="cost"), remaining))
                 if not extra[amount]:
@@ -488,7 +492,10 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 if token not in trials:
                     trials[token] = fitted(xml, s, plan)
             cases.append((amount, goal, plans))
-    rows = batch(xml, trials)
+    # Exact matches only, in this buyer's unchanged main skill and baseline.
+    reused = {k:measured_xml[v] for k,v in trials.items() if v in measured_xml}
+    rows = {**reused, **batch(xml, {k:v for k,v in trials.items() if k not in reused})}
+    report["reused_probes"] = len(reused)
     report["cases"] = []
     standalone = {}
     # A cheaper verified alternative can compete in every larger cap. Never borrow

@@ -335,6 +335,14 @@ def rate(s):
             priority.extend(continuity[2:6])
         if slot not in ("主手武器", "副手") and prioritize_coverage(s.get("goal")):
             priority[1:1] = coverage_probes(s, b, offers)
+        # Reserve one trial for a budget-efficient alternative before the long tail.
+        if s.get("budget") and len(offers)>1:
+            import math
+            ceiling = (s["budget"] - spent(s)) / 10
+            if ceiling > 0:
+                value_key = best(lambda o: max(0, option_score(s,b,o,s["goal"])) /
+                                 math.sqrt(max(.02, o.get("price_ex",0)/ceiling)))
+                priority.insert(2, value_key)
         groups.append((i, list(dict.fromkeys(priority))))
     if not groups or not seed or not s.get("xml"):
         return
@@ -407,3 +415,5 @@ def rate(s):
                 fit[name] = dict(dps=round(change[0], 3), ehp=round(change[1], 3))
                 if name == "trial":
                     fit["swap_risk"] = evidence.swap_risk(rows[ref], rows[token])
+                    from p2f_joint_search import deficits
+                    fit["swap_gaps"] = deficits(rows[ref], rows[token])

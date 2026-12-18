@@ -17,7 +17,7 @@ class Resources(unittest.TestCase):
                  "explicit.fire":dict(text="火焰抗性 +#%",key="resists",roll=40,side="后缀")}
         with patch.object(planner.pools,"for_item",return_value=dict(item_stats=stats)):
             def filters(relax):
-                query = search.feedback_routes(s,plans,relax=relax)[0][2]["query"]
+                query = next(q["query"] for _,k,q in search.feedback_routes(s,plans,relax=relax) if k=="boots_ms")
                 return {r["id"]:r["value"]["min"] for r in query["stats"][0]["filters"]}
             self.assertEqual(filters(False),{"explicit.speed":35,"explicit.fire":22})
             self.assertEqual(list(filters(True)),["explicit.speed"])

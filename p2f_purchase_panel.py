@@ -1136,6 +1136,11 @@ def replan(s, failed=None, retry=False, refresh=False):
             s["searchedFloors"] = dict(s["floors"])
     if refresh or failed is not None or not s.get("current"):
         continuity_search(s, failed)
+        if failed is None:
+            deadline = time.monotonic() + depth.budget(s["profile"]).demand_seconds
+            for i, query in joint.upper_band(s):
+                if time.monotonic() >= deadline or refill(s, [i], query) is False:
+                    break
     attempted = set()
     transition_search(s, attempted)
     rate_random_uniques(s)
@@ -1245,7 +1250,11 @@ def single_upgrades(s, plans):
             cost = units(o.get("price_ex", 0))
             if min(d, e) < 0 or max(d, e) <= 0 or (s["budget"] is not None and cost + spent(s) > s["budget"]):
                 continue
-            candidates.append((-evidence.net(d, e, cost, s), cost, i, key))
+            fit = o["fit"]
+            # Reserve the limited single-item trials for swaps that already fit.
+            # A risky item may still be recovered by the joint solver.
+            penalty = bool(fit.get("swap_risk") or fit.get("swap_gaps"))
+            candidates.append(((penalty, -evidence.net(d, e, cost, s)), cost, i, key))
     seen = {tuple(p["ids"]) for p in plans}
     count = 0
     for _, _, i, key in sorted(candidates)[:limit * 3]:
@@ -1491,13 +1500,14 @@ def verified_plan(s, p):
                 verified.append(alt)
         if searched:
             s["notice"] += f"按 PoB 实测缺口补查 {len(searched)} 次。"
-    if not verified and seed:
+    if seed and not any((v.get("pob", {}).get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) >= 0
+                        and v.get("pob") and not joint.deficits(v["pob"].get("before", {}), v["pob"].get("after", {}))
+                        for v in verified):
         # One retry only. Never persist the measured shortfall as a user requirement.
         for plan in plans:
             if plan["changes"] or plan["extra"] or plan["deferred"]:
                 continue
-            measured = plan["pob"].get("after", {}).get("attributes")
-            correction = attributes.retry_state(s, plan, measured)
+            correction = staged.correction(s, plan, balance)
             if correction is None:
                 continue
             alt = solve(correction)
@@ -1508,7 +1518,7 @@ def verified_plan(s, p):
                     errors = review(alt, checked, "after")
                     if not errors:
                         verified.append(alt)
-                        s["notice"] += "已按 PoB 属性缺口重新求解并复核。"
+                        s["notice"] += "已按 PoB 实测缺口联合调整属性、抗性和精魂并复核。"
             break
     if seed and batch:
         # Never let a simulation with oversubscribed Spirit displace an affordable wearable plan.
@@ -1761,8 +1771,12 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
                 p["goal_notice"] = "优先方案会降低受保护指标，已改用通过 PoB 对比的均衡方案。"
     if (s.get("tree_context") or {}).get("seed") and p.get("pob"):
         risks = evidence.tradeoffs(p["pob"].get("before", {}), p["pob"].get("after", {}), confirm=True)
+        change = evidence.gain(p["pob"].get("before", {}), p["pob"].get("after", {}))
+        if change and min(change) < -.001 and not any("DPS " in msg for msg in risks):
+            risks.append(f"DPS {change[0]:+.2f}%、EHP {change[1]:+.2f}%")
         if risks:
             p["unverified"] = True
+            p["tradeoffs"] = risks
             s["notice"] += "PoB 复核需确认取舍：" + "，".join(risks) + "。"
     if ((p.get("pob") or {}).get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) < 0:
         p["unverified"] = True
@@ -2183,6 +2197,7 @@ def view(s):
                       notice=f"旧方案涂油「{p['anoint']['name']}」与目标天赋树重复，请重算剩余装备。已购记录保留。")
         return result
     pob = p.get("pob") or {}
+    result["tradeoffs"] = p.get("tradeoffs", [])
     result["manaBalance"] = evidence.mana_balance((pob.get("after") or {}).get("metrics") or {})
     if not (s.get("blocked") or p.get("unverified") or p.get("changes") or p.get("extra")):
         result["efficiency"] = evidence.efficiency(

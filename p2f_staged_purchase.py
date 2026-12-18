@@ -108,6 +108,30 @@ def economical(s, remaining, *, measured=False):
     return None
 
 
+def correction(s, plan, remaining):
+    """One provisional joint retry; preserve the original character and user floors."""
+    import p2f_purchase_attributes as attrs
+    from p2f_purchase_solver import RES
+    after = (plan.get("pob") or {}).get("after") or {}
+    if not plan.get("stats") or after.get("unverified_skill"):
+        return None
+    retry = attrs.retry_state(s, plan, after.get("attributes"))
+    targets = {}
+    for k, actual in zip(RES[:3], after.get("resTotal") or ()):
+        if actual is not None and actual < 75 and k in plan["stats"]:
+            targets[k] = max(75, math.ceil(plan["stats"][k] + 75 - actual))
+    balance = remaining
+    measured = (after.get("metrics") or {}).get("SpiritUnreserved")
+    if measured is not None and measured < 0 and remaining is not None:
+        from p2f_weapon_sets import SWAPS
+        delta = sum(spirit(b["options"][k]) - spirit(b["options"][""])
+                    for b,k in zip(s["bundles"],plan["ids"]) if k and b["slot"] not in SWAPS)
+        balance = min(remaining, measured - delta)
+    if not retry and not targets and balance == remaining:
+        return None
+    return dict(retry or s, _verified_res=targets, _spirit_balance=balance)
+
+
 def conservative(s, remaining):
     """One extra measured control without costly skill or movement changes."""
     if remaining is None or remaining < 0 or s.get("jewels_only"):

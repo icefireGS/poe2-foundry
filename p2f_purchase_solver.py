@@ -86,11 +86,15 @@ def impossible(s, allow_shortfall):
         return False
     stats = dict(s["base"])
     holes = 0
+    cash = None if s.get("budget") is None else s["budget"] - spent(s)
     for b in s["bundles"]:
         if b["lock"] is not None:
             choices = [b["options"][b["lock"]]]
         else:
-            choices = list(b["options"].values())
+            choices = [o for k,o in b["options"].items() if not k or (
+                not o.get("stale_reserved") and k not in s.get("excluded", ())
+                and k not in s.get("paid", {}) and (cash is None or units(o.get("price_ex",0)) <= cash)
+                and (not s.get("level") or (o.get("req",{}).get("req_level") or 0) <= s["level"]))]
         if not choices:
             return True
         holes += max(o["holes"] + bool(o.get("replaceable")) for o in choices)
@@ -322,7 +326,7 @@ def solve(s, rescue=False, allow_shortfall=False):
             if s.get("jewels_only") or s.get("_progressive"):
                 model += stats[k] >= min(75, s["base"][k])
         else:
-            model += stats[k] >= 75
+            model += stats[k] >= max(75, s.get("_verified_res", {}).get(k, 75))
     targets = needs.add_constraints(s, model, lp, choices, stats, aug_vars)
     chaos_gap = lp.LpVariable("chaos_gap", 0)
     model += chaos_gap >= s["chaos"] - stats["chaos"]
