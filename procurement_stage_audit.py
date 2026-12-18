@@ -34,11 +34,13 @@ def summarize(results):
     return bands
 
 
-def inspect(record, div, *, low_only=False):
+def inspect(record, div, *, low_only=False, budgets=None):
     if "quest_preview" in record or "reservation_preview" in record:
         raise ValueError("hypothetical preview excluded from audit")
     cases = record["cases"]
     expected = {x for x in GRID if x[0] <= 1} if low_only else GRID
+    if budgets:
+        expected = {(d, g) for d in budgets for g in ("balanced", "offense", "defense")}
     if len(cases) != len(expected) or {(c["budget"], c["goal"]) for c in cases} != expected:
         raise ValueError("incomplete or repeated budget/goal cases")
     low_budget = 0

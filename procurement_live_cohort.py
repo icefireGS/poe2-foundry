@@ -146,13 +146,13 @@ def replay(source, folder, key, name, *, low_only=False):
     dump(folder / (name+".json"), result)
 
 
-def verify(report, div, *, low_only=False):
+def verify(report, div, *, low_only=False, budgets=None):
     """Repeat production ranking on saved whole-set PoB results after ranking changes."""
     from procurement_stage_audit import inspect
     can_keep = not pair.failed_requirements(report["bd"])
     for c in report["cases"]:
         c["ranked"] = pair.production_choice(c, can_keep, div)
-    check = inspect(report, div, low_only=low_only)
+    check = inspect(report, div, low_only=low_only, budgets=budgets)
     if check["pending"] or check["ranking_misses"]:
         raise ValueError(f"unresolved ranking or mechanism: {check}")
 

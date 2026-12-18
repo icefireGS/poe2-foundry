@@ -191,6 +191,16 @@ def _strip_cn_markup(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def budget_roll_scale(budget_ex, div_rate):
+    """Interpolate the roll threshold at 50 D, reaching the high tier at 100 D."""
+    amount = budget_ex / div_rate if div_rate > 0 else 0
+    if amount < 1:
+        return .85
+    if amount < 50:
+        return 1.0
+    return 1.09 if amount < 100 else 1.18
+
+
 def parse_budget_to_ex(budget_str: str, div_rate: float, chaos_rate: float = 2.0) -> tuple[float, str]:
     """解析 '3D' / '250E' / '1.5神圣' / '300崇高' / '100C' 为崇高石 (E) 数值。"""
     s = str(budget_str or "").strip()
@@ -1047,6 +1057,9 @@ def _score_live_listing(
     *, owned: bool = False,
 ) -> dict[str, Any] | None:
     """对单条国服实时挂单做完整解析：真实独立穿戴门槛 + BD自适应伤害分(offense) + 生存分(defense) + 综合实战评分。"""
+    # Trade2 may return null if an offer vanishes between search and fetch.
+    if not isinstance(row, dict):
+        return None
     listing = row.get("listing") or {}
     item = row.get("item") or {}
     p = listing.get("price") or {}
@@ -4127,8 +4140,7 @@ def run_optimize_budget_purchase(
                         sid0, _ = sl._match_stat_id_and_val(tpl.replace("#", "20"), smap, 1.0)
                     return sid0
 
-                # 按总预算动态缩放词缀门槛（开荒 <1D 温和 0.85x，中配 1~8D 基准 1.0x，高预算 8D+ 自动拉高到 1.18x 顶配档）
-                b_scale = 1.18 if budget_ex >= div_rate * 8.0 else (0.85 if budget_ex < div_rate else 1.0)
+                b_scale = budget_roll_scale(budget_ex, div_rate)
                 combo_pool: list[dict[str, Any]] = []
                 must_and: list[dict[str, Any]] = []
                 want_cnts: list[int] = []
@@ -4341,7 +4353,7 @@ def run_optimize_budget_purchase(
                             cf2 = json.loads(json.dumps(cf, ensure_ascii=False))
                             v_cf = (cf2.get("value") or {}).get("min")
                             if isinstance(v_cf, (int, float)) and float(v_cf) >= 6.0:
-                                cf2["value"]["min"] = round(float(v_cf) * max(1.15, b_scale), 1)
+                                cf2["value"]["min"] = round(float(v_cf) * b_scale, 1)
                             apex_pool.append(cf2)
                         apex_cnt = min(len(apex_pool), 3 if not must_and else 2)
                         apex_stats.append({"type": "count", "value": {"min": max(1, apex_cnt)}, "filters": apex_pool})

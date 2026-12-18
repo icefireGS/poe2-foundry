@@ -282,7 +282,7 @@ def production_choice(record, can_keep, div):
     )["candidate"]
 
 
-def procurement(xml, base, board, entries, groups, profile, level, report, original=None, *, low_only=False):
+def procurement(xml, base, board, entries, groups, profile, level, report, original=None, *, low_only=False, budgets=None):
     worn = {e["slot"]: e for e in full.targets(xml)[1]}
     before = stats(base)
     s = {
@@ -359,7 +359,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         picked = dict(regular[:6] + focused[:2] + continuity[:6])
         # Verify every new price-band offer, including those outside the cheap shortlist.
         picked.update((k, o) for k, o in offers if o.get("price_band"))
-        for key in coverage_probes(dict(s, budget=units(25 * div)), bundle, offers):
+        for key in coverage_probes(dict(s, budget=units((max(budgets) if budgets else 25) * div)), bundle, offers):
             if key not in picked:
                 extra_probes.add((i, key))
             picked[key] = bundle["options"][key]
@@ -437,7 +437,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     report["travel_moves"] = list(guided.get("attr_pool", {}).get("moves", {}))
     remaining = base["stats"].get("SpiritUnreserved")
     extra = {}
-    for amount in ((0.5, 1) if low_only else (0.5, 1, 5, 10, 25)):
+    for amount in budgets or ((0.5, 1) if low_only else (0.5, 1, 5, 10, 25)):
         for goal in ["balanced", "offense", "defense"]:
             s.update(goal=goal, budget=units(amount * board["rates"]["divine"]))
             for offer, fit in extra_fits:
@@ -652,6 +652,7 @@ def evaluate(
     quest_preview=False,
     low_only=False,
     tiered=False,
+    budgets=None,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -758,7 +759,7 @@ def evaluate(
         report["reservation_preview"] = {"disabled": choice, "baseline": metrics(changed)}
         base = changed
     report["bd_eligible"] = eligible(base)
-    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only)
+    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only, budgets=budgets)
     return report
 
 

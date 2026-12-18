@@ -156,10 +156,10 @@ def backup_cases(result, folder, previous, key, merged, div):
     return {(c["budget"],c["goal"]):c for c in reference["cases"] if c["status"]=="upgrade"}
 
 
-def band(cost, div):
-    if not 0 < cost <= CAPS[-1]*div:
+def band(cost, div, caps=CAPS):
+    if not 0 < cost <= caps[-1]*div:
         raise ValueError("price outside test grid")
-    return next(cap for cap in CAPS if cost <= cap*div)
+    return next(cap for cap in caps if cost <= cap*div)
 
 
 def audit_pool(pool, log, div):
@@ -200,68 +200,74 @@ def summarize(source, previous, root, keys):
         audit_pool(market, log, div)
         verify(result, div)
         backups = backup_cases(result, folder, previous, key, merged, div)
-        trials = result["band_trials"]
-        for c in result["cases"]:
-            cap = c["budget"]
-            raw = c
-            if raw["status"]!="upgrade":
-                c = backups.get((cap,c["goal"]),raw)
-            probes = [v for v in trials if v["cap"]==cap and v["trial"]]
-            q = [v for v in log["queries"] if v["cap"]==cap]
-            selected = c.get("ranked") if c["status"]=="upgrade" else None
-            values = ratio(result["bd"], c)
-            if selected and not values:
-                raise ValueError("unverified spend")
-            spend = c["spent"] if selected else None
-            parts = selected["parts"] if selected else {}
-            if selected and (not parts or sum(parts.values())>spend+.11*len(parts)):
-                raise ValueError("cost mismatch")
-            gains = c.get("gain") or (None,None)
-            valid = [v for v in c.get("candidates",[]) if v["cost"]>0 and v["costs_ok"]
-                     and not (v["risks"] or v["mechanisms"]) and min(v["gain"])>=0
-                     and pair.ev.net(*v["gain"],v["cost"],dict(goal=c["goal"],budget=cap*div))>0]
-            if selected and not any(v["token"]==selected["token"] for v in valid):
-                raise ValueError("chosen outside verified set")
-            same_band = [v for v in valid if band(v["cost"], div)==cap]
-            def utility(v):
-                return pair.ev.net(*v["gain"], v["cost"], dict(goal=c["goal"],budget=cap*div)), -v["cost"]
-            alternative = max(same_band, key=utility, default=None)
-            def unit(i):
-                if not alternative:
-                    return None
-                return result["bd"][("dps","ehp")[i]] * alternative["gain"][i] / (100 * alternative["cost"])
-            rows.append(dict(组=key, 等级=result["levels"][0], 技能=result["bd"]["skill"], 预算D=cap, 方向=c["goal"],
-                本档新增可用挂单=sum(v["legal"] for v in q), 本档主手实测=sum(v["slot"]=="主手武器" for v in probes),
-                本档项链实测=sum(v["slot"]=="项链" for v in probes), 本档单件正输出=sum(v["trial"]["dps"]>0 for v in probes),
-                本档实测有覆盖=len(probes)>0, 本档有合格整套=bool(same_band),
-                档内方案=(alternative or {}).get("token"), 档内报价E=(alternative or {}).get("cost"),
-                档内DPS增幅=alternative["gain"][0] if alternative else None,
-                档内EHP增幅=alternative["gain"][1] if alternative else None,
-                档内DPS每E=unit(0), 档内EHP每E=unit(1),
-                档内DPS百分点每D=alternative["gain"][0]*div/alternative["cost"] if alternative else None,
-                档内EHP百分点每D=alternative["gain"][1]*div/alternative["cost"] if alternative else None,
-                本档有合格输出提升=any(band(v["cost"],div)==cap and v["gain"][0]>0 for v in valid),
-                本档最高合格DPS增幅=max((v["gain"][0] for v in valid if band(v["cost"],div)==cap),default=None),
-                扩池首轮通过=raw["status"]=="upgrade", 低价池复核补回=raw is not c, 通过=c["status"]=="upgrade", 结果=c["status"], 方案编号=c.get("token"),
-                选中部位="、".join(parts), 主手报价E=parts.get("主手武器"), 项链报价E=parts.get("项链"),
-                选中报价E=spend, 折合D=spend/div if spend else None, 成本档D=band(spend,div) if spend else None,
-                预算使用率=100*spend/(cap*div) if spend else None, DPS增幅=gains[0], EHP增幅=gains[1],
-                DPS每E=(values or {}).get("dps_per_e"), EHP每E=(values or {}).get("ehp_per_e"),
-                DPS百分点每D=(values or {}).get("dps_pct_per_e",0)*div if values else None,
-                EHP百分点每D=(values or {}).get("ehp_pct_per_e",0)*div if values else None,
-                采购前DPS=result["bd"]["dps"],采购前EHP=result["bd"]["ehp"],
-                采购后DPS=c.get("after",{}).get("dps"),采购后EHP=c.get("after",{}).get("ehp"),
-                淘汰原因=json.dumps(raw["blocked_by"],ensure_ascii=False)))
+        rows.extend(case_rows(result, log, key, div, backups))
     return rows
 
 
-def aggregate(rows):
+def case_rows(result, log, key, div, backups, caps=CAPS):
+    rows = []
+    trials = result["band_trials"]
+    for c in result["cases"]:
+        cap = c["budget"]
+        raw = c
+        if raw["status"]!="upgrade":
+            c = backups.get((cap,c["goal"]),raw)
+        probes = [v for v in trials if v["cap"]==cap and v["trial"]]
+        q = [v for v in log["queries"] if v["cap"]==cap]
+        selected = c.get("ranked") if c["status"]=="upgrade" else None
+        values = ratio(result["bd"], c)
+        if selected and not values:
+            raise ValueError("unverified spend")
+        spend = c["spent"] if selected else None
+        parts = selected["parts"] if selected else {}
+        if selected and (not parts or sum(parts.values())>spend+.11*len(parts)):
+            raise ValueError("cost mismatch")
+        gains = c.get("gain") or (None,None)
+        valid = [v for v in c.get("candidates",[]) if v["cost"]>0 and v["costs_ok"]
+                 and not (v["risks"] or v["mechanisms"]) and min(v["gain"])>=0
+                 and pair.ev.net(*v["gain"],v["cost"],dict(goal=c["goal"],budget=cap*div))>0]
+        if selected and not any(v["token"]==selected["token"] for v in valid):
+            raise ValueError("chosen outside verified set")
+        same_band = [v for v in valid if band(v["cost"], div, caps)==cap]
+        def utility(v):
+            return pair.ev.net(*v["gain"], v["cost"], dict(goal=c["goal"],budget=cap*div)), -v["cost"]
+        alternative = max(same_band, key=utility, default=None)
+        def unit(i):
+            if not alternative:
+                return None
+            return result["bd"][("dps","ehp")[i]] * alternative["gain"][i] / (100 * alternative["cost"])
+        rows.append(dict(组=key, 等级=result["levels"][0], 技能=result["bd"]["skill"], 预算D=cap, 方向=c["goal"],
+            本档新增可用挂单=sum(v["legal"] for v in q), 本档主手实测=sum(v["slot"]=="主手武器" for v in probes),
+            本档项链实测=sum(v["slot"]=="项链" for v in probes), 本档单件正输出=sum(v["trial"]["dps"]>0 for v in probes),
+            本档实测有覆盖=len(probes)>0, 本档有合格整套=bool(same_band),
+            档内方案=(alternative or {}).get("token"), 档内报价E=(alternative or {}).get("cost"),
+            档内DPS增幅=alternative["gain"][0] if alternative else None,
+            档内EHP增幅=alternative["gain"][1] if alternative else None,
+            档内DPS每E=unit(0), 档内EHP每E=unit(1),
+            档内DPS百分点每D=alternative["gain"][0]*div/alternative["cost"] if alternative else None,
+            档内EHP百分点每D=alternative["gain"][1]*div/alternative["cost"] if alternative else None,
+            本档有合格输出提升=any(band(v["cost"],div,caps)==cap and v["gain"][0]>0 for v in valid),
+            本档最高合格DPS增幅=max((v["gain"][0] for v in valid if band(v["cost"],div,caps)==cap),default=None),
+            扩池首轮通过=raw["status"]=="upgrade", 低价池复核补回=raw is not c, 通过=c["status"]=="upgrade", 结果=c["status"], 方案编号=c.get("token"),
+            选中部位="、".join(parts), 主手报价E=parts.get("主手武器"), 项链报价E=parts.get("项链"),
+            选中报价E=spend, 折合D=spend/div if spend else None, 成本档D=band(spend,div,caps) if spend else None,
+            预算使用率=100*spend/(cap*div) if spend else None, DPS增幅=gains[0], EHP增幅=gains[1],
+            DPS每E=(values or {}).get("dps_per_e"), EHP每E=(values or {}).get("ehp_per_e"),
+            DPS百分点每D=(values or {}).get("dps_pct_per_e",0)*div if values else None,
+            EHP百分点每D=(values or {}).get("ehp_pct_per_e",0)*div if values else None,
+            采购前DPS=result["bd"]["dps"],采购前EHP=result["bd"]["ehp"],
+            采购后DPS=c.get("after",{}).get("dps"),采购后EHP=c.get("after",{}).get("ehp"),
+            淘汰原因=json.dumps(raw["blocked_by"],ensure_ascii=False)))
+    return rows
+
+
+def aggregate(rows, caps=CAPS):
     """Keep budget caps and actual spend disjoint. Weight each buyer once per goal and band."""
     from statistics import median
     def mid(data, field):
         return median(v[field] for v in data) if data else None
     totals = []
-    for cap in CAPS:
+    for cap in caps:
         for goal in ("balanced", "offense", "defense"):
             cases = [r for r in rows if r["预算D"]==cap and r["方向"]==goal]
             if not cases or len({r["组"] for r in cases}) != len(cases):
