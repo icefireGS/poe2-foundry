@@ -11,10 +11,10 @@ from procurement_pair_benchmark import full, metrics
 from procurement_stage_audit import inspect
 
 
-def check_pair(record, profiles, seen):
+def check_pair(record, profiles, seen, *, buyer_levels=(65, 75)):
     low, high = record["low"], record["high"]
     levels = record["levels"]
-    if not (65 <= levels[0] <= 75 and 90 <= levels[1] <= 100):
+    if not (buyer_levels[0] <= levels[0] <= buyer_levels[1] and 90 <= levels[1] <= 100):
         raise ValueError("outside entry/reference cohort")
     if not low["skill"] or low["skill"] != high["skill"] or not all(
         0 < low[k] < high[k] for k in ("dps", "ehp")

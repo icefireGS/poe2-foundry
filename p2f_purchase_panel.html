@@ -329,6 +329,10 @@
           +(s.pob.oneRage!=null?'<br>1 点怒火 DPS　'+val(s.pob.oneRage):'')
           +(s.pob.imported!=null?'<br>导入条件 DPS　'+val(s.pob.imported)+'（仅参考）':'')
           +(s.pob.margins||[]).map(m=>'<br>'+esc(m.slot)+' 对比保留原件　DPS '+pct(m.dps)+' · EHP '+pct(m.ehp)+' · 差价 '+money(m.cost)).join(''):'';
+        const mb=s.manaBalance;
+        if(mb) html+=details('主技能魔力续航','每秒消耗 '+mb.per_second.toFixed(1)+' · 自然净回复 '+mb.regen.toFixed(1)
+           +' · 每秒结余 '+mb.net.toFixed(1)+'<br>'+(mb.sustainable?'自然回复可覆盖主技能。':'自然回复或单次可用魔力不足，需核实其他回复来源。')
+           +'<br><small>按 PoB 主技能频率估算，未计入其他技能消耗、偷取和药剂。</small>');
         const costGain=s.efficiency?'<br>每 1 E 变化　DPS '+Number(s.efficiency.dps_per_e).toFixed(2)
           +'（'+pct(s.efficiency.dps_pct_per_e)+'） · EHP '+Number(s.efficiency.ehp_per_e).toFixed(2)
           +'（'+pct(s.efficiency.ehp_pct_per_e)+'）<br><small>按整单总支出折算，含已付与待购报价。</small>':'';

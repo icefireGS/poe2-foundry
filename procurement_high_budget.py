@@ -142,7 +142,8 @@ def unique_checks(source, root, keys):
             for i,e in enumerate(targets):
                 row = rows.get(str(i),{})
                 st = row.get("stats",{})
-                items = sorted(quotes[e["name"]],key=lambda o:o["price_ex"])
+                items = sorted((o for o in quotes[e["name"]] if o.get("live_item_name")==e["name"]
+                                and o.get("live_base_type")==e["base_type"]),key=lambda o:o["price_ex"])
                 fits = [o for o in items if compatible(o,st,level)]
                 cheapest = items[0]["price_ex"]/div if items else None
                 price = fits[0]["price_ex"]/div if fits else None

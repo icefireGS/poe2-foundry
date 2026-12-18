@@ -42,6 +42,7 @@ STAT_KEYS = [
     "Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt",
     "TotalDPS", "CombinedDPS", "FullDPS", "TotalDotDPS", "IgniteDPS", "BleedDPS", "PoisonDPS",
     "AverageDamage", "Speed", "CritChance", "CritMultiplier", "HitChance",
+    "ManaPerSecondCost", "ManaUnreserved", "NetManaRegen", "ManaPercentCost", "TotalBuildDegen",
     "ManaCost", "LifeCost", "ManaRegenRecovery", "LifeRegenRecovery", "Accuracy",
     "Life", "EnergyShield", "Mana", "Spirit", "SpiritUnreserved", "CharmLimit", "EmptyCharms",
     "Armour", "Evasion", "PhysicalDamageReduction", "EffectiveBlockChance",

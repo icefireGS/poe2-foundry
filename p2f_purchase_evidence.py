@@ -112,15 +112,49 @@ def gain(ref, row):
     return tuple(100 * (row[k] / ref[k] - 1) for k in fields)
 
 
+MANA_FIELDS = ("ManaCost", "ManaPerSecondCost", "ManaUnreserved", "ManaRegenRecovery",
+               "NetManaRegen", "ManaPercentCost", "TotalBuildDegen")
+
+
+def mana_balance(st):
+    """PoB accounts for cooldowns/repeats. No assumed flask, leech or kill income."""
+    import math
+    cost, demand, pool = (st.get(k) for k in MANA_FIELDS[:3])
+    recovery = st.get("NetManaRegen")
+    if recovery is None and not st.get("TotalBuildDegen"):
+        recovery = st.get("ManaRegenRecovery")
+    if (not all(type(v) in (int,float) and math.isfinite(v) for v in (cost,demand,pool,recovery))
+            or min(cost,demand,pool)<0 or (cost>0 and not demand) or st.get("ManaPercentCost")):
+        return None
+    return dict(per_second=demand, regen=recovery, net=recovery-demand, pool=pool,
+                sustainable=pool>=cost and recovery>=demand)
+
+
+def mana_issue(a,b):
+    old, new = mana_balance(a), mana_balance(b)
+    x,y = a.get("ManaCost"),b.get("ManaCost")
+    if y is not None and b.get("ManaUnreserved") is not None and y>b["ManaUnreserved"]:
+        return "可用魔力不足以支付单次消耗"
+    if new and new["sustainable"]:
+        return None
+    if x is not None and y is not None and y>x+1e-6:
+        return f"单次魔力消耗 {x:g} → {y:g}"
+    if old and new and new["net"]<min(0,old["net"])-1e-6:
+        return f"每秒魔力缺口 {max(0,-old['net']):.2f} → {-new['net']:.2f}"
+    return None
+
+
 def tradeoffs(before, after, *, confirm=False):
     """Only compare fields present on both native PoB rows."""
     a, b = (r.get("metrics") or r.get("stats") or {} for r in (before, after))
     issues = []
     for key, name, sign in (("EffectiveMovementSpeedMod", "移速", -1),
-                            ("LifeCost", "单次生命消耗", 1), ("ManaCost", "单次魔力消耗", 1)):
+                            ("LifeCost", "单次生命消耗", 1)):
         x, y = a.get(key), b.get(key)
         if x is not None and y is not None and sign * (y - x) > 1e-6:
             issues.append(f"{name} {x:g} → {y:g}")
+    if issue := mana_issue(a,b):
+        issues.append(issue)
     old_chaos, new_chaos = a.get("ChaosResist"), b.get("ChaosResist")
     if old_chaos is not None and new_chaos is not None and new_chaos < old_chaos:
         issues.append(f"混沌抗性 {old_chaos:g}% → {new_chaos:g}%")

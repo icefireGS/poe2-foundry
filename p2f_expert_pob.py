@@ -314,7 +314,7 @@ def brief(stats):
         "TotalEHP",
         "AverageDamage",
         "Speed",
-        "ManaCost",
+        "ManaCost", "ManaPerSecondCost", "ManaUnreserved", "NetManaRegen", "ManaRegenRecovery",
         "LifeCost",
         "Spirit",
         "SpiritUnreserved",

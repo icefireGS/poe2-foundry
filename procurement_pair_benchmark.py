@@ -124,12 +124,9 @@ def links(low, high, strict):
 
 
 def costs_ok(base, row):
-    return all(
-        base["stats"].get(k) is not None
-        and row["stats"].get(k) is not None
-        and row["stats"][k] <= base["stats"][k]
-        for k in ("LifeCost", "ManaCost")
-    )
+    a,b = base["stats"],row["stats"]
+    return (all(v.get(k) is not None for v in (a,b) for k in ("LifeCost","ManaCost"))
+            and b["LifeCost"] <= a["LifeCost"] and not ev.mana_issue(a,b))
 
 
 def safe_gain(base, row, strict=True):
@@ -498,7 +495,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         record = {
             "budget": amount,
             "goal": goal,
-            "baseline": {k: base["stats"].get(k) for k in ("EffectiveMovementSpeedMod", "ManaCost", "LifeCost", "ChaosResist")},
+            "baseline": {k: base["stats"].get(k) for k in ("EffectiveMovementSpeedMod", *ev.MANA_FIELDS, "LifeCost", "ChaosResist")},
             "solved": len(plans),
             "valid": 0,
             "spent": 0,
@@ -653,6 +650,7 @@ def evaluate(
     low_only=False,
     tiered=False,
     budgets=None,
+    protected_slots=(),
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -663,6 +661,7 @@ def evaluate(
         if not archive:
             raise ValueError("Missing tiered market snapshot")
         scope.add("主手武器")
+    scope.difference_update(protected_slots)
     boardfile = folder / "board.json"
     if live and not boardfile.exists():
         state = full.panel.read()

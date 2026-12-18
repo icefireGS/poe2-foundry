@@ -141,6 +141,14 @@ def add_option(s, b, o, idx, keep=False):
         return
     if key in b["options"] and not keep:
         return
+    # A shared unique name alone cannot identify the intended base or weapon class.
+    wanted = b["entry"]
+    if (not keep and not o.get("is_transitional") and not b.get("lock")
+            and str(wanted.get("rarity", "")).lower() in ("unique", "暗金")
+            and o.get("live_item_name") and o["live_item_name"] == str(wanted.get("name")).split(" (")[0]
+            and wanted.get("base_type") and o.get("live_base_type")
+            and o["live_base_type"] != wanted["base_type"]):
+        return
     slot = b["slot"]
     name = o.get("live_display_name") or o.get("name") or slot
     entry = dict(b["entry"], name=name, mods=o.get("mods", []))
@@ -566,7 +574,7 @@ def simulate(s, plan, alternatives=()):
                 "metrics": {
                     k: result["batch"][key].get("stats", {}).get(k)
                     for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield",
-                               "EffectiveMovementSpeedMod", "LifeCost", "ManaCost", "ChaosResist", "HitChance")
+                               "EffectiveMovementSpeedMod", "LifeCost", *evidence.MANA_FIELDS, "ChaosResist", "HitChance")
                 },
                 "resTotal": resistance.totals(result["batch"][key].get("stats", {})),
                 "res": [
@@ -2174,6 +2182,7 @@ def view(s):
                       notice=f"旧方案涂油「{p['anoint']['name']}」与目标天赋树重复，请重算剩余装备。已购记录保留。")
         return result
     pob = p.get("pob") or {}
+    result["manaBalance"] = evidence.mana_balance((pob.get("after") or {}).get("metrics") or {})
     if not (s.get("blocked") or p.get("unverified") or p.get("changes") or p.get("extra")):
         result["efficiency"] = evidence.efficiency(
             pob.get("before") or {}, pob.get("after") or {}, p.get("total", 0) / 10

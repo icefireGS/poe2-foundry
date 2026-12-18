@@ -349,7 +349,9 @@ def locked_xml(s):
         slot = ws.HANDS[1][ws.HANDS[n].index(original_slot)] if n else original_slot
         if slot not in panel.SLOTS and "珠宝" not in slot:
             continue
-        lines = panel.translated(o)
+        from p2f_native_unique import native
+        unique = native(o, slot)
+        lines = unique[2] if unique else panel.translated(o)
         finish = next((op for op in s["current"].get("finishes", [])
                        if op["slot"] == original_slot and op["item"] == o["name"]
                        and s["current"]["ids"][op["index"]] == op["key"]), {})
@@ -367,6 +369,8 @@ def locked_xml(s):
             # against the PoB base, rather than adding full armour on top of it.
             base = o.get("live_base_type") or panel.target(slot, o)["base_type"]
             english = base_map.get(base) or (base if re.fullmatch("[A-Za-z '()-]+", base) else "")
+            if unique:
+                english = unique[1]
             if not english:
                 if n:
                     raise ValueError(f"无法映射{original_slot}的底材 {base}，未使用目标武器代替。")
@@ -418,8 +422,8 @@ def locked_xml(s):
             item.text = "\n".join(
                 [
                     "",
-                    "Rarity: RARE",
-                    "P2F Locked",
+                    "Rarity: UNIQUE" if unique else "Rarity: RARE",
+                    unique[0] if unique else "P2F Locked",
                     english,
                     "Quality: " + str(quality),
                     "Implicits: 0",
