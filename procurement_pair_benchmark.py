@@ -34,6 +34,7 @@ def metrics(row):
         "set": st.get("P2FWeaponSet"),
         "dps": row.get("dps_after"),
         "ehp": row.get("ehp_after"),
+        "movement": st.get("EffectiveMovementSpeedMod"),
         "mana": st.get("ManaCost"),
         "life_cost": st.get("LifeCost"),
         "spirit": st.get("SpiritUnreserved"),
@@ -240,7 +241,8 @@ def production_choice(record, can_keep, div):
         pool.append({"gain": [0, 0], "cost": 0, "slots": [], "costs_ok": True})
     for candidate in pool:
         d, e = candidate["gain"]
-        after = dict(before, dps_after=100 + d, ehp_after=100 + e)
+        after = dict(before, dps_after=100 + d, ehp_after=100 + e, metrics=candidate.get("metrics", {}))
+        before["metrics"] = record.get("baseline", {})
         plans.append(
             {
                 "total": units(candidate["cost"]),
@@ -390,6 +392,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
                 if not plan:
                     break
                 plans.append(plan)
+            full.panel.single_upgrades(s, plans)
+            for plan in plans:
                 ids = [k for k in plan["ids"] if k]
                 if len(ids) != len(set(ids)) or plan["total"] > s["budget"]:
                     raise ValueError("Duplicate item or budget overflow")
@@ -404,6 +408,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
         record = {
             "budget": amount,
             "goal": goal,
+            "baseline": {k: base["stats"].get(k) for k in ("EffectiveMovementSpeedMod", "ManaCost", "LifeCost")},
             "solved": len(plans),
             "valid": 0,
             "spent": 0,
@@ -435,6 +440,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
                     "gain": gain,
                     "cost": p["total"] / 10,
                     "costs_ok": costs_ok(base, row),
+                    "metrics": {k: row["stats"].get(k) for k in record["baseline"]},
+                    "risks": ev.tradeoffs(base, row),
                     "slots": [
                         b["slot"]
                         for b, k in zip(s["bundles"], p["ids"], strict=True)
@@ -446,7 +453,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
                 record["repairs"] += 1
             if max(gain) <= 0 and p["total"]:
                 record["dominated"] += 1
-            if not costs_ok(base, row):
+            if not costs_ok(base, row) or ev.tradeoffs(base, row):
                 continue
             # Test acceptance criterion: no loss on either axis, net of spending.
             value = ev.net(

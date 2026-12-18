@@ -342,6 +342,38 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(s["proposal"]["ids"], ["bare", "spirit"])
         self.assertLessEqual(self.fetch.call_count, 10)
 
+    def test_single_probe_competes_and_protects_movement(self):
+        s = self.start(bundle("鞋子", gear("first", 40), gear("single", 10)),
+                       bundle("手套", gear("gloves", 20)))
+        s["tree_context"] = {"seed": {"node_ids": []}}
+        s["xml"] = "<PathOfBuilding/>"
+        s["bundles"][0]["options"]["single"]["fit"] = dict(baseline=0, trial=dict(dps=0, ehp=5))
+        first = solve(dict(s, bundles=[dict(b, lock=k) for b,k in zip(s["bundles"], ["first", "gloves"])]))
+        base = dict(main_skill="Shield Wall", dps_after=100, ehp_after=100,
+                    metrics={"EffectiveMovementSpeedMod": 1.56})
+        def simulate(state, plan, alternatives):
+            rows = {"before": base, "after": dict(base, ehp_after=80)}
+            for i, alt in enumerate(alternatives):
+                row = dict(base, ehp_after=90) if any(alt["ids"]) else base
+                if alt["ids"] == ["single", ""]:
+                    row = dict(base, ehp_after=105, metrics={"EffectiveMovementSpeedMod": speed})
+                rows[f"alt{i}"] = row
+            return rows
+        with patch.object(panel, "simulate", side_effect=simulate):
+            speed = 1.56
+            best = panel.verified_plan(s, first)
+            self.assertEqual(best["ids"], ["single", ""])
+            self.assertEqual(best["total"], 100)
+            speed = 1.28
+            self.assertEqual(panel.verified_plan(s, first)["ids"], ["", ""])
+            self.assertIn("移速", s["notice"])
+
+    def test_measured_tradeoffs(self):
+        before = dict(stats=dict(ManaCost=30, LifeCost=0))
+        after = dict(stats=dict(ManaCost=0, LifeCost=20, SpiritUnreserved=-10))
+        self.assertEqual(panel.evidence.tradeoffs(before, after), ["单次生命消耗 0 → 20", "剩余精魂 -10"])
+        self.assertFalse(panel.evidence.tradeoffs(before, {}))
+
     def test_pob_rejects_cheapest_combination_and_tests_next(self):
         self.char["panelStats"] = {"生命": "1000"}
         panel.action(dict(action="scope", slots=[], goal="cost", floors={"life": 1100}))

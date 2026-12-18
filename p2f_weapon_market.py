@@ -162,6 +162,7 @@ def pob_choice(plans, goal, budget=None):
     skill = before.get("main_skill")
     if not skill or not before.get("dps_after") or not before.get("ehp_after"):
         return plans[0]
+    from p2f_purchase_evidence import tradeoffs
     ranked = []
     for p in plans:
         after = p["pob"].get("after") or {}
@@ -178,8 +179,8 @@ def pob_choice(plans, goal, budget=None):
             value = {"offense": d, "defense": e, "balanced": d * e}[goal]
         # A requested item counts as a small preference, never bypassing the protection checks.
         value *= 1 + 0.02 * p.get("preference_hits", 0)
-        ranked.append((value, p.get("utility_score", 0), -p["total"], p))
-    return max(ranked, key=lambda v: v[:3])[3] if ranked else plans[0]
+        ranked.append((not tradeoffs(before, after), value, p.get("utility_score", 0), -p["total"], p))
+    return max(ranked, key=lambda v: v[:-1])[-1] if ranked else plans[0]
 
 
 def score(o, spec, goal):

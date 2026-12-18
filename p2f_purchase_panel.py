@@ -563,7 +563,8 @@ def simulate(s, plan, alternatives=()):
                                for k in ("Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt", "P2FWeaponSet")},
                 "metrics": {
                     k: result["batch"][key].get("stats", {}).get(k)
-                    for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield")
+                    for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield",
+                               "EffectiveMovementSpeedMod", "LifeCost", "ManaCost")
                 },
                 "resTotal": resistance.totals(result["batch"][key].get("stats", {})),
                 "res": [
@@ -1093,6 +1094,43 @@ def prefer_worn(s, candidate, plans):
     return candidate
 
 
+def single_upgrades(s, plans):
+    """Re-solve promising measured swaps against worn gear and paid locks."""
+    if s.get("goal") not in ("balanced", "offense", "defense"):
+        return
+    limit = depth.budget(s.get("profile")).probes
+    candidates = []
+    fixed = [dict(b, lock=b["lock"] or "") for b in s["bundles"]]
+    for i, b in enumerate(s["bundles"]):
+        if b["lock"] is not None or b["slot"] in ws.SWAPS:
+            continue
+        for key, o in b["options"].items():
+            trial = (o.get("fit") or {}).get("trial")
+            if not key or not trial or key in s["excluded"] or key in s["paid"]:
+                continue
+            d, e = trial["dps"], trial["ehp"]
+            cost = units(o.get("price_ex", 0))
+            if min(d, e) < 0 or max(d, e) <= 0 or (s["budget"] is not None and cost + spent(s) > s["budget"]):
+                continue
+            candidates.append((-evidence.net(d, e, cost, s), cost, i, key))
+    seen = {tuple(p["ids"]) for p in plans}
+    count = 0
+    for _, _, i, key in sorted(candidates)[:limit * 3]:
+        bundles = fixed.copy()
+        bundles[i] = dict(bundles[i], lock=key)
+        ids = tuple(b["lock"] for b in bundles)
+        if ids in seen:
+            continue
+        alt = solve(dict(s, bundles=bundles))
+        if not alt or alt["deferred"] or alt["removed_rune_lines"] or alt["res_gaps"]:
+            continue
+        plans.append(alt)
+        seen.add(ids)
+        count += 1
+        if count >= limit:
+            break
+
+
 def verified_plan(s, p):
     # Enumerate only a small local shortlist. Never unlock a purchase on a failed PoB check.
     plans = [p]
@@ -1129,6 +1167,7 @@ def verified_plan(s, p):
                 if s["budget"] is None or keep["total"] <= s["budget"]:
                     if not any(v["ids"]==keep["ids"] and v["total"]==keep["total"] for v in plans):
                         plans.append(keep)
+        single_upgrades(s, plans)
         # A low-cost feasible set can survive PoB verification when offensive picks fail.
         if (s.get("goal") != "cost" and len(plans) < depth.budget(s.get("profile")).final_plans
                 and any(b["required"] and b["lock"] is None for b in s["bundles"])):
@@ -1192,6 +1231,9 @@ def verified_plan(s, p):
             break
     if not verified:
         s["notice"] += "PoB 复核未通过，已暂停采购。" + "、".join(errors)
+        spirit = (batch.get("before", {}).get("metrics") or {}).get("SpiritUnreserved")
+        if spirit is not None and spirit < 0:
+            s["notice"] += f"。现穿已缺 {-spirit:g} 精魂，请先核对常驻技能和武器组的保留配置。"
         return None
     if len(verified) < len(plans):
         s["notice"] += f"PoB 已排除 {len(plans) - len(verified)} 套未达标组合。"
@@ -1209,6 +1251,18 @@ def verified_plan(s, p):
             if s["goal"] != "value":
                 plan = weapons.pob_choice(verified, s["goal"], budget=s.get("budget"))
     plan = prefer_worn(s,plan,verified)
+    if all(not k or k == b["lock"] for b, k in zip(s["bundles"], plan["ids"])):
+        for alt in verified:
+            if alt is plan or alt["total"] <= plan["total"]:
+                continue
+            before = plan.get("pob", {}).get("after", {})
+            after = alt.get("pob", {}).get("after", {})
+            change = evidence.gain(before, after)
+            risks = evidence.tradeoffs(before, after)
+            if change and min(change) >= 0 and max(change) > 0 and risks:
+                s["notice"] += (f"已保留现穿。换装可提高 DPS {change[0]:.1f}%、EHP {change[1]:.1f}%，"
+                                + "但" + "，".join(risks) + "。")
+                break
     if p.get("oil_note") and not plan.get("oil_note"):
         plan["oil_note"] = p["oil_note"]
     if plan.get("pob") and seed:
@@ -1364,6 +1418,11 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
             ):
                 p = alt
                 p["goal_notice"] = "优先方案会降低受保护指标，已改用通过 PoB 对比的均衡方案。"
+    if (s.get("tree_context") or {}).get("seed") and p.get("pob"):
+        risks = evidence.tradeoffs(p["pob"].get("before", {}), p["pob"].get("after", {}))
+        if risks:
+            p["unverified"] = True
+            s["notice"] += "PoB 复核需确认取舍：" + "，".join(risks) + "。"
     uncertain = [b["slot"] for b, key in zip(s["bundles"], p["ids"])
                  if key and b["lock"] is None and b["options"][key].get("random_verified") is False]
     if uncertain:

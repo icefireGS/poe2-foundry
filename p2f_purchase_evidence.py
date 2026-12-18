@@ -112,6 +112,23 @@ def gain(ref, row):
     return tuple(100 * (row[k] / ref[k] - 1) for k in fields)
 
 
+def tradeoffs(before, after):
+    """Only compare fields present on both native PoB rows."""
+    a, b = (r.get("metrics") or r.get("stats") or {} for r in (before, after))
+    issues = []
+    for key, name, sign in (("EffectiveMovementSpeedMod", "移速", -1),
+                            ("LifeCost", "单次生命消耗", 1), ("ManaCost", "单次魔力消耗", 1)):
+        x, y = a.get(key), b.get(key)
+        if x is not None and y is not None and sign * (y - x) > 1e-6:
+            issues.append(f"{name} {x:g} → {y:g}")
+    if b.get("SpiritUnreserved") is not None and b["SpiritUnreserved"] < 0:
+        issues.append(f"剩余精魂 {b['SpiritUnreserved']:g}")
+    delta = gain(before, after)
+    if delta and max(delta) < 0:
+        issues.append(f"DPS {delta[0]:+.1f}%、EHP {delta[1]:+.1f}%")
+    return issues
+
+
 def net(d, e, cost, state):
     # A full budget should buy at least 5 percentage points of weighted improvement.
     weight = {"offense": 0.8, "defense": 0.2}.get(state.get("goal"), 0.5)
