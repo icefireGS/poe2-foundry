@@ -20,6 +20,7 @@ import p2f_swap_roles as roles
 import p2f_global_needs as needs
 
 import concurrent.futures
+from contextvars import ContextVar
 import json
 import math
 import re
@@ -1407,6 +1408,10 @@ def _proactive_rate_limit_sleep(headers: Any) -> None:
         pass
 
 
+# Long background benchmarks may wait through a full exchange quota window.
+_trade_wait_limit = ContextVar("trade_wait_limit", default=45.0)
+
+
 def _trade2_http_json(
     op: Any,
     url: str,
@@ -1430,10 +1435,11 @@ def _trade2_http_json(
             if he.code == 429 and attempt < max_retries:
                 ra = he.headers.get("Retry-After") if he.headers else None
                 try:
-                    # 严格遵守服务器返回的 Retry-After（上限放宽至 45s，绝不提前截断导致二次撞 429！）
-                    wait_s = min(45.0, max(2.5, float(ra) + 0.8)) if ra else (4.0 * (attempt + 1))
-                except Exception:
-                    wait_s = 4.0 * (attempt + 1)
+                    wait_s = max(2.5, float(ra) + 0.8) if ra else (4.0 * (attempt + 1))
+                except (TypeError, ValueError):
+                    return None
+                if wait_s > _trade_wait_limit.get():
+                    return None
                 time.sleep(wait_s)
                 continue
             return None

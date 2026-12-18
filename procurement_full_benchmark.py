@@ -45,6 +45,7 @@ def category(e):
             return "weapon." + panel.weapons.CATEGORIES[cat]
         return {
             "法杖": "weapon.wand",
+            "长杖": "weapon.staff",
             "权杖": "weapon.sceptre",
             "法器": "armour.focus",
             "塔盾": "armour.shield",

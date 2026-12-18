@@ -357,6 +357,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         regular, focused = full.pe.planner.probe_order((k, o) for k, o in offers if not o.get("continuity_probe"))
         report.setdefault("focused", {})[slot] = len(focused)
         picked = dict(regular[:6] + focused[:2] + continuity[:6])
+        # Verify every new price-band offer, including those outside the cheap shortlist.
+        picked.update((k, o) for k, o in offers if o.get("price_band"))
         for key in coverage_probes(dict(s, budget=units(25 * div)), bundle, offers):
             if key not in picked:
                 extra_probes.add((i, key))
@@ -417,6 +419,11 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 "trial": {"dps": gain[0], "ehp": gain[1]},
             }
     report.update(probes=len(probes), positive_probes=len(singles))
+    report["band_trials"] = [
+        dict(slot=s["bundles"][probe_slots[key][0]]["slot"], cap=o["price_band"], price=o["price_ex"],
+             trial=(o.get("fit") or {}).get("trial"))
+        for key,o in refs.items() if o.get("price_band")
+    ]
     extra_fits = [
         (refs[k], refs[k]["fit"])
         for k, pair in probe_slots.items()
@@ -457,6 +464,17 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 measured = staged.economical(guided, remaining, measured=True)
                 if measured:
                     controls.append(measured)
+            if goal == "offense":
+                for index, b in enumerate(guided["bundles"]):
+                    in_band = {k:o for k,o in b["options"].items() if o.get("price_band") == amount
+                               and (o.get("fit") or {}).get("trial", {}).get("dps", 0) > 0}
+                    if not in_band:
+                        continue
+                    restricted = list(guided["bundles"])
+                    restricted[index] = dict(b, required=True, options={"": b["options"][""], **in_band})
+                    alternative = staged.economical(dict(guided, bundles=restricted), remaining)
+                    if alternative:
+                        controls.append(alternative)
             for plan in controls:
                 if not any(all(plan.get(k) == q.get(k) for k in ("ids", "runes", "transfers")) for q in plans):
                     plans.append(plan)
@@ -531,6 +549,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                     "mechanisms": search.mechanism_review(s, p),
                     "gain": gain,
                     "cost": p["total"] / 10,
+                    "parts": {b["slot"]: b["options"][k]["price_ex"] for b,k in zip(s["bundles"],p["ids"]) if k},
                     "costs_ok": costs_ok(base, row),
                     "metrics": {k: row["stats"].get(k) for k in record["baseline"]},
                     "risks": ev.tradeoffs(base, row),
@@ -632,12 +651,17 @@ def evaluate(
     preview=False,
     quest_preview=False,
     low_only=False,
+    tiered=False,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
     scope = {
         e["slot"] for e in worn if e["slot"] in full.panel.SLOTS and e["slot"] not in ("主手武器", "副手")
     }
+    if tiered:
+        if not archive:
+            raise ValueError("Missing tiered market snapshot")
+        scope.add("主手武器")
     boardfile = folder / "board.json"
     if live and not boardfile.exists():
         state = full.panel.read()
