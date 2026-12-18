@@ -1,0 +1,549 @@
+"""Cross-player PoB tests. Read-only with respect to live orders; use a dedicated snapshot folder."""
+
+import argparse
+import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import p2f_expert_pob as expert
+import p2f_pob_calc as pc
+import procurement_full_benchmark as full
+from p2f_purchase_solver import ATTR, RES, solve, units
+
+ev = full.evidence
+
+
+def source(path):
+    text = path.with_suffix(".source").read_text("utf8").strip()
+    if text.startswith("{"):
+        text = json.loads(text)["url"]
+    url = urlsplit(text if "://" in text else "https://" + text)
+    if url.hostname != "poe.ninja" or "/character/" not in url.path:
+        raise ValueError("Expected a poe.ninja character source")
+    account = unquote(url.path.split("/character/")[1].split("/")[0]).casefold()
+    if not account:
+        raise ValueError("Missing account")
+    return account
+
+
+def metrics(row):
+    st = row["stats"]
+    return {
+        "skill": row.get("main_skill"),
+        "set": st.get("P2FWeaponSet"),
+        "dps": row.get("dps_after"),
+        "ehp": row.get("ehp_after"),
+        "mana": st.get("ManaCost"),
+        "life_cost": st.get("LifeCost"),
+        "spirit": st.get("SpiritUnreserved"),
+        "gaps": full.gaps(row),
+    }
+
+
+def eligible(row):
+    stats = metrics(row)
+    return (
+        all(n == 0 for n in stats["gaps"].values())
+        and stats["spirit"] is not None
+        and stats["spirit"] >= 0
+    )
+
+
+def batch(xml, scenarios):
+    if not scenarios:
+        return {}
+    data = ev.batch(
+        xml, [{"id": k, "xml": v} for k, v in scenarios.items()], timeout_sec=90
+    )
+    rows = data.get("batch", {})
+    if not data.get("ok") or not scenarios.keys() <= rows.keys():
+        raise RuntimeError("incomplete PoB batch")
+    return rows
+
+
+def supports(root):
+    group = int(root.find("Build").get("mainSocketGroup"))
+    return group, [
+        g
+        for g in expert.selected(root, group).findall("Gem")
+        if g.get("enabled") != "false" and g.get("skillId", "").startswith("Support")
+    ]
+
+
+def links(low, high, strict):
+    group, current = supports(low)
+    _, target = supports(high)
+    linked = {g.get("skillId") for g in current}
+    other = {
+        g.get("skillId")
+        for g in low.iter("Gem")
+        if g not in current and g.get("enabled") != "false"
+    }
+    index = pc.get_pob2_gem_and_skill_index()["gems"]
+    pool = []
+    for gem in target:
+        name = gem.get("nameSpec", "")
+        sid = gem.get("skillId")
+        if (
+            sid not in linked | other
+            and index.get(name.casefold(), {}).get("skillId") == sid
+        ):
+            pool.append(name)
+    if not pool or not current:
+        return {}
+    shared = {g.get("skillId") for g in target} & linked
+    keep = (
+        [g.get("nameSpec") for g in current if g.get("skillId") in shared]
+        if strict
+        else []
+    )
+    plan = expert.sets.generate(
+        low,
+        group,
+        expert.selected,
+        {"support_pool": pool, "max_changes": 2, "keep": keep},
+    )
+    return {
+        k: (ids, ET.tostring(root, encoding="unicode"))
+        for k, (ids, root) in plan["cases"].items()
+        if k != "control"
+    }
+
+
+def costs_ok(base, row):
+    return all(
+        base["stats"].get(k) is not None
+        and row["stats"].get(k) is not None
+        and row["stats"][k] <= base["stats"][k]
+        for k in ("LifeCost", "ManaCost")
+    )
+
+
+def safe_gain(base, row, strict=True):
+    change = ev.gain(base, row)
+    if not change or min(change) < -0.001 or not row.get("stats"):
+        return None
+    if strict and not costs_ok(base, row):
+        return None
+    # A partial BD trial may retain existing deficits but may never increase them.
+    for key, value in full.gaps(row).items():
+        old = full.gaps(base)[key]
+        if value is None or old is None or value > old:
+            return None
+    spirit = row["stats"].get("SpiritUnreserved")
+    old = base["stats"].get("SpiritUnreserved")
+    if spirit is None or old is None or spirit < min(0, old):
+        return None
+    return change
+
+
+def optimize(xml, target, base, report, strict=True):
+    root = ET.fromstring(xml)
+    choices = links(root, ET.fromstring(target), strict)
+    scenes = {k: v for k, (_, v) in choices.items()}
+    tree_error = None
+    try:
+        for i, (_, trial, _, _) in enumerate(expert.tree_trials(root, None)):
+            scenes["tree" + str(i)] = ET.tostring(trial, encoding="unicode")
+    except ValueError as exc:
+        tree_error = str(exc)
+    rows = batch(xml, scenes)
+    best = {}
+    for k, row in rows.items():
+        if k in choices and set(choices[k][0]) != set(row.get("supports", [])):
+            continue
+        gain = safe_gain(base, row, strict)
+        kind = "links" if k in choices else "tree"
+        if gain and sum(gain) > best.get(kind, (0,))[0]:
+            best[kind] = (sum(gain), k)
+    if len(best) == 2:
+        combo = ET.fromstring(scenes[best["links"][1]])
+        combo.remove(combo.find("Tree"))
+        combo.append(ET.fromstring(scenes[best["tree"][1]]).find("Tree"))
+        scenes["joint"] = ET.tostring(combo, encoding="unicode")
+        row = batch(xml, {"joint": scenes["joint"]})["joint"]
+        gain = safe_gain(base, row, strict)
+        if gain and set(row["supports"]) == set(choices[best["links"][1]][0]):
+            best["joint"] = (sum(gain), "joint")
+            rows["joint"] = row
+    key = max(best.values(), default=(0, "keep"))[1]
+    selected = rows.get(key, base)
+    report.update(
+        links=len(choices),
+        trees=sum(k.startswith("tree") for k in scenes),
+        tree_error=tree_error,
+        best=key,
+        bd=metrics(selected),
+        bd_gain=ev.gain(base, selected),
+        supports=selected.get("supports"),
+        original=base.get("supports"),
+    )
+    return scenes.get(key, xml), selected
+
+
+def fitted(xml, s, plan):
+    # Retained English PoB items must stay native, including their existing sockets and anoints.
+    changed = [(b, k) for b, k in zip(s["bundles"], plan["ids"], strict=True) if k]
+    if not changed:
+        return xml
+    slim = dict(
+        s, bundles=[b for b, k in changed], scope=[b["slot"] for b, k in changed]
+    )
+    return full.fitted(xml, slim, dict(plan, ids=[k for b, k in changed]))
+
+
+def stats(row):
+    st = row["stats"]
+    return {
+        **{k: st[k.title()] for k in ATTR},
+        **{
+            k: st[name + "ResistTotal"]
+            for k, name in zip(RES, ("Fire", "Cold", "Lightning", "Chaos"), strict=True)
+        },
+    }
+
+
+def load_pair(low, high):
+    if source(low) == source(high):
+        raise ValueError("same account")
+    xml, target = (p.read_text("utf8") for p in (low, high))
+    builds = [ET.fromstring(x).find("Build") for x in (xml, target)]
+    classes = [x.get("ascendClassName") for x in builds]
+    if classes[0] in (None, "", "None") or classes[0] != classes[1]:
+        raise ValueError("ascendancy mismatch")
+    a = batch(xml, {"low": xml})["low"]
+    h = batch(target, {"high": target})["high"]
+    if (
+        not a["main_skill"]
+        or a["main_skill"] != h["main_skill"]
+        or not 0 < (a["dps_after"] or 0) < (h["dps_after"] or 0)
+    ):
+        raise ValueError("main skill mismatch or no DPS gap")
+    if not 0 < (a.get("ehp_after") or 0) < (h.get("ehp_after") or 0):
+        raise ValueError("reference must also have higher EHP")
+    report = {
+        "low": metrics(a),
+        "high": metrics(h),
+        "levels": [int(x.get("level")) for x in builds],
+        "class": classes[0],
+    }
+    return xml, target, a, report
+
+
+def production_choice(record, can_keep, div):
+    """Replay the production shortlist ranker on the verified changes, including a valid keep."""
+    before = {"main_skill": "same", "dps_after": 100, "ehp_after": 100}
+    plans = []
+    pool = list(record.get("candidates", []))
+    if can_keep:
+        pool.append({"gain": [0, 0], "cost": 0, "slots": [], "costs_ok": True})
+    for candidate in pool:
+        d, e = candidate["gain"]
+        after = dict(before, dps_after=100 + d, ehp_after=100 + e)
+        plans.append(
+            {
+                "total": units(candidate["cost"]),
+                "pob": {"before": before, "after": after},
+                "candidate": candidate,
+            }
+        )
+    if not plans:
+        return None
+    return full.panel.weapons.pob_choice(
+        plans, record["goal"], budget=units(div * record["budget"])
+    )["candidate"]
+
+
+def procurement(xml, base, board, entries, groups, profile, level, report):
+    before = stats(base)
+    s = {
+        "bundles": [],
+        "level": level,
+        "profile": profile,
+        "prior": 0,
+        "paid": {},
+        "retired": [],
+        "excluded": [],
+        "adaptive": False,
+        "modifiers": {},
+        "base": before,
+        "extra": {k: base["stats"]["Req" + k.title()] for k in ATTR},
+        "rates": board["runes"],
+        "flex": 0,
+        "chaos": max(0, min(75, before["chaos"])),
+    }
+    idx = full.panel.sl._load_requirements_index()
+    # Strip one native item at a time only to measure its contribution. Never rebuild a kept item from translations.
+    stripped = batch(
+        xml,
+        {
+            f"slot{i}": full.remove_slots(xml, [e["slot"]])
+            for i, e in enumerate(entries)
+        },
+    )
+    probes = {}
+    refs = {}
+    probe_slots = {}
+    report["offers"] = {}
+    for i, e in enumerate(entries):
+        slot = e["slot"]
+        empty = stats(stripped[f"slot{i}"])
+        own = {k: before[k] - empty[k] for k in before}
+        keep = {
+            "name": "现穿",
+            "mods": [],
+            "req": {},
+            "quality": 0,
+            "own": own,
+            "delta": dict.fromkeys(before, 0),
+            "holes": 0,
+            "free": 0,
+        }
+        bundle = {
+            "slot": slot,
+            "entry": e,
+            "key": slot,
+            "options": {"": keep},
+            "lock": None,
+            "required": False,
+        }
+        s["bundles"].append(bundle)
+        for o in groups[slot]:
+            full.panel.add_option(s, bundle, o, idx)
+        offers = [
+            (k, o)
+            for k, o in bundle["options"].items()
+            if k and o["req"].get("req_level", 0) <= level
+        ]
+        report["offers"][slot] = len(offers)
+        div = board["rates"]["divine"]
+        report.setdefault("prices", {})[slot] = [
+            sum(lo < o["price_ex"] <= hi for _, o in offers)
+            for lo, hi in ((0, div), (div, 5 * div), (5 * div, 25 * div))
+        ]
+        for key, o in sorted(offers, key=lambda pair: -pair[1]["quality"])[:6]:
+            token = "p" + str(len(probes))
+            probes[token] = fitted(
+                xml, dict(s, bundles=[bundle]), {"ids": [key], "runes": []}
+            )
+            refs[token] = o
+            probe_slots[token] = (i, key)
+    singles = []
+    report["single_controls"] = []
+    for key, row in batch(xml, probes).items():
+        gain = ev.gain(base, row)
+        if gain:
+            if (
+                eligible(row)
+                and costs_ok(base, row)
+                and min(gain) >= 0
+                and max(gain) > 0
+            ):
+                i, item = probe_slots[key]
+                cost = units(refs[key]["price_ex"])
+                # Independent counterfactual: fix the other slots to actual worn items,
+                # constrain this slot to this listing, and require no untested socket changes.
+                fixed = [dict(b, lock="") for b in s["bundles"]]
+                fixed[i] = dict(
+                    s["bundles"][i],
+                    required=True,
+                    options={
+                        k: v
+                        for k, v in s["bundles"][i]["options"].items()
+                        if k in ("", item)
+                    },
+                )
+                test = solve(dict(s, bundles=fixed, goal="cost", budget=cost))
+                accepted = bool(
+                    test
+                    and test["ids"][i] == item
+                    and test["total"] == cost
+                    and not test["runes"]
+                )
+                report["single_controls"].append(
+                    {
+                        "slot": fixed[i]["slot"],
+                        "spent": cost / 10,
+                        "gain": gain,
+                        "solver_ok": accepted,
+                        "before": metrics(base),
+                        "after": metrics(row),
+                    }
+                )
+                if accepted:
+                    singles.append((cost, gain))
+            refs[key]["fit"] = {
+                "baseline": 0,
+                "trial": {"dps": gain[0], "ehp": gain[1]},
+            }
+    report.update(probes=len(probes), positive_probes=len(singles))
+    # Retain unprobed options in the full pool, verify the final combinations natively.
+    trials = {}
+    cases = []
+    for amount in [1, 5, 25]:
+        for goal in ["balanced", "offense", "defense"]:
+            s.update(goal=goal, budget=units(amount * board["rates"]["divine"]))
+            plans = []
+            for _ in range(3):
+                plan = solve(dict(s, _rejected=[p["ids"] for p in plans]))
+                if not plan:
+                    break
+                plans.append(plan)
+                ids = [k for k in plan["ids"] if k]
+                if len(ids) != len(set(ids)) or plan["total"] > s["budget"]:
+                    raise ValueError("Duplicate item or budget overflow")
+                token = "v" + full.fingerprint([plan["ids"], plan["runes"]])[:14]
+                plan["token"] = token
+                if token not in trials:
+                    trials[token] = fitted(xml, s, plan)
+            cases.append((amount, goal, plans))
+    rows = batch(xml, trials)
+    report["cases"] = []
+    for amount, goal, plans in cases:
+        record = {
+            "budget": amount,
+            "goal": goal,
+            "solved": len(plans),
+            "valid": 0,
+            "spent": 0,
+            "slots": [],
+            "gain": None,
+            "status": "keep" if eligible(base) else "unresolved",
+        }
+        score = 0
+        record["repairs"] = 0
+        record["dominated"] = 0
+        record["probe_upgrade"] = any(
+            cost <= units(amount * board["rates"]["divine"])
+            and ev.net(
+                *delta,
+                cost,
+                dict(s, goal=goal, budget=units(amount * board["rates"]["divine"])),
+            )
+            > 0
+            for cost, delta in singles
+        )
+        for p in plans:
+            row = rows[p["token"]]
+            gain = ev.gain(base, row)
+            if not gain or not eligible(row) or p["deferred"]:
+                continue
+            record["valid"] += 1
+            record.setdefault("candidates", []).append(
+                {
+                    "gain": gain,
+                    "cost": p["total"] / 10,
+                    "costs_ok": costs_ok(base, row),
+                    "slots": [
+                        b["slot"]
+                        for b, k in zip(s["bundles"], p["ids"], strict=True)
+                        if k
+                    ],
+                }
+            )
+            if not eligible(base):
+                record["repairs"] += 1
+            if max(gain) <= 0 and p["total"]:
+                record["dominated"] += 1
+            if not costs_ok(base, row):
+                continue
+            # Test acceptance criterion: no loss on either axis, net of spending.
+            value = ev.net(
+                *gain,
+                p["total"],
+                dict(s, goal=goal, budget=units(amount * board["rates"]["divine"])),
+            )
+            if min(gain) >= 0 and value > score and p["total"] > 0:
+                score = value
+                slots = [
+                    b["slot"] for b, k in zip(s["bundles"], p["ids"], strict=True) if k
+                ]
+                record.update(
+                    status="upgrade",
+                    gain=gain,
+                    spent=p["total"] / 10,
+                    slots=slots,
+                    after=metrics(row),
+                )
+        record["ranked"] = production_choice(
+            record, eligible(base), board["rates"]["divine"]
+        )
+        report["cases"].append(record)
+
+
+@pc.warm_search
+def evaluate(low, high, folder, live, bands=False):
+    xml, target, a, report = load_pair(low, high)
+    _, worn, _ = full.targets(xml)
+    scope = {
+        e["slot"]
+        for e in worn
+        if e["slot"] in full.panel.SLOTS and e["slot"] not in ("主手武器", "副手")
+    }
+    boardfile = folder / "board.json"
+    if live and not boardfile.exists():
+        state = full.panel.read()
+        boardfile.write_text(
+            json.dumps(
+                {
+                    "rates": state["currency"],
+                    "league": state["league"],
+                    "runes": state["rates"],
+                }
+            ),
+            "utf8",
+        )
+    board = json.loads(boardfile.read_bytes())
+    level = report["levels"][0]
+    _, entries, profile, groups = full.capture(
+        target,
+        folder,
+        board,
+        live,
+        coverage=True,
+        scope=scope,
+        buyer_level=level,
+        bands=bands,
+    )
+    if not entries:
+        raise ValueError("No overlapping rare slots")
+    control = {}
+    optimize(xml, target, a, control, False)
+    report["relaxed"] = control
+    improved, base = optimize(xml, target, a, report)
+    report["bd_eligible"] = eligible(base)
+    procurement(improved, base, board, entries, groups, profile, level, report)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("market", type=Path)
+    parser.add_argument("pairs", nargs="+", type=Path)
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--bands",
+        action="store_true",
+        help="Add high-roll or defence queries in three divine price bands",
+    )
+    args = parser.parse_args()
+    if len(args.pairs) % 2:
+        parser.error("expected alternating low and high XML files")
+    args.market.mkdir(parents=True, exist_ok=True)
+    for low, high in zip(args.pairs[::2], args.pairs[1::2], strict=True):
+        result = evaluate(low, high, args.market, args.live, args.bands)
+        output = args.market / (
+            low.stem + "-" + high.stem + (".bands" if args.bands else ".verified")
+        )
+        output.write_text(json.dumps(result, ensure_ascii=False, indent=2), "utf8")
+        print(
+            output,
+            result["bd_gain"],
+            [c["status"] for c in result["cases"]],
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

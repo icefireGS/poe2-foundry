@@ -53,9 +53,22 @@ def category(e):
     return panel.sl._resolve_slot_info(slot)[0]
 
 
-def capture(xml, folder, board, live, refill=False, coverage=False):
+def capture(
+    xml,
+    folder,
+    board,
+    live,
+    refill=False,
+    coverage=False,
+    *,
+    scope=None,
+    buyer_level=None,
+    bands=False,
+):
     data, entries, profile = targets(xml)
-    level = int(data["overview"]["level"])
+    if scope is not None:
+        entries = [e for e in entries if e["slot"] in scope]
+    level = buyer_level if buyer_level is not None else int(data["overview"]["level"])
     config = panel.sl._load_vault_config()["poe_cn"] if live else {}
     if live and config["league"] != board["league"]:
         raise ValueError("league changed")
@@ -121,6 +134,21 @@ def capture(xml, folder, board, live, refill=False, coverage=False):
                     )
         if refill and slot in ("头盔", "胸甲", "手套", "鞋子"):
             requests.append(dict(raw, sort={"ev": "desc"}))
+        if bands:
+            routes = pe.planner.routes(e, local)
+            if routes:
+                core = next(
+                    (r for r in routes if r["name"] == "高阶核心与空位"), routes[0]
+                )
+                route = core if slot in ("手套", "项链", "左戒", "右戒") else routes[0]
+                for minimum, maximum in ((0.2, 1), (1.01, 5), (5.01, 25)):
+                    tier = pe.planner.query(raw, route, local["item_stats"], cap, 0.85)
+                    tier["query"]["filters"]["trade_filters"]["filters"]["price"] = {
+                        "option": "divine",
+                        "min": minimum,
+                        "max": maximum,
+                    }
+                    requests.append(tier)
         pool = {}
         for request in requests:
             file = folder / (
