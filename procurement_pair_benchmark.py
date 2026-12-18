@@ -265,6 +265,12 @@ def production_choice(record, can_keep, div):
     before = {"main_skill": "same", "dps_after": 100, "ehp_after": 100}
     plans = []
     pool = list(record.get("candidates", []))
+    if record.get("joint_verified"):
+        safe=[c for c in pool if not c.get("risks") and not c.get("mechanisms") and c.get("costs_ok")
+              and min(c["gain"])>=0 and ev.net(*c["gain"],units(c["cost"]),
+                  dict(goal=record["goal"],budget=units(div*record["budget"])))>0]
+        if safe:
+            pool=safe
     if can_keep:
         pool.append({"gain": [0, 0], "cost": 0, "slots": [], "costs_ok": True})
     for candidate in pool:
@@ -487,6 +493,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 controls.append(economical)
             if combined and goal=="balanced":
                 generated=list(bridge.controls(guided,setups,remaining,sockets,time.monotonic()+30))
+                import p2f_transition_path as path
+                generated.extend(path.paths(guided,setups,remaining,sockets,time.monotonic()+12))
                 report["joint_controls"]+=len(generated)
                 controls.extend(generated)
             if goal == "balanced":
@@ -508,6 +516,12 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             for plan in controls:
                 if not any(all(plan.get(k) == q.get(k) for k in ("ids", "runes", "transfers","joint_setup")) for q in plans):
                     plans.append(plan)
+            if combined:
+                import p2f_incumbent as incumbent
+                prior=report.get("prior_recipes",{}).get(f"{float(amount)}/{goal}",[])
+                for restored in incumbent.restore(guided,prior):
+                    plans.append(restored)
+                    report["restored"]=report.get("restored",0)+1
             previous=report.get("prior_controls",{}).get(f"{amount}/{goal}")
             if previous:
                 full.panel.previous_control(guided,plans,previous)
@@ -601,10 +615,12 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 failures.append("deferred")
             if failures:
                 step = staged.progress(base, row)
-                if (step and not p["deferred"] and p["total"] > 0 and not search.mechanisms(s, p)
+                if (step and costs_ok(base,row) and not p["deferred"] and p["total"] > 0 and not search.mechanisms(s, p)
                         and step["reduced"] > record.get("progress", {}).get("reduced", 0)):
                     record["progress"] = dict(step, spent=p["total"]/10, after_panel=metrics(row),
-                                              transfers=p.get("transfers"), gain=gain)
+                                              transfers=p.get("transfers"), gain=gain, setup=p.get("joint_setup"),
+                                              slots=[b["slot"] for b,k in zip(s["bundles"],p["ids"]) if k],
+                                              augments=[[g.get("slot"),g["name"],g["cnt"],g["cost_ex"]] for g in p["runes"]])
                 for key in failures:
                     blocked[key] = blocked.get(key, 0) + 1
                 continue
@@ -672,7 +688,15 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             selected = dict(record,candidates=[c for c in record.get("candidates",[]) if c["token"] in frontier])
         else:
             selected = record
+        record["joint_verified"]=selected["joint_verified"]=combined
         record["ranked"] = production_choice(selected, eligible(base), board["rates"]["divine"])
+        if combined and record["ranked"] and record["ranked"].get("token"):
+            pick=record["ranked"]
+            winner=next(v for v in plans if v["token"]==pick["token"])
+            if min(pick["gain"])>=0 and pick["costs_ok"] and not pick["risks"] and not pick["mechanisms"]:
+                saved=incumbent.record(dict(guided,budget=units(amount*board["rates"]["divine"])),winner)
+                if saved:
+                    report.setdefault("recipes",{})[f"{float(amount)}/{goal}"]=[saved]
         if record["status"] != "upgrade":
             record["reason"] = (search.deficits(base, base) if not eligible(base) else {}) or (
                 "no feasible basket" if not plans else "no verified strict gain")
@@ -743,6 +767,7 @@ def evaluate(
     transition=False,
     optional_uniques=(),
     controls_by_case=None,
+    prior_recipes=None,
     portfolio=False,
     combined=False,
 ):
@@ -868,6 +893,8 @@ def evaluate(
             raise ValueError("Reservation preview did not reproduce")
         report["reservation_preview"] = {"disabled": choice, "baseline": metrics(changed)}
         base = changed
+    if prior_recipes:
+        report["prior_recipes"]=prior_recipes
     if controls_by_case:
         report["prior_controls"]=controls_by_case
     report["bd_eligible"] = eligible(base)

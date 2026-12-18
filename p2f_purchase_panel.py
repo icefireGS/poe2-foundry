@@ -1547,6 +1547,7 @@ def verified_plan(s, p):
     # Enumerate only a small local shortlist. Never unlock a purchase on a failed PoB check.
     effort = depth.budget(s.get("profile"))
     search_end = time.monotonic() + effort.final_seconds
+    import p2f_incumbent as incumbent
     plans = [p]
     seed = (s.get("tree_context") or {}).get("seed")
     compare_jewels = any(b["options"][""].get("worn_jewel") and b["lock"] is None for b in s["bundles"])
@@ -1603,6 +1604,8 @@ def verified_plan(s, p):
                 break
             add_bonus(s, alt)
             plans.append(alt)
+    replays = list(incumbent.restore(s,s.get("verified_controls",[]))) if seed and s.get("xml") else []
+    plans[1:1] = replays
     unique = {}
     for row in plans:
         unique.setdefault(portfolio.signature(row), row)
@@ -1611,6 +1614,9 @@ def verified_plan(s, p):
     if not batch and len(plans) > effort.final_plans:
         plans = plans[:effort.final_plans]
         batch = simulate(s, p, plans[1:])
+    if not batch and replays and len(plans)>2:
+        plans=[p,*[r for r in replays if portfolio.signature(r)!=portfolio.signature(p)]]
+        batch=simulate(s,p,plans[1:])
     if not batch and len(plans) > 1:
         plans = [p]
         batch = simulate(s, p)
@@ -1638,7 +1644,7 @@ def verified_plan(s, p):
     verified = []
     for i, plan in enumerate(plans):
         errors = review(plan, batch, f"alt{i - 1}" if i else "after")
-        if not errors:
+        if not errors and (not any(plan is r for r in replays) or (plan["pob"] and bridge.safe(s,plan))):
             verified.append(plan)
     balance = (batch.get("before", {}).get("metrics") or {}).get("SpiritUnreserved")
     if seed and balance is not None and not (p["changes"] or p["extra"] or p["deferred"]):
@@ -1678,6 +1684,14 @@ def verified_plan(s, p):
         (((v.get("pob") or {}).get("after") or {}).get("metrics",{}).get("SpiritUnreserved") or 0)<0
         for v in plans)}
 
+    def step_for(alt):
+        if (s.get("floors") or alt["total"]<=spent(s)
+                or not portfolio.feasible(s,dict(alt,res_gaps={}))
+                or joint.mechanism_review(s,alt) or augments.invalid_placements(s,alt)):
+            return None
+        return staged.progress(alt["pob"]["before"],alt["pob"]["after"])
+
+    steps = []
     def test_controls(seconds):
         if not (batch.get("before") and bridge.eligible(s)) or p["changes"] or p["extra"]:
             return
@@ -1693,8 +1707,13 @@ def verified_plan(s, p):
                         break
                     for i,alt in enumerate(controls):
                         plans.append(alt)
-                        if not review(alt,checks,"after" if not i else f"alt{i-1}") and bridge.safe(s,alt):
+                        if review(alt,checks,"after" if not i else f"alt{i-1}"):
+                            continue
+                        if bridge.safe(s,alt):
                             verified.append(alt)
+                        elif step:=step_for(alt):
+                            alt.update(progress=step,unverified=True)
+                            steps.append(alt)
                     if phase:
                         break
                     controls = list(bridge.corrections(s,controls,joint_cache.get("sockets"),
@@ -1845,7 +1864,19 @@ def verified_plan(s, p):
         # Never let a simulation with oversubscribed Spirit displace an affordable wearable plan.
         ready = [v for v in verified if (v["pob"]["after"].get("metrics", {}).get("SpiritUnreserved") or 0) >= 0
                  and not v.get("res_gaps")]
-        if ready:
+        if bridge.eligible(s):
+            for v in verified:
+                if v.get("res_gaps") and v.get("pob") and (step:=step_for(v)):
+                    v.update(progress=step,unverified=True)
+                    steps.append(v)
+        healthy = [v for v in ready if v.get("pob") and bridge.safe(s,v)] if bridge.eligible(s) and "budget" in s else []
+        if healthy:
+            verified = healthy + [v for v in ready if v["total"]==spent(s) and v.get("pob")
+                                  and not joint.deficits(v["pob"]["before"],v["pob"]["after"]).keys()
+                                  & {"fire","cold","light","spirit","str","dex","int"}]
+        elif steps:
+            verified = [max(steps,key=lambda v:(v["progress"]["reduced"],-v["total"]))]
+        elif ready:
             verified = ready
         elif balance is not None and not s.get("floors") and not s.get("jewels_only") and not (p["changes"] or p["extra"]):
             for alt in staged.candidates(s, balance, partial=True):
@@ -1926,6 +1957,11 @@ def verified_plan(s, p):
     if any(row["source"] == "估算" for row in plan["checks"]):
         s["notice"] += "部分门槛缺少 PoB 核验，仅按装备差值估算，请在购买前确认。"
         plan["unverified"] = True
+    if seed and "budget" in s and plan.get("pob") and bridge.safe(s,plan):
+        saved = incumbent.record(s,plan)
+        if saved:
+            s["verified_controls"] = [saved] + [r for r in s.get("verified_controls",[])
+                                                 if r["digest"] != saved["digest"]][:3]
     return plan
 
 
@@ -2049,6 +2085,16 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
             p = next(staged.candidates(s, (s.get("attr_pool") or {}).get("spirit"), partial=True), None)
         if not p and not s.get("floors"):
             p = solve(s, allow_shortfall=True)
+    if not p and bridge.eligible(s):
+        import p2f_transition_path as path
+        if path.entry_budget(s):
+            # No ordinary seed exists. Probe the actual locked setup before any rescue.
+            keep={"ids":[b["lock"] or "" for b in s["bundles"]],"runes":[],"points":dict.fromkeys(ATTR,0)}
+            before=simulate(s,keep).get("after")
+            if before:
+                probes=bridge.panel_controls(s,before,depth.budget(s.get("profile")).final_seconds)
+                if probes:
+                    p=probes[0]
     if not p and ((s.get("panelCheck") or {}).get("remaining") or 0) < 0 and not s.get("confirmed_reservation"):
         reservation_notice(s)
     if not p:
@@ -2080,7 +2126,7 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
     if any(isinstance(row, dict) and row.get("unverified_skill") for row in p["pob"].values()):
         p["unverified"] = True
         s["notice"] += "主技能组未通过 PoB 核验，不能确认输出收益。"
-    if p.get("res_gaps") and p.get("pob") and (s.get("tree_context") or {}).get("seed"):
+    if (p.get("progress") or p.get("res_gaps")) and p.get("pob") and (s.get("tree_context") or {}).get("seed"):
         pair = p["pob"]
         step = staged.progress(pair.get("before", {}), pair.get("after", {}))
         if step and not joint.mechanisms(s, p):
@@ -2567,6 +2613,7 @@ def view(s):
                       notice=f"旧方案涂油「{p['anoint']['name']}」与目标天赋树重复，请重算剩余装备。已购记录保留。")
         return result
     pob = p.get("pob") or {}
+    result["transition"] = p.get("progress")
     result["jointSetup"] = bridge.describe(p.get("joint_setup") or {}) if s.get("proposal") else ""
     result["acceptedSwap"] = (s.get("accepted_swap") or {}).get("label")
     result["tradeoffs"] = p.get("tradeoffs", [])
@@ -2816,6 +2863,8 @@ def action(body):
         ):
             raise ValueError("旧方案误用宝石孔，请先重算剩余装备。")
         if cmd == "finish":
+            if (s.get("proposal") or s.get("current") or {}).get("progress"):
+                raise ValueError("过渡方案仍有抗性缺口，请先重算下一阶段。")
             if (s.get("current") or {}).get("deferred") and body.get("allow_partial") is not True:
                 raise ValueError("仍有待补珠宝，请先确认是否按当前已购方案计算。")
             if not s.get("final_tree"):

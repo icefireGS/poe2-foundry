@@ -377,6 +377,9 @@ def solve(s, rescue=False, allow_shortfall=False):
                 model += stats[k] >= min(75, s["base"][k])
         else:
             model += stats[k] >= max(75, s.get("_verified_res", {}).get(k, 75))
+    if s.get("_stage_limit"):
+        model += lp.lpSum(x for i,opts in choices.items() if s["bundles"][i]["lock"] is None
+                          for key,x in opts.items() if key) <= s["_stage_limit"]
     targets = needs.add_constraints(s, model, lp, choices, stats, aug_vars)
     chaos_gap = lp.LpVariable("chaos_gap", 0)
     model += chaos_gap >= s["chaos"] - stats["chaos"]
@@ -385,6 +388,19 @@ def solve(s, rescue=False, allow_shortfall=False):
     gap = lp.LpVariable("extra_cash", 0, cat="Integer")
     if s["budget"] is not None:
         model += total <= s["budget"] + (gap if rescue else 0)
+
+    # Apply hard bounds before pinning any optimum, including resistance shortfall.
+    if economy:
+        if s.get("_sustain_control"):
+            model += lp.lpSum(mana_changes) >= 0
+            model += lp.lpSum(measured_axes[0]) >= 0
+            model += lp.lpSum(measured_axes[1]) >= 0
+        if s.get("_measured_only"):
+            # A linear guide for this one control, never proof of combined gain.
+            for values in measured_axes:
+                model += lp.lpSum(values) >= 0
+            model += lp.lpSum(measured_axes[0] + measured_axes[1]) >= 1
+        model += stats["chaos"] >= min(75, s["base"]["chaos"])
 
     def minimize(expr, pin=True):
         nonlocal model
@@ -423,16 +439,6 @@ def solve(s, rescue=False, allow_shortfall=False):
         if not minimize(lp.lpSum(y * r["loss"] for y, r in swaps.values())):
             return None
     if economy:
-        if s.get("_sustain_control"):
-            model += lp.lpSum(mana_changes) >= 0
-            model += lp.lpSum(measured_axes[0]) >= 0
-            model += lp.lpSum(measured_axes[1]) >= 0
-        if s.get("_measured_only"):
-            # A linear guide for this one control, never proof of combined gain.
-            for values in measured_axes:
-                model += lp.lpSum(values) >= 0
-            model += lp.lpSum(measured_axes[0] + measured_axes[1]) >= 1
-        model += stats["chaos"] >= min(75, s["base"]["chaos"])
         scores.append(-50 * cost / max(1, available_cash))
     elif goal == "offense":
         # Preserve current chaos up to the tier target. Extra chaos competes with offense.

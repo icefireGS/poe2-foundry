@@ -252,6 +252,7 @@
      if(s.ownedNote)html+=note(s.ownedNote);
      if(s.fullyPaid&&s.blocked)html+=note('原单已购齐，以下提示仅涉及原单上次重算。');
      if(s.notice)html+=note(s.notice);
+     if(s.transition)html+=note('过渡方案 · 已缩小 '+s.transition.reduced+' 点抗性缺口。下一阶段仍需补齐 '+s.transition.after.map((v,i)=>v?['火抗','冰抗','电抗'][i]+' '+v+'%':'').filter(Boolean).join('、')+'。确认已购后可锁定装备，再按剩余预算查价。');
      if(s.jointSetup)html+=note('联合调整待确认 · '+s.jointSetup+'。请核对触发、增益与清图效果。天赋调整的金币费用未计入市集预算。');
      if(!s.finalTree&&!s.treeStatus){
        if(s.acceptedSwap)html+=note('本单天赋调整 · '+s.acceptedSwap);
@@ -338,7 +339,7 @@
          '<div class="ph">'+button('showTree','查看天赋树','','primary')+
          '<small>相对现穿天赋　洗掉 '+t.removed.length+' · 新增 '+t.added.length+'</small></div></div>';
      }
-     if(!s.finalTree&&!s.treeStatus&&!s.blocked&&!s.pending&&s.rows.every(r=>r.paid))
+     if(!s.transition&&!s.finalTree&&!s.treeStatus&&!s.blocked&&!s.pending&&s.rows.every(r=>r.paid))
        html+='<div class="ph">'+button('finish',!s.rows.length?'按保留方案优化天赋':deferred.length?'按已购方案优化天赋':'确认购齐并用 PoB 优化天赋','','primary')+'<small>锁定装备、珠宝、加工、增幅器和涂油</small></div>';
      if(s.pending){
        html+='<div class="note"><b>采购调整 · 待确认</b>';
@@ -412,7 +413,7 @@
      if(s.empty?.length)html+='<small>留空 · '+s.empty.map(esc).join(' / ')+'</small>';
      if(s.fixed.length)html+=details('保留现穿 · '+s.fixed.length,s.fixed.map(esc).join('<br>'));
      if(s.retired.length)html+=details('待出售 · 未计入余额',s.retired.map(x=>esc(x.name)+' · '+money(x.cost)).join('<br>'));
-     if(!s.treeStatus)html+='<div class="pr">'+(s.finalTree?button('reopen','返回采购'):button('replan','刷新市集并重算')+(s.budget!=null?button('increase','增加预算'):''))+'<div class="grow"></div>'+button('archive','归档')+'</div></div>';
+     if(!s.treeStatus)html+='<div class="pr">'+(s.finalTree?button('reopen','返回采购'):button('replan',s.transition?'保留已购并查下一阶段':'刷新市集并重算')+(s.budget!=null?button('increase','增加预算'):''))+'<div class="grow"></div>'+button('archive','归档')+'</div></div>';
    }
    if(!s.rev&&!edit&&!weaponOpen)html+=note('暂无采购单。可在一键方案中填写预算并生成方案，或在聊天中提出采购需求。');
    root.innerHTML=html;

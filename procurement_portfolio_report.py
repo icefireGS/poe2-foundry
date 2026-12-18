@@ -33,18 +33,28 @@ def summarize(folder):
             status = "no_net_gain"
         else:
             status = "upgrade"
-        ok = status=="upgrade"
+        step=case.get("progress") if (case.get("progress") or {}).get("slots") and status not in ("upgrade","keep") else None
+        if step:
+            pick=step
+            d,e=pick["gain"]
+            cost=pick["spent"]
+            if (not 0<units(cost)<=cap or min(d,e)<0 or step["reduced"]<=0
+                    or any(x>y for x,y in zip(step["after"],step["before"],strict=True))):
+                raise ValueError("Invalid transition")
+            status="transition"
+        ok = status in ("upgrade","transition")
         setup = pick.get("setup") or {}
         yield dict(skill=base["skill"],level=data["levels"][0],target=data["levels"][1],
                    budget_d=case["budget"],goal=case["goal"],rate=rate,solved=case["solved"],
                    valid=case["valid"],frontier=case["frontier"],status=status,
+                   remaining_res="/".join(map(str,step["after"])) if step else "",
                    quote_e=cost if ok else "",dps_pct=round(d,3) if ok else "",ehp_pct=round(e,3) if ok else "",
                    dps_per_e=round(base["dps"]*d/100/cost,5) if ok else "",
                    ehp_per_e=round(base["ehp"]*e/100/cost,5) if ok else "",
                    slots="/".join(pick.get("slots",[])) if ok else "",
                    disabled=setup.get("reservation",{}).get("skill","") if ok else "",
                    swap=setup.get("swap",{}).get("label","") if ok else "",
-                   augments="/".join(f"{a or '通用'} {b}×{n}" for a,b,n,_ in pick.get("augments",[])) if ok else "",
+                   augments="/".join(f"{a or '通用'} {b}×{n}" for a,b,n,_ in ([None,*x] if len(x)==3 else x for x in pick.get("augments",[]))) if ok else "",
                    seconds_per_run=round(data.get("seconds",0),1),
                    risks="/".join([*pick.get("risks",[]),
                                    *(m["message"] for m in pick.get("mechanisms",[])),

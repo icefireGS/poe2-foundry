@@ -353,6 +353,20 @@ def feedback_routes(s, plans, *, relax=False):
         if baseline and "" in b["options"] and any(k in gaps for k in (*RES[:3], *ATTR, "spirit")):
             route = repair_route(dict(entry,slot=b["slot"]), stats, b["options"][""], baseline, economy=relax)
             cap = None if s["budget"] is None else (s["budget"]-spent(s))/10
+            if not relax and cap and cap>0 and cap<=(s.get("div") or 0) and b["slot"]=="鞋子":
+                from p2f_transition_path import boot_routes
+                for control in boot_routes(dict(entry,slot=b["slot"]),stats,b["options"][""],baseline):
+                    req=planner.query(b["query"],control,stats,cap)
+                    routes.append((False,False,-2,0,0,i,"boot_"+control["sort"],req))
+            if not relax and cap and cap>0 and cap<=(s.get("div") or 0) and b["slot"]=="腰带":
+                from p2f_transition_path import complement
+                rings=[x["options"][""].get("own",{}) for x in s["bundles"]
+                       if x["slot"] in ("左戒","右戒") and x["lock"] is None]
+                cross=complement(dict(entry,slot=b["slot"]),stats,b["options"][""],baseline,rings)
+                if cross:
+                    req=planner.query(b["query"],cross,stats,cap)
+                    req["sort"]={"price":"asc"}
+                    routes.append((False,False,-5,0,0,i,"cross_repair",req))
             if relax and cap and sum(gaps.get(k, 0) for k in RES[:3]) >= 90:
                 # Price a multi-piece repair, bounded by the remaining budget.
                 cap = min(cap * 10 / 3, max(cap, (s.get("div") or 0) / 2))
@@ -453,8 +467,8 @@ def next_feedback(s, plans, searched):
     baseline = next(((p.get("pob") or {}).get("before") for p in plans if (p.get("pob") or {}).get("before")), {})
     gaps = deficits(baseline, baseline)
     severe = sum(gaps.get(k, 0) for k in RES[:3]) >= 90
-    if gaps.get("spirit",0)>0 or severe:
-        priority={"dense_repair"}
+    if gaps.get("spirit",0)>0 or severe or (any(k in gaps for k in ATTR) and s.get("budget") and s.get("div") and s["budget"]-spent(s)<=10*s["div"]):
+        priority={"dense_repair","cross_repair"}
         if gaps.get("spirit",0)>0:
             priority.update(("spirit_repair","spread_repair","resource_repair","continuity_repair"))
         for i,k,q in feedback_routes(s,plans):

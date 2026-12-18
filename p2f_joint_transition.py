@@ -248,7 +248,10 @@ def panel_controls(s, before, seconds, cache=None):
         variants=[x for x in variants if not x.get("swap")]
     if "sockets" not in cache:
         cache["sockets"]=resources(s) if s.get("augment_market") else None
-    return list(controls(s,variants,balance,cache["sockets"],deadline))
+    import p2f_transition_path as path
+    plans=list(controls(s,variants,balance,cache["sockets"],deadline))
+    plans.extend(path.paths(s,variants,balance,cache["sockets"],min(deadline+6,time.monotonic()+12)))
+    return plans
 
 
 def safe(s, p):
