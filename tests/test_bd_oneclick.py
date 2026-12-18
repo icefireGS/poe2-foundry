@@ -54,11 +54,12 @@ class OneClick(unittest.TestCase):
 
         key = "a" * 24
         mine = dict(ok=True, overview={"level": 70}, character_snapshot=key)
-        with patch.object(wg, "load_saved_my_character", return_value=mine), \
+        with patch.object(wg, "fresh_for_plan", return_value=mine) as sync, \
                 patch.object(cs, "read", return_value=mine), patch.object(panel, "save") as save, \
                 patch.object(panel, "read", return_value={}), patch.object(worn, "calibrated", return_value=("mine",{},[])):
             result = bi.import_with_settings(None, dict(url="", budget="5D", buy_slots=["左戒"],
                 search_depth="high", optimization_goal="defense", preferences=[]), direct=True)
+            sync.assert_called_once_with(None)
             self.assertTrue(result["self_plan"])
             self.assertNotIn("P2F-AnalysisOnly", result["prompt"])
             self.assertIn("【5D】", result["prompt"])

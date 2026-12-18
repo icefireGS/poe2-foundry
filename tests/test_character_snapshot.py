@@ -125,10 +125,43 @@ class SnapshotTests(unittest.TestCase):
             self.assertIsNone(ep.snapshot(msgs))
             self.assertIsNone(bd.view(None, dict(kind="target", marker=marker)))
 
+    def test_one_click_refreshes_even_when_cache_is_recent(self):
+        import p2f_shopping_list as sl
+        old = self.make()
+        data = {
+            "GetRoleInfo": {"role": {"name":"A","account_name":"secret","role_id":"private","level":75}},
+            "GetRoleKeyData": {"data":{"spirit":100}},
+            "GetSkills": {"skills":[{"baseType":"新技能"}]},
+            "GetEquipments": {"equipments":[{"baseType":"头盔","inventoryId":"Helm"}]},
+            "GetTalentTree": {"talent_tree":{"hashes":list(range(1,101))}},
+            "GetJewels": {},
+        }
+        with patch.object(wg, "_post_wegame", side_effect=lambda endpoint, q: data[endpoint]):
+            item = bi.import_with_settings(None, dict(url="", budget=""), direct=True)
+        frame = cs.pin(None, [dict(role="user",content=item["prompt"])])
+        self.assertNotEqual(frame["character_snapshot"], old["character_snapshot"])
+        self.assertEqual(frame["overview"]["level"], 75)
+        self.assertEqual(wg.load_saved_my_character()["character_snapshot"],frame["character_snapshot"])
+        token = cs.ACTIVE.set(frame)
+        try:
+            ch = sl._load_my_character_full()
+            self.assertEqual(ch["level"],75)
+            self.assertEqual(ch["character_fetched_at"],frame["overview"]["fetched_at"])
+            self.assertEqual(ch["character_snapshot"],frame["character_snapshot"])
+        finally:
+            cs.ACTIVE.reset(token)
+        cached = wg.MY_CHAR_FILE.read_bytes()
+        with patch.object(wg, "_post_wegame", side_effect=TimeoutError()):
+            with self.assertRaisesRegex(ValueError,"未使用旧快照"):
+                bi.import_with_settings(None, dict(url="",budget="9D"),direct=True)
+        self.assertEqual(wg.MY_CHAR_FILE.read_bytes(),cached)
+
     def test_compare_target_and_mine_are_separate(self):
         self.make()
         old = wg.MY_CHAR_FILE.read_bytes()
-        item = self.import_target(wegame_mode="target", compare_my_char=True, auto_send=False)
+        with patch.object(wg, "fresh_for_plan", return_value=wg.load_saved_my_character()) as sync:
+            item = self.import_target(wegame_mode="target", compare_my_char=True, auto_send=False)
+            sync.assert_called_once_with(None)
         self.assertFalse(item["auto_send"])
         msgs = [{"role": "user", "content": item["prompt"]}]
         self.assertEqual(cs.pin(None, msgs)["overview"]["name"], "A")

@@ -356,7 +356,13 @@ def view(db, body):
         if data and data.get("ok"):
             if key:
                 data = complete_my_jewels(data)
-            out = character_sheet(data, "国服快照", body.get("preferred",""))
+            out = character_sheet(data, "本轮国服快照" if key else "国服快照", body.get("preferred",""))
+            if key:
+                latest = wg.load_saved_my_character(refresh=False)
+                if latest.get("ok") and latest.get("character_snapshot") != key:
+                    ov = latest.get("overview") or {}
+                    hint = f"当前显示历史对话快照。已绑定角色 Lv.{ov.get('level')}，同步时间 {ov.get('fetched_at')}。一键生成会重新同步。"
+                    out["warning"] = " ".join(filter(None, (out.get("warning"), hint)))
             if data.get("jewel_supplement"):
                 out["notes"].append("原快照缺少部分珠宝详情，已从装备、技能、天赋和面板一致的本人快照补齐。")
     elif kind == "target":

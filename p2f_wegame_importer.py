@@ -794,6 +794,43 @@ def format_wegame_character_markdown(parsed: dict[str, Any], *, target=False) ->
     return "\n".join(lines)
 
 
+def fresh_for_plan(db=None, *, optional=False):
+    """Require a live, verified response. Never turn a cached fallback into a new plan."""
+    import p2f_snapshot_integrity as integrity
+    import tempfile
+
+    if optional and not MY_CHAR_FILE.exists():
+        return None
+    saved = load_saved_my_character(db=db, refresh=False)
+    ov = saved.get("overview") or {}
+    link = ov.get("share_url") or ov.get("share_code")
+    if not saved.get("ok") or not link:
+        raise ValueError("请在设置中心绑定有效的国服角色分享链接后再生成方案。")
+    try:
+        fresh = fetch_and_parse_wegame_character(link, db=db, save_as_mine=False)
+    except Exception as exc:
+        raise ValueError("WeGame 刷新我的角色失败，已停止生成，未使用旧快照。请重试或检查分享链接。") from exc
+    now = fresh.get("overview") or {}
+    if not fresh.get("ok") or any(ov.get(k) and ov[k] != now.get(k) for k in ("name", "account")):
+        raise ValueError("刷新返回的角色与绑定角色不符，请在设置中心核对。")
+    raw = fresh.get("raw") or {}
+    if not now.get("level") or not all(raw.get(k) for k in ("stats", "equipment", "skills")):
+        raise ValueError("WeGame 未返回完整的角色面板、装备或技能，已停止生成，请重试。")
+    integrity.require(integrity.status(fresh))
+    snapshots.carry_confirmations(saved, fresh)
+    fresh["character_snapshot"] = snapshots.save(fresh, fresh.pop("raw"))
+    fresh["markdown"] = format_wegame_character_markdown(fresh)
+    latest = load_saved_my_character(db=db, refresh=False)
+    if latest.get("character_snapshot") != saved.get("character_snapshot") or latest.get("overview") != ov:
+        raise ValueError("生成期间角色绑定发生变化，请重新生成。")
+    for path, text in ((MY_CHAR_MD_FILE, fresh["markdown"]),
+                       (MY_CHAR_FILE, json.dumps(fresh, ensure_ascii=False, indent=2))):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+            tmp.write(text)
+        Path(tmp.name).replace(path)
+    return fresh
+
+
 def load_saved_my_character(db: Any = None, refresh: bool = False) -> dict[str, Any]:
     """读取本地已保存的「我的国服当前角色」；若 refresh=True 且保存了 share_url，则实时向 WeGame 重新拉取最新进度！"""
     if not MY_CHAR_FILE.exists():

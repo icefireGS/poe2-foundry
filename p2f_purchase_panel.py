@@ -2065,6 +2065,8 @@ def create(
         "observedStats": char.get("panelStats") or {},
         "tier": tier,
         "character": char.get("name", ""),
+        "character_snapshot": char.get("character_snapshot"),
+        "character_fetched_at": char.get("character_fetched_at"),
         "build": build,
         "paid": {},
         "retired": [],
@@ -2292,6 +2294,15 @@ def view(s):
     }
     if not s:
         return result
+    result["snapshotLevel"] = s.get("level")
+    result["snapshotTime"] = s.get("character_fetched_at")
+    if s.get("character"):
+        import p2f_wegame_importer as wg
+        latest = wg.load_saved_my_character(refresh=False)
+        ov = latest.get("overview") or {}
+        if latest.get("ok") and (s.get("level") != ov.get("level") or s.get("character") != ov.get("name")
+                or (s.get("character_snapshot") and latest.get("character_snapshot") != s["character_snapshot"])):
+            result["otherSnapshot"] = dict(level=ov.get("level"), time=ov.get("fetched_at"))
     result["finalTree"] = s.get("final_tree")
     result["treeStatus"] = JOBS.get(s["rev"], "")
     result["treeError"] = s.get("tree_error", "")

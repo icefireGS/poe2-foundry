@@ -201,7 +201,7 @@
        prefEditor(s.rev?s.preferences:s.nextPreferences)+floorEditor(s.rev?s.floors:s.nextFloors)+
        '<details><summary>现穿未封顶总抗 · 选填</summary><small>填写面板总抗，含生效部分。留空使用 WeGame 数据。</small><div class="pa">'+
        Object.keys(elements).map(k=>'<label>'+elements[k]+' <input type="number" step="1" style="width:65px" data-res="'+k+'" value="'+esc(resist?.[k])+'">%</label>').join('')+
-       '</div></details><div class="submit">'+(locked?'天赋已锁定或正在计算，请先返回采购。':'<small>'+(s.rev?'重新查询未锁定部位，更新本单':'当前没有采购单')+'</small>'+button('scope',s.rev?'应用条件并重新查价':'保存默认条件','','primary'))+'</div></div>';
+       '</div></details><div class="submit">'+(locked?'天赋已锁定或正在计算，请先返回采购。':'<small>'+(s.rev?'沿用本单角色，重新查询未锁定部位':'当前没有采购单')+'</small>'+button('scope',s.rev?'应用条件并重新查价':'保存默认条件','','primary'))+'</div></div>';
    }else if(s.rev){
      if(s.previousArchived)html+='<small>上一单已归档，已付款不计入本单预算。</small>';
      html+='<div class="pc"><div class="ph"><b>'+esc(s.build||'装备采购')+'</b><small>'+esc(s.planScope.join(' / ')||'按构筑')+' · 1 D ≈ '+esc(s.div)+' E</small></div>'+
@@ -210,9 +210,11 @@
      html+='<div class="ph"><span>采购方向 · '+esc(s.goals?.[s.goal]||'均衡')+' <small>'+esc(s.goalSource)+'</small></span>'+
        (!s.finalTree&&!s.treeStatus?'<div class="pa">'+goalSelect('active-goal',s.goalRequest)+depthSelect('active-depth',s.searchDepth)+button('replan','应用条件并重新查价')+'</div>':'')+'</div>';
      if(!s.finalTree&&!s.treeStatus)html+=prefEditor(s.preferences)+floorEditor(s.floors);
+     if(s.snapshotLevel)html+='<div><small>本单角色 · Lv.'+esc(s.snapshotLevel)+' · '+esc(s.snapshotTime||'旧单未记录同步时间')+'</small></div>';
+     if(s.otherSnapshot)html+=note('当前绑定快照为 Lv.'+s.otherSnapshot.level+'（'+s.otherSnapshot.time+'）。本单重新查价沿用建单时的角色，使用最新角色请一键生成新方案。');
      if(s.lastRefresh){
        const r=s.lastRefresh;
-       html+='<small>最近查价 '+esc(r.time)+' · 更新 '+r.count+'/'+r.total+' 个部位'+(r.empty?.length?' · 主查无可用挂单 '+r.empty.map(esc).join(' / '):'')+(r.failed?.length?' · 查价失败，已排除旧挂单 '+r.failed.map(esc).join(' / '):'')+(r.cached?.length?' · 历史缓存 '+r.cached.map(esc).join(' / '):'')+'</small>';
+       html+='<small>市集查价 '+esc(r.time)+' · 更新 '+r.count+'/'+r.total+' 个部位'+(r.empty?.length?' · 主查无可用挂单 '+r.empty.map(esc).join(' / '):'')+(r.failed?.length?' · 查价失败，已排除旧挂单 '+r.failed.map(esc).join(' / '):'')+(r.cached?.length?' · 历史缓存 '+r.cached.map(esc).join(' / '):'')+'</small>';
      }
      if(s.weightPools?.categories){
        const {slots,categories}=s.weightPools;

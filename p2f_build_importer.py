@@ -1583,7 +1583,7 @@ def self_plan(db, payload):
 
     if str(payload.get("pob_code") or "").strip():
         raise ValueError("自身优化使用已绑定的角色，请清空目标 PoB 码。")
-    mine = wg.load_saved_my_character(db=db, refresh=False)
+    mine = wg.fresh_for_plan(db)
     key = mine.get("character_snapshot")
     if not mine.get("ok") or not key:
         raise ValueError("请先在设置中心绑定并同步我的国服角色，或填写参考 BD。")
@@ -1672,10 +1672,12 @@ def wegame_target(db, payload, *, chat=False):
     if supplement:
         prompt += "\n补充 PoB 资料，冲突时以 WeGame 目标角色为准。\n" + format_build_as_markdown(supplement)
     if payload.get("compare_my_char"):
-        mine = wg.load_saved_my_character(db=db, refresh=False)
-        if not mine.get("ok"):
-            raise ValueError("未绑定我的角色，请先同步自己的角色或取消对比。")
+        mine = wg.fresh_for_plan(db)
         prompt += "\n请对比以下我的角色，按当前等级给出转型和换装方案。\n" + wg.format_wegame_character_markdown(mine)
+    elif budget and not chat:
+        mine = wg.fresh_for_plan(db, optional=True)
+        if mine:
+            prompt += f"\n<!--P2F-Character:{mine['character_snapshot']}-->"
     ids = (data.get("passive_tree") or {}).get("node_ids") or []
     tree = {"kind": "target", "node_ids": ids, "label": label, "wegame_target": key,
             **{k: data["passive_tree"].get(k) for k in ("attr_choices", "asc_choices", "weapon_set_nodes")},
@@ -2103,10 +2105,13 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
 
     # 若用户在扩展中勾选了「同时对比我的国服角色」，自动附带实时刷新后的国服角色档案！
     my_char_tree_sync: dict[str, Any] | None = None
+    if not compare_my_char and payload.get("budget"):
+        mine = _wgi.fresh_for_plan(db, optional=True)
+        if mine:
+            final_prompt += f"\n<!--P2F-Character:{mine['character_snapshot']}-->"
     if compare_my_char:
+        my_c = _wgi.fresh_for_plan(db)
         try:
-            import p2f_wegame_importer as _wgi
-            my_c = _wgi.load_saved_my_character(db=db, refresh=True)
             if my_c.get("ok"):
                 my_md = my_c.get("markdown") or _wgi.format_wegame_character_markdown(my_c)
                 my_ov = my_c.get("overview") or {}
@@ -2179,7 +2184,7 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                     + my_md
                 )
         except Exception:
-            pass
+            final_prompt += "\n" + my_c["markdown"]
 
     # 构造自动同步天赋树数据：
     # - 若仅分析目标 BD（未勾选对比我的角色），直接同步目标 BD 满级树；

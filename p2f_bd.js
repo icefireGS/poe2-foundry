@@ -452,12 +452,14 @@
       if(purchaseGoal.value)payload.question+=' 采购方向采用'+purchaseGoal.selectedOptions[0].textContent+'。';
       if(buySlots?.length)payload.question+=' 允许按需采购'+buySlots.join('、')+'，范围内可保留现穿或空位，其他保留现穿。';
     }
-    btn.disabled=true;status.textContent='正在读取国服装备、技能和天赋…';
+    btn.disabled=true;status.textContent=(!payload.url||payload.compare_my_char||payload.budget)?'正在同步角色并校验装备、技能和天赋…':'正在读取目标构筑…';
     try{
       const data=await request('wegame_target',payload);
       if(occupied())throw Error('聊天已切换，请清空草稿后重试。');
+      cached=null;
       showImport(false);
       window.p2fApplyWeGameTarget(data.item);
+      refreshCharacter();
       fields.pob_code.value='';
       status.textContent='';
     }catch(err){status.textContent=err.message}
