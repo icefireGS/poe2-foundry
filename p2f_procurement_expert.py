@@ -3783,7 +3783,8 @@ def run_optimize_budget_purchase(
                   or e["slot"] in required or ("珠宝" in focus and panel.jewel_slot(e["slot"]))
                   or any(r.get("remaining") for r in offense_profile["purchase_bias"].get(e["slot"],{}).values())]
         plans = planner.prepare(active,offense_profile,xml,None if no_cap else budget_ex,
-                                dict(settings,profile=offense_profile))
+                                dict(settings, profile=offense_profile, worn=worn, floors=floors,
+                                     base={**cur_res, **settings.get("uncapped", {})}))
     retry_budget = {"remaining": 6}
 
     def collect_market(*args, **kwargs):

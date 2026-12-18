@@ -1094,6 +1094,22 @@ def prefer_worn(s, candidate, plans):
     return candidate
 
 
+def regular_control(s, plans):
+    """Keep a normal-market comparison when new targeted hits displace the whole shortlist."""
+    if not plans or not any(
+        key and b["lock"] is None and b["options"][key].get("replacement_probe")
+        for b, key in zip(s["bundles"], plans[0]["ids"])
+    ):
+        return
+    excluded = set(s["excluded"])
+    excluded.update(k for b in s["bundles"] for k, o in b["options"].items()
+                    if k and k not in s["paid"] and o.get("replacement_probe"))
+    alt = solve(dict(s, excluded=excluded))
+    if (alt and not alt["deferred"] and not alt["removed_rune_lines"] and not alt["res_gaps"]
+            and all(p["ids"] != alt["ids"] for p in plans)):
+        plans.append(alt)
+
+
 def single_upgrades(s, plans):
     """Re-solve promising measured swaps against worn gear and paid locks."""
     if s.get("goal") not in ("balanced", "offense", "defense"):
@@ -1167,6 +1183,7 @@ def verified_plan(s, p):
                 if s["budget"] is None or keep["total"] <= s["budget"]:
                     if not any(v["ids"]==keep["ids"] and v["total"]==keep["total"] for v in plans):
                         plans.append(keep)
+        regular_control(s, plans)
         single_upgrades(s, plans)
         # A low-cost feasible set can survive PoB verification when offensive picks fail.
         if (s.get("goal") != "cost" and len(plans) < depth.budget(s.get("profile")).final_plans
@@ -1419,7 +1436,7 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
                 p = alt
                 p["goal_notice"] = "优先方案会降低受保护指标，已改用通过 PoB 对比的均衡方案。"
     if (s.get("tree_context") or {}).get("seed") and p.get("pob"):
-        risks = evidence.tradeoffs(p["pob"].get("before", {}), p["pob"].get("after", {}))
+        risks = evidence.tradeoffs(p["pob"].get("before", {}), p["pob"].get("after", {}), confirm=True)
         if risks:
             p["unverified"] = True
             s["notice"] += "PoB 复核需确认取舍：" + "，".join(risks) + "。"

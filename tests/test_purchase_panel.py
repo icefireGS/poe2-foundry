@@ -342,6 +342,22 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(s["proposal"]["ids"], ["bare", "spirit"])
         self.assertLessEqual(self.fetch.call_count, 10)
 
+    def test_regular_market_control_preserves_locks_and_budget(self):
+        s = self.start(bundle("腰带", gear("paid", 20)),
+                       bundle("手套", gear("targeted", 60, quality=90, replacement_probe=True),
+                              gear("ordinary", 50, quality=70), gear("too_much", 95, quality=100)),
+                       required=["腰带", "手套"])
+        s["paid"] = {"paid": 200}
+        s["bundles"][0]["lock"] = "paid"
+        plans = [solve(s)]
+        self.assertEqual(plans[0]["ids"], ["paid", "targeted"])
+        panel.regular_control(s, plans)
+        self.assertEqual(plans[1]["ids"], ["paid", "ordinary"])
+        self.assertEqual(plans[1]["total"], 700)
+        self.assertEqual(s["excluded"], [])
+        panel.regular_control(s, plans)
+        self.assertEqual(len(plans), 2)
+
     def test_single_probe_competes_and_protects_movement(self):
         s = self.start(bundle("鞋子", gear("first", 40), gear("single", 10)),
                        bundle("手套", gear("gloves", 20)))
@@ -373,6 +389,10 @@ class PanelTests(unittest.TestCase):
         after = dict(stats=dict(ManaCost=0, LifeCost=20, SpiritUnreserved=-10))
         self.assertEqual(panel.evidence.tradeoffs(before, after), ["单次生命消耗 0 → 20", "剩余精魂 -10"])
         self.assertFalse(panel.evidence.tradeoffs(before, {}))
+        base = dict(main_skill="Ice Shot", dps_after=100, ehp_after=100)
+        repair = dict(base, dps_after=74, ehp_after=116)
+        self.assertFalse(panel.evidence.tradeoffs(base, repair))
+        self.assertIn("DPS -26.0%", panel.evidence.tradeoffs(base, repair, confirm=True)[0])
 
     def test_pob_rejects_cheapest_combination_and_tests_next(self):
         self.char["panelStats"] = {"生命": "1000"}

@@ -64,6 +64,7 @@ def capture(
     scope=None,
     buyer_level=None,
     bands=False,
+    replacement=None,
 ):
     data, entries, profile = targets(xml)
     if scope is not None:
@@ -149,6 +150,13 @@ def capture(
                         "max": maximum,
                     }
                     requests.append(tier)
+        focused = None
+        if replacement:
+            worn, totals = replacement
+            route = pe.planner.replacement_route(e, local["item_stats"], worn.get(slot), totals, {}, "balanced")
+            if route:
+                focused = pe.planner.query(raw, route, local["item_stats"], cap)
+                requests.append(focused)
         pool = {}
         for request in requests:
             file = folder / (
@@ -184,6 +192,8 @@ def capture(
                     json.dumps(page["listings"], ensure_ascii=False), "utf8"
                 )
             for item in json.loads(file.read_bytes()):
+                if request is focused and item["listing_id"] not in pool:
+                    item["replacement_probe"] = True
                 pool[item["listing_id"]] = item
             if not pool and request == base and request != raw:
                 requests.append(raw)

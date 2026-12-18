@@ -324,7 +324,9 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
             sum(lo < o["price_ex"] <= hi for _, o in offers)
             for lo, hi in ((0, div), (div, 5 * div), (5 * div, 25 * div))
         ]
-        for key, o in sorted(offers, key=lambda pair: -pair[1]["quality"])[:6]:
+        regular, focused = full.pe.planner.probe_order(offers)
+        report.setdefault("focused", {})[slot] = len(focused)
+        for key, o in regular[:6] + focused[:2]:
             token = "p" + str(len(probes))
             probes[token] = fitted(
                 xml, dict(s, bundles=[bundle]), {"ids": [key], "runes": []}
@@ -392,6 +394,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
                 if not plan:
                     break
                 plans.append(plan)
+            full.panel.regular_control(s, plans)
             full.panel.single_upgrades(s, plans)
             for plan in plans:
                 ids = [k for k in plan["ids"] if k]
@@ -480,7 +483,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
 
 
 @pc.warm_search
-def evaluate(low, high, folder, live, bands=False):
+def evaluate(low, high, folder, live, bands=False, replacement=False):
     xml, target, a, report = load_pair(low, high)
     _, worn, _ = full.targets(xml)
     scope = {
@@ -512,6 +515,8 @@ def evaluate(low, high, folder, live, bands=False):
         scope=scope,
         buyer_level=level,
         bands=bands,
+        replacement=({e["slot"]: dict(e, own=full.panel.sl._parse_mods_res_and_attrs(e["mods"]))
+                      for e in worn}, stats(a)) if replacement else None,
     )
     if not entries:
         raise ValueError("No overlapping rare slots")
@@ -534,14 +539,15 @@ def main():
         action="store_true",
         help="Add high-roll or defence queries in three divine price bands",
     )
+    parser.add_argument("--replacement", action="store_true")
     args = parser.parse_args()
     if len(args.pairs) % 2:
         parser.error("expected alternating low and high XML files")
     args.market.mkdir(parents=True, exist_ok=True)
     for low, high in zip(args.pairs[::2], args.pairs[1::2], strict=True):
-        result = evaluate(low, high, args.market, args.live, args.bands)
+        result = evaluate(low, high, args.market, args.live, args.bands, args.replacement)
         output = args.market / (
-            low.stem + "-" + high.stem + (".bands" if args.bands else ".verified")
+            low.stem + "-" + high.stem + (".replacement" if args.replacement else "") + (".bands" if args.bands else ".verified")
         )
         output.write_text(json.dumps(result, ensure_ascii=False, indent=2), "utf8")
         print(

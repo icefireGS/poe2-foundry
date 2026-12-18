@@ -257,6 +257,10 @@ def rate(s):
                 priority.append(best(lambda o: o["fit"]["reference"].get(k, 0)))
         if s["profile"].get("search_depth") == "high":
             priority.extend(k for k, _ in sorted(offers, key=lambda pair: -pair[1].get("quality", 0))[:12])
+        from p2f_search_planner import probe_order
+        regular, focused = probe_order(offers)
+        if regular and focused:
+            priority[:0] = [regular[0][0], focused[0][0]]
         groups.append((i, list(dict.fromkeys(priority))))
     if not groups or not seed or not s.get("xml"):
         return

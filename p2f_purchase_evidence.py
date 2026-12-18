@@ -112,7 +112,7 @@ def gain(ref, row):
     return tuple(100 * (row[k] / ref[k] - 1) for k in fields)
 
 
-def tradeoffs(before, after):
+def tradeoffs(before, after, *, confirm=False):
     """Only compare fields present on both native PoB rows."""
     a, b = (r.get("metrics") or r.get("stats") or {} for r in (before, after))
     issues = []
@@ -124,7 +124,7 @@ def tradeoffs(before, after):
     if b.get("SpiritUnreserved") is not None and b["SpiritUnreserved"] < 0:
         issues.append(f"剩余精魂 {b['SpiritUnreserved']:g}")
     delta = gain(before, after)
-    if delta and max(delta) < 0:
+    if delta and (max(delta) < 0 or (confirm and min(delta) <= -10 + 1e-9)):
         issues.append(f"DPS {delta[0]:+.1f}%、EHP {delta[1]:+.1f}%")
     return issues
 

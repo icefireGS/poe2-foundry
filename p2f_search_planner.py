@@ -405,6 +405,109 @@ def coverage_routes(s):
                 yield route[2], route[3]
 
 
+def probe_order(offers):
+    """Reserve distinct native probes for original and replacement searches."""
+    regular, focused = [], []
+    for key, item in offers:
+        (focused if item.get("replacement_probe") else regular).append((key, item))
+
+    def ranked(group):
+        return sorted(group, key=lambda pair: -pair[1].get("quality", 0))
+
+    return ranked(regular), ranked(focused)
+
+
+def replacement_route(entry, stats, worn, totals, floors, goal):
+    """One soft search per rare slot. Other searches can still compensate across slots."""
+    slot = entry["slot"]
+    if (
+        not worn
+        or not stats
+        or slot not in (*ARMOUR, *JEWELRY, "腰带")
+        or str(entry.get("rarity") or "rare").lower() != "rare"
+        or entry.get("weapon")
+        or entry.get("swap_role")
+        or pools.unique.special(entry.get("name"))
+    ):
+        return None
+    limits = rules.limits(entry)
+    mods = [
+        re.sub(r"^(?:\[[^\]]+\]\s*)+", "", str(m)).strip()
+        for m in worn.get("mods", [])
+        if not str(m).startswith(("[符文]", "Rune:"))
+    ]
+    anchors = {}
+    for line in mods:
+        for key, pattern in (
+            ("boots_ms", r"(?:(\d+)% increased Movement Speed|移动速度提高\s*(\d+)%)"),
+            ("spirit", r"\+(\d+)\s*(?:to Spirit|精魂)"),
+            ("life", r"\+(\d+)\s*(?:to maximum Life|生命上限)"),
+        ):
+            match = re.fullmatch(pattern, line, re.IGNORECASE)
+            if match:
+                anchors[key] = max(anchors.get(key, 0), int(match[1] or match[2]))
+        for key, cn, en in (
+            ("melee", "近战", "Melee"),
+            ("proj", "投射物", "Projectile"),
+            ("spell", "法术", "Spell"),
+            ("minion", "召唤生物", "Minion"),
+        ):
+            match = re.fullmatch(
+                rf"(?:\+(\d+) to Level of all {en} Skills|所有{cn}技能等级\s*\+(\d+))", line, re.IGNORECASE
+            )
+            if match:
+                anchors[f"plus_{key}_lv"] = int(match[1] or match[2])
+    own = worn.get("own") or {}
+    choices = []
+    for sid, row in stats.items():
+        key = row.get("key") or ""
+        roll = int(row.get("roll") or 0)
+        if not roll:
+            continue
+        weight = row.get("weight") or 0
+        if row.get("remaining"):
+            choices.append((12, sid, row.get("minimum") or max(1, int(roll * 0.55))))
+        if key in anchors and (key in ("boots_ms", "spirit", "life") or weight > 0):
+            choices.append((4 if key == "life" else 10, sid, min(roll, anchors[key])))
+        if key in ("resists", "chaos_res"):
+            for k, name in zip(("fire", "cold", "light", "chaos"), ("火焰", "冰霜", "闪电", "混沌")):
+                if not row["text"].startswith(name + "抗性") or totals.get(k) is None:
+                    continue
+                target = max(0 if k == "chaos" else 75, floors.get(k, 0))
+                missing = target - totals[k]
+                gap = missing + own.get(k, 0)
+                if gap > 0:
+                    choices.append(
+                        (
+                            6 + min(2, gap / roll) + (1 if missing > 0 else 0),
+                            sid,
+                            min(roll, max(1, round(gap))),
+                        )
+                    )
+        elif weight > 0 and key and key not in RES and key not in anchors:
+            defensive = key in DEF or key in ("life", "block", "deflect")
+            boost = 1.3 if goal in ("offense", "defense") and (goal == "defense") == defensive else 1
+            choices.append((min(3.9, weight * boost), sid, max(1, int(roll * 0.72))))
+    selected = {}
+    if not choices or max(choices)[0] < 4:
+        return None
+    for score, sid, minimum in sorted(choices, reverse=True):
+        if sid not in selected and rules.fits([*selected, sid], stats, limits):
+            selected[sid] = minimum
+        if len(selected) == 3:
+            break
+    if selected:
+        return {
+            "name": "现穿与缺口",
+            "ids": tuple(selected),
+            "minimums": selected,
+            "loose": False,
+            "score": max(choices)[0],
+            "sort": "",
+            "caps": limits,
+        }
+
+
 def prepare(entries, profile, xml, cap, state=None):
     entries = list(entries)
     standard = {}
@@ -412,10 +515,25 @@ def prepare(entries, profile, xml, cap, state=None):
         low = dict(profile, search_depth="low")
         standard = prepare(entries, low, xml, cap, dict(state or {}, profile=low))
     plans = {}
+    ctx = state or {}
+    worn = dict(ctx.get("worn") or {})
+    for b in ctx.get("bundles", []):
+        if b.get("options"):
+            worn[b["slot"]] = b["options"].get("")
+    totals = dict(ctx.get("base") or {})
+    for b in ctx.get("bundles", []):
+        if b.get("lock"):
+            for k, v in b["options"][b["lock"]].get("delta", {}).items():
+                totals[k] = totals.get(k, 0) + v
     for e in entries:
         slot = e["slot"]
         local = pools.for_item(profile, e, slot)
         rows = routes(e, local)
+        extra = replacement_route(
+            e, local.get("item_stats"), worn.get(slot), totals, ctx.get("floors", {}), profile.get("goal")
+        )
+        if extra:
+            rows.insert(0, extra)
         if rows:
             plans[slot] = (rows, local["item_stats"])
     warning = ""
@@ -437,6 +555,7 @@ def prepare(entries, profile, xml, cap, state=None):
         ordered_rows = sorted(rows, key=lambda r: -r["score"])
         first = []
         for match in (
+            lambda r: r["name"] == "现穿与缺口",
             lambda r: r["name"].startswith("需求"),
             lambda r: True,
             lambda r: r["sort"] and r["sort"] != "price",
@@ -465,7 +584,9 @@ def query(base, route, stats, cap, factor=0.55):
     for sid in route["ids"]:
         r = stats[sid]
         f = {"id": sid}
-        if r.get("remaining") and r.get("minimum") is not None:
+        if sid in route.get("minimums", {}):
+            f["value"] = {"min": max(route["minimums"][sid], r.get("minimum") or 0)}
+        elif r.get("remaining") and r.get("minimum") is not None:
             f["value"] = {"min": r["minimum"]}
         elif not route["loose"] and r.get("roll", 0) >= 1 and r.get("key"):
             f["value"] = {"min": max(1, int(r["roll"] * factor))}
@@ -535,7 +656,7 @@ def explore(base, plan, fetch, cap, goal, unavailable, worn):
             if not key or key in unavailable:
                 continue
             if key not in pool:
-                pool[key] = o
+                pool[key] = dict(o, replacement_probe=True) if route and route.get("minimums") else o
                 added += 1
             if (
                 not o.get("wearable_lvl_ok", True)
@@ -594,6 +715,10 @@ def explore(base, plan, fetch, cap, goal, unavailable, worn):
             limit += 1
         # Cheap crowded pages get a higher roll floor, empty/overpriced ones a softer one.
         # Duplicate pages relinquish their refinement to another family.
+        if route.get("minimums"):
+            if not valid and factor == .55 and len(route["ids"]) > 1:
+                queue.insert(1, (dict(route, ids=route["ids"][:-1], name="保留现穿核心"), .42))
+            continue
         if factor == 0.55 and route["ids"] and not route["loose"]:
             if not valid:
                 # Prefer dropping the weakest affix to retrying an impossible intersection.

@@ -32,9 +32,65 @@ class PlannerTests(unittest.TestCase):
         self.fetch = Mock(side_effect=pages)
         return planner.explore(BASE, PLAN, self.fetch, 20, "balanced", {"excluded"}, 40)
 
+    def test_replacement_search_uses_real_deficit_and_preserves_speed(self):
+        stats = {
+            "speed": dict(stat("boots_ms", 1, "speed"), roll=35),
+            "fire": dict(stat("resists", 1, "fire"), text="火焰抗性 +40%", roll=40),
+            "cold": dict(stat("resists", 1, "cold"), text="冰霜抗性 +40%", roll=40),
+        }
+        worn = {
+            "mods": ["[渎灵]30% increased Movement Speed", "[符文]5% increased Movement Speed"],
+            "own": {"fire": 30, "cold": 30},
+        }
+        state = {"base": {"fire": 85, "cold": 140}, "worn": {"鞋子": worn}}
+        plan = planner.prepare([{"slot": "鞋子"}], {"item_stats": stats}, "", 20, state)["鞋子"]
+        route = plan["rows"][0]
+        self.assertEqual(route["minimums"], {"speed": 30, "fire": 20})
+        payload = planner.query(BASE, route, stats, 20)
+        self.assertEqual(
+            payload["query"]["filters"]["req_filters"], BASE["query"]["filters"]["req_filters"]
+        )
+        self.assertEqual(payload["query"]["stats"][0]["filters"][0]["value"]["min"], 30)
+        self.assertNotIn("stats", BASE["query"])
+        state["bundles"] = [{"slot": "腰带", "lock": "b", "options": {"b": {"delta": {"fire": 25}}}}]
+        refreshed = planner.prepare([{"slot": "鞋子"}], {"item_stats": stats}, "", 20, state)["鞋子"]
+        self.assertEqual(refreshed["rows"][0]["minimums"], {"speed": 30})
+
+    def test_replacement_does_not_override_preferences_or_unique(self):
+        stats = {
+            "skill": dict(stat("plus_melee_lv", 2, "level"), roll=3),
+            "spirit": dict(stat("spirit", 1, "resource"), roll=50, minimum=45, remaining=1),
+            "other": dict(stat("flat_fire", 1, "level"), roll=40),
+        }
+        worn = {"mods": ["所有近战技能等级 +2", "+35 精魂"]}
+        for rarity in ("rare", "unique"):
+            route = planner.replacement_route(
+                {"slot": "项链", "rarity": rarity}, stats, worn, {}, {}, "balanced"
+            )
+            if rarity == "unique":
+                self.assertIsNone(route)
+            else:
+                self.assertEqual(route["minimums"], {"skill": 2, "spirit": 45})
+
+    def test_replacement_search_falls_back_and_reserves_regular_probes(self):
+        route = dict(PAIR, name="现穿与缺口", minimums={"a": 70, "b": 30})
+        pages = [
+            {"total": 1, "listings": [GOOD]},
+            {"total": 0, "listings": []},
+            {"total": 1, "listings": [dict(GOOD, listing_id="cheap", quality=80)]},
+        ]
+        fetch = Mock(side_effect=pages)
+        result = planner.explore(BASE, dict(PLAN, rows=[route]), fetch, 20, "balanced", set(), 40)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(
+            fetch.call_args.args[0]["query"]["stats"][0]["filters"], [{"id": "a", "value": {"min": 70}}]
+        )
+        base, extra = planner.probe_order((o["listing_id"], o) for o in result["listings"])
+        self.assertEqual((base[0][0], extra[0][0]), ("new", "cheap"))
+
     def test_depth_increases_shared_and_single_slot_search(self):
         for count, expected in [(1, (5, 12)), (8, (18, 42))]:
-            entries = [dict(slot=f"珠宝(孔{n})") for n in range(count)]
+            entries = [{"slot": f"珠宝(孔{n})"} for n in range(count)]
             for depth, limit in zip(("low", "high"), expected):
                 plans = planner.prepare(entries, {"item_stats": STATS, "search_depth": depth}, "", 20)
                 shared = next(iter(plans.values()))["shared"]
