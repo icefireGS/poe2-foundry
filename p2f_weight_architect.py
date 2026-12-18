@@ -693,6 +693,16 @@ def _synthesize_via_llm(
         "user_preference": user_preference,
     }
 
+    if (pob_data or {}).get("spirit_audit"):
+        # Neither an exported reservation deficit nor a hypothetical quest reward
+        # is a shopping requirement for the buyer.
+        brief["pob_stats"].pop("SpiritUnreserved", None)
+        if isinstance(brief.get("target_reference"), dict):
+            brief["target_reference"] = {
+                k: v for k, v in brief["target_reference"].items()
+                if k not in ("Spirit", "SpiritUnreserved")
+            }
+        brief["target_spirit"] = "目标精魂仅用于机制分析，采购缺口只依据买家实穿、已核实启用的技能和用户要求。"
     if current and current.get("ok"):
         brief["current_wegame"] = {k: current.get(k) for k in (
             "character_snapshot", "stats", "skill_groups", "equipped_items", "jewels", "passive_tree", "refresh_warning"

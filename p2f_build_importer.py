@@ -493,6 +493,44 @@ def spirit_export(root, stats):
             "quest_flags": flags}
 
 
+def ninja_spirit_calc(xml, audit):
+    """Run the unchanged build and a reward-only control in one PoB process."""
+    import p2f_pob_calc as pc
+    import p2f_quest_panel as quests
+
+    calc = {}
+    raw = audit.get("export", {})
+    try:
+        negative = float(raw.get("SpiritUnreserved", 0)) < 0
+    except (ValueError, TypeError):
+        negative = False
+    if negative:
+        control = ET.fromstring(xml)
+        quests.apply(control, dict.fromkeys(quests.SPIRIT, True))
+        calc = pc.batch_what_if_pob_xml(xml, [
+            {"id": "rewards", "xml": ET.tostring(control, encoding="unicode")}
+        ], timeout_sec=18)
+        if calc.get("ok"):
+            trial = (calc.pop("batch", {}) or {}).get("rewards", {})
+            st = trial.get("stats", {})
+            base = calc.get("stats", {})
+            if (base.get("P2FWeaponSet") and calc.get("main_skill") and
+                    st.get("P2FWeaponSet") == base.get("P2FWeaponSet") and
+                    trial.get("main_skill") == calc.get("main_skill") and
+                    all(st.get(k) is not None for k in ("Spirit", "SpiritUnreserved"))):
+                audit["reward_control"] = {k: st[k] for k in ("Spirit", "SpiritUnreserved")}
+        if "reward_control" not in audit:
+            audit["control_failed"] = True
+    if not calc.get("ok"):
+        calc = pc.calculate_pob_xml_isolated(xml, timeout_sec=18)
+    if calc.get("ok"):
+        stats = calc.get("stats", {})
+        audit["local"] = {k: stats[k] for k in ("Spirit", "SpiritUnreserved") if k in stats}
+        audit["weapon_set"] = stats.get("P2FWeaponSet")
+        audit["reservations"] = calc.get("spirit_reservations", [])
+    return calc
+
+
 def spirit_note(audit):
     if not audit:
         return ""
@@ -513,7 +551,21 @@ def spirit_note(audit):
     if all(flags.get(k) == "false" for k in SPIRIT):
         notes.append("导出中三项剧情精魂奖励全部关闭，实际完成情况未知")
     elif not all(flags.get(k) in ("true", "false") for k in SPIRIT):
-        notes.append("剧情精魂奖励记录不完整")
+        notes.append("未写全任务开关，不能据此判定未领取")
+    if audit.get("reservations"):
+        rows = audit["reservations"]
+        detail = "、".join(f"{r['skill']} {r['amount']:g}" for r in rows)
+        notes.append(f"武器组 {audit.get('weapon_set') or '?'} 的 PoB 技能保留明细为 {detail}")
+        if None not in local and sum(r["amount"] for r in rows) != local[0] - local[1]:
+            notes.append("技能明细与面板保留未对齐，不能按明细合计采购")
+    if ctrl := audit.get("reward_control"):
+        notes.append(f"仅假设三项任务已完成，PoB 剩余精魂 {ctrl['SpiritUnreserved']:g}")
+        if ctrl["SpiritUnreserved"] < 0:
+            notes.append("任务奖励仍不足，先核实哪些技能同时启用及其辅助保留")
+        elif local[1] is not None and local[1] < 0:
+            notes.append("任务状态足以改变可行性，须核实后再决策")
+    elif audit.get("control_failed"):
+        notes.append("任务对照未完成")
     try:
         if any(float(a) != float(b) for a, b in zip(raw, local) if a is not None and b is not None):
             notes.append("两次结果不一致，核对武器组、启用技能和保留倍率")
@@ -1739,7 +1791,7 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 except Exception:
                     pass
 
-                calc_res = _pc.calculate_pob_xml_isolated(patched_xml, timeout_sec=18)
+                calc_res = ninja_spirit_calc(patched_xml, parsed_pob["spirit_audit"])
                 all_dps = (calc_res.get("all_skills_dps") or []) if calc_res.get("ok") else []
                 dps_by_grp = {int(r["group"]): r for r in all_dps if isinstance(r, dict) and r.get("group")}
 
@@ -1790,10 +1842,6 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 # 用修补后的 PoB2 实算主面板同步覆盖顶部旧 <PlayerStat>，彻底消除“两套护甲/EHP/攻速打架”！
                 if calc_res.get("ok") and isinstance(calc_res.get("stats"), dict):
                     st_sync = calc_res["stats"]
-                    if "spirit_audit" in parsed_pob:
-                        parsed_pob["spirit_audit"]["local"] = {
-                            k: st_sync[k] for k in ("Spirit", "SpiritUnreserved") if k in st_sync
-                        }
                     synced_top: dict[str, Any] = {}
                     for k_s in (
                         "TotalDPS", "CombinedDPS", "Speed", "CritChance", "CritMultiplier", "HitChance",

@@ -512,8 +512,13 @@ def patch_pob_xml_with_frontend(
                         "includeInFullDPS": "nil",
                     },
                 )
+                if fsg.get("weapon_sets") is not None:
+                    from p2f_weapon_sets import binding_ids
+                    sets = binding_ids(fsg["weapon_sets"])
+                    for group_id in (1, 2, 3):
+                        sg_el.set(f"set{group_id}", str(group_id in sets).lower())
                 added_any = False
-                for g in gems_in:
+                for gem_index, g in enumerate(gems_in):
                     raw_nm = str(g.get("raw_name") or "").strip()
                     if not raw_nm:
                         # 从 "剔骨 (Eviscerate)" 括号提取英文名
@@ -523,6 +528,9 @@ def patch_pob_xml_with_frontend(
                     hit = gems_idx.get(raw_nm.lower())
                     if not hit and raw_nm.lower().endswith(" support"):
                         hit = gems_idx.get(raw_nm.lower()[:-8].strip())
+                    if not hit and gem_index == 0:
+                        # A linked gem must never become the active skill on a lookup miss.
+                        break
                     if hit:
                         lv = str(g.get("level") or "").strip()
                         if not lv.isdigit():
@@ -548,10 +556,15 @@ def patch_pob_xml_with_frontend(
                         )
                         added_any = True
                 # 若整个组都没在 Gems.lua 命中且旧 PoB 里有对应组，回退保留旧宝石
-                if not added_any and first_raw in old_by_first:
-                    for og in old_by_first[first_raw].findall("Gem"):
-                        sg_el.append(og)
-                        added_any = True
+                if not added_any and first_raw in old_by_first and not any(
+                    row.get("pob_group_idx") for row in fe_skill_groups
+                ):
+                    container.remove(sg_el)
+                    container.append(old_by_first[first_raw])
+                    added_any = True
+                if not added_any:
+                    sg_el.set("enabled", "false")
+                    notes.append(f"主技能未识别，保留空组且不计算辅助保留：{first_raw}")
                 if added_any:
                     patched_cnt += 1
             notes.append(f"已同步补全 {patched_cnt}/{len(fe_skill_groups)} 组前端 1.0 技能到 PoB2 计算引擎（组号与档案 1-to-1 对齐）")
@@ -774,6 +787,24 @@ local function purchase_group(build, xml, fallback)
     return found or fallback
 end
 
+-- Read calculated reservation per active skill before the main-group sweep moves on.
+local function spirit_trace(build)
+    local env = build.calcsTab and build.calcsTab.mainEnv
+    local player = env and env.player
+    local rows = {{}}
+    for _, skill in ipairs(player and player.activeSkillList or {{}}) do
+        local data = skill.skillData or {{}}
+        local amount = data.SpiritReservedBase
+        if type(amount) == "number" and amount > 0 and amount < math.huge and
+            (skill.actor == player or data.reservesInAllWeaponSets) then
+            local effect = skill.activeEffect and skill.activeEffect.grantedEffect
+            local name = effect and effect.name or "?"
+            table.insert(rows, '{{"skill":' .. json_escape(name) .. ',"amount":' .. tostring(amount) .. '}}')
+        end
+    end
+    return '[' .. table.concat(rows, ',') .. ']'
+end
+
 local function calc_file(p, sweep_all)
     local xml = read_xml(p)
     __mainObject__.main:SetMode("BUILD", false, "P2FCalc", xml)
@@ -788,6 +819,8 @@ local function calc_file(p, sweep_all)
     end
     local mainName, statsJson, tdps0, cdps0 = extract_snapshot(build)
     local chosenGrp = initGrp
+    local reserved = spirit_trace(build)
+    local bestReserved = reserved
 
     local allParts = {{}}
     local bestGrp = initGrp
@@ -817,6 +850,7 @@ local function calc_file(p, sweep_all)
                     bestGrp = idx
                     bestName = gn
                     bestStats = gs
+                    bestReserved = spirit_trace(build)
                 end
             end
         end
@@ -825,6 +859,7 @@ local function calc_file(p, sweep_all)
             chosenGrp = bestGrp
             mainName = bestName
             statsJson = bestStats
+            reserved = bestReserved
         elseif initGrp ~= build.mainSocketGroup then
             build.mainSocketGroup = initGrp
             build.buildFlag = true
@@ -832,7 +867,7 @@ local function calc_file(p, sweep_all)
         end
     end
 
-    return '{{"main_skill": ' .. json_escape(mainName) .. ', "main_skill_group": ' .. tostring(chosenGrp) .. ', "stats": ' .. statsJson .. ', "all_skills_dps": [' .. table.concat(allParts, ", ") .. ']}}'
+    return '{{"main_skill": ' .. json_escape(mainName) .. ', "main_skill_group": ' .. tostring(chosenGrp) .. ', "stats": ' .. statsJson .. ', "spirit_reservations": ' .. reserved .. ', "all_skills_dps": [' .. table.concat(allParts, ", ") .. ']}}'
 end
 
 local base_json = calc_file({json.dumps(xml_base_path)}, true)
@@ -922,6 +957,7 @@ return '{"probe":[' .. table.concat(results, ",") .. ']}'
         "main_skill_group": parsed["base"].get("main_skill_group"),
         "stats": parsed["base"].get("stats", {}),
         "all_skills_dps": parsed["base"].get("all_skills_dps", []),
+        "spirit_reservations": parsed["base"].get("spirit_reservations", []),
     }
     if "modified" in parsed:
         b_st = out["stats"]

@@ -66,6 +66,21 @@ class WeaponSets(unittest.TestCase):
         self.assertEqual(expert.selected(root, 1).get("set3"), "true")
         self.assertEqual(len(root.findall("Skills/SkillSet")[0]), 0)
 
+    def test_frontend_group_does_not_promote_support_or_lose_binding(self):
+        from unittest.mock import patch
+
+        original = bi._parse_pob_xml(XML, None)["skill_groups"]
+        gem = dict(name="Clarity", gemId="c", skillId="c", variantId="c")
+        missing = dict(gems=[dict(raw_name="Unknown"), dict(raw_name="Clarity")])
+        bound = dict(gems=[dict(raw_name="Example")], weapon_sets=[2])
+        idx = {"gems": {"clarity": gem, "example": dict(gem, name="Example")}}
+        with patch.object(pc, "get_pob2_gem_and_skill_index", return_value=idx):
+            result, _ = pc.patch_pob_xml_with_frontend(XML, fe_skill_groups=original + [missing, bound])
+        root = ET.fromstring(result)
+        self.assertIsNone(root.findall(".//Skill")[-2].find("Gem"))
+        self.assertEqual(root.findall(".//Skill")[-2].get("enabled"), "false")
+        self.assertEqual(ws.bindings(expert.selected(root, 4)), {1: False, 2: True, 3: False})
+
     def test_preserve_regular_specialized_nodes(self):
         root = ET.fromstring(opt.variant(XML, {"1", "2", "3"}, set(), {}))
         self.assertEqual(ws.nodes(ws.spec(root)), {"set2": ["2"], "set3": ["3"]})

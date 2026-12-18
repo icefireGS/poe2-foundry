@@ -23,6 +23,28 @@ class QuestPanel(unittest.TestCase):
         self.assertNotIn("全部关闭", spirit_note(spirit_export(root, stats)))
         self.assertEqual(spirit_note(spirit_export(root, {})), "")
 
+    def test_ninja_control_does_not_replace_base_or_infer_purchases(self):
+        import p2f_build_importer as bi
+        import p2f_pob_calc as pc
+
+        xml = "<PathOfBuilding><Build/></PathOfBuilding>"
+        audit = bi.spirit_export(ET.fromstring(xml), {"Spirit": "13", "SpiritUnreserved": "-77"})
+        def calc(original, scenarios, **kwargs):
+            self.assertEqual(original, xml)
+            self.assertEqual(len(scenarios), 1)
+            inputs = ET.fromstring(scenarios[0]["xml"]).findall(".//Input")
+            self.assertEqual({v.get("name") for v in inputs if v.get("boolean") == "true"}, set(q.SPIRIT))
+            return dict(ok=True, main_skill="Ice Shot", stats=dict(Spirit=13, SpiritUnreserved=-77, P2FWeaponSet=1),
+                        spirit_reservations=[dict(skill="Example", amount=90)],
+                        batch=dict(rewards=dict(main_skill="Ice Shot",
+                                   stats=dict(Spirit=113, SpiritUnreserved=23, P2FWeaponSet=1))))
+        with patch.object(pc, "batch_what_if_pob_xml", side_effect=calc):
+            result = bi.ninja_spirit_calc(xml, audit)
+        self.assertEqual(result["stats"]["SpiritUnreserved"], -77)
+        self.assertEqual(audit["reward_control"]["SpiritUnreserved"], 23)
+        self.assertIn("Example 90", bi.spirit_note(audit))
+        self.assertIn("核实后", bi.spirit_note(audit))
+
     def test_verified_only(self):
         char = dict(
             panelStats={"精魂": 100, "生命": 1589, "魔力": 460},
