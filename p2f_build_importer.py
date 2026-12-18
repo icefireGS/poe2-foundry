@@ -116,8 +116,8 @@ MY_CHAR_TOOL_SCHEMA: dict[str, Any] = {
         "parameters": {
             "type": "object",
             "properties": {
-                "section": {"type":"string", "enum":list(character_data.SECTIONS), "description":"读取本轮角色快照。raw_ 为国服脱敏源结构，原始 socket 从0开始。target_ 为独立的目标 PoB 文件数据，不能借用其孔数。"},
-                "index": {"type":"integer","minimum":1,"description":"忍者网 target_raw_* 和网页分区按页读取，其他列表按记录读取，从1开始。技能按组号查，避免超长被截断。"},
+                "section": {"type":"string", "enum":list(character_data.SECTIONS), "description":"读取本轮角色快照。audit 复核孔位、珠宝词缀、基石、精魂和 PoB 单点收益。raw_ 为国服脱敏源结构，原始 socket 从0开始。target_ 为独立的目标 PoB 文件数据，不能借用其孔数。"},
+                "index": {"type":"integer","minimum":1,"description":"audit 可选传已点叶节点 ID 复算。忍者网 target_raw_* 和网页分区按页读取，其他列表按记录读取，从1开始。技能按组号查，避免超长被截断。"},
                 "share_url": {
                     "type": "string",
                     "description": "可选：仅用户明确要求绑定本人角色时提供的 WeGame 分享链接，参考 BD 请用 import_build_code 解析（https://www.wegame.com.cn/helper/poe2/#/share/...）；不传则读取已绑定的国服角色",

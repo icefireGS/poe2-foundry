@@ -522,6 +522,7 @@ def calibrate_worn(s, char):
         # Only replay the matched profile. An unavailable gem must not invalidate calibration.
         chosen = next(x for _, f, x in scenarios if f == flags)
         own = {}
+        linked_detail = []
         trials = list(quests.defence_trials(xml, flags))
         batch = [{"id": k, "xml": x} for k, _, x in trials]
         try:
@@ -536,6 +537,8 @@ def calibrate_worn(s, char):
                 results = {k: v.get("stats", {}) for k, v in trial.get("batch", {}).items()}
                 flags, st = quests.match_defence(char["panelStats"], st, flags, trials, results)
                 own = results.get("linked", {})
+                if own.get("P2FWeaponSet") == 1 and own.get("Spirit") == st.get("Spirit"):
+                    linked_detail = trial["batch"]["linked"].get("spirit_reservations", [])
         known = {name for name, cost in quests.reservation(skills)}
         s["questFlags"] = flags
         from p2f_entry_transition import mismatch
@@ -550,6 +553,7 @@ def calibrate_worn(s, char):
             "total": st.get("Spirit"),
             "remaining": st.get("SpiritUnreserved"),
             "skills": quests.reservation(skills),
+            "linkedReservations": linked_detail,
             "linkedBlock": own.get("EffectiveBlockChance") if own.get("P2FWeaponSet") == 1 else None,
             "wornES": st.get("EnergyShield"),
             "linked": own.get("SpiritUnreserved")

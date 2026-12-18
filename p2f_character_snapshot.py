@@ -16,6 +16,7 @@ WG_TARGET = contextvars.ContextVar("p2f_wegame_target", default=None)
 TARGET = contextvars.ContextVar("p2f_target_xml", default=None)
 STORE = Path(__file__).resolve().parent / ".purchase_data" / "characters"
 SECTIONS = (
+    "audit",
     "skills",
     "equipment",
     "passives",
@@ -336,7 +337,11 @@ def section(frame, key, index=None):
         return {"ok": False, "error": (frame or {}).get("error", "本轮未绑定角色")}
     if key not in SECTIONS:
         return {"ok": False, "error": "未知角色数据分区"}
-    if key.startswith("raw_"):
+    if key == "audit":
+        from p2f_worn_audit import audit
+        value = audit(frame, index)
+        index = None
+    elif key.startswith("raw_"):
         value = (frame.get("raw") or {}).get(key[4:])
     else:
         value = frame.get(
@@ -372,6 +377,11 @@ def context(frame, role):
         "snapshot_integrity": frame.get("snapshot_integrity"),
     }
     result["skills"] = frame.get("skill_groups")
+    if frame.get("character_snapshot") and frame.get("raw") and role in (
+        "mechanism", "skill", "procurement", "weight", "gear", "passive"
+    ):
+        from p2f_worn_audit import audit
+        result["现穿复核"] = audit(frame)
     if role in ("gear", "mechanism", "procurement", "weight"):
         result["gear"] = frame.get("equipped_items")
         result["jewels"] = frame.get("jewels")
@@ -385,6 +395,9 @@ def context(frame, role):
         "support_slots 按孔位从 1 排列，数组内 null 仅表示接口未返回该孔的辅助，整个字段缺失或 null 表示位置未知。"
         "user_confirmed_slots 是用户补录的孔位，按 support_slots 读取，不代表 PoB 已实算。reported_count 是接口返回数量，不能把未识别孔当空孔或推荐直接填入。用户确认已装满时按满孔处理，缺失宝石名称不得猜测。"
         "同名技能按组号区分，不得按已装辅助数猜总孔数。未提供武器组时不得套用目标绑定。"
+        "现穿复核以 links.missing 为仍未知孔（已扣除确认孔），unreported_slots 为原始未返回孔。"
+        "jewels.mods 给出底材匹配的词缀来源和前后缀，不推断洗练概率。"
+        "pob 为第一武器组按导入连线启用的模拟，不代表实战开关。注明 not_simulated 未覆盖项，盛怒假设不可当常驻。"
         "可调用 get_my_cn_character(section=分区,index=从1开始的记录号) 查原始字段。\n"
         + json.dumps(result, ensure_ascii=False, separators=(",", ":"))
     )

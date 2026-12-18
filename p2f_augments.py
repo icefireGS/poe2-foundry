@@ -346,6 +346,7 @@ def prepare(s, plan):
 
 def joint(model, s, choices, stats, scores, prices, lp):
     """Integer quantities share a physical capacity with every other augment in the slot."""
+    from p2f_purchase_solver import replacements
     plan = s["_augments"]
     limits = defaultdict(list)
     selected = []
@@ -373,14 +374,14 @@ def joint(model, s, choices, stats, scores, prices, lp):
         total = lp.lpSum(cap[k] * x for k, x in available.items())
         replace = {}
         for key, x in available.items():
-            old = options[key].get("replaceable")
-            if not old or jewel_only(options[key]):
+            if jewel_only(options[key]):
                 continue
-            y = lp.LpVariable("over_" + str(i) + "_" + str(len(replace)), cat="Binary")
-            model += y <= x
-            replace[key] = y
-            stats[old["stat"]] -= y * old["amount"]
-            scores.append(-(10 + min(80, old["loss"] / 10)) * y)
+            for pos, old in enumerate(replacements(options[key])):
+                y = lp.LpVariable(f"over_{i}_{len(replace)}_{pos}", cat="Binary")
+                model += y <= x
+                replace.setdefault(key, []).append((y, old))
+                stats[old["stat"]] -= y * old["amount"]
+                scores.append(-(10 + min(80, old["loss"] / 10)) * y)
         quantities = []
         for g in plan["rows"][slot]:
             valid = [
@@ -394,7 +395,7 @@ def joint(model, s, choices, stats, scores, prices, lp):
                 continue
             count = lp.LpVariable("aug_" + str(i) + "_" + str(len(quantities)), 0, 3, cat="Integer")
             quantities.append((count, g))
-            model += count <= lp.lpSum(cap[k] * available[k] + replace.get(k, 0) for k in valid)
+            model += count <= lp.lpSum(cap[k] * available[k] + lp.lpSum(y for y,_ in replace.get(k, [])) for k in valid)
             if g["limit"]:
                 limits[g["limit"]].append(count)
             for stat, val in g["stats"].items():
@@ -404,7 +405,7 @@ def joint(model, s, choices, stats, scores, prices, lp):
             prices.append(g["cost"] * count)
             scores.append(round(10 * g["score"]) * count)
         filled = lp.lpSum(q for q, g in quantities)
-        replaced = lp.lpSum(replace.values())
+        replaced = lp.lpSum(y for group in replace.values() for y,_ in group)
         model += filled <= total + replaced
         model += filled >= replaced
         selected.append((i, quantities, replace))
@@ -420,7 +421,7 @@ def materialize(s, selected, variables, gems, placements, removed):
         o = b["options"][key]
         slot = b["slot"]
         _, free = capacity(slot, o)
-        old = o.get("replaceable") if key in replace and replace[key].value() > 0.5 else None
+        pending = [old for y,old in replace.get(key, []) if y.value() > 0.5]
         n = 0
         for variable, g in quantities:
             count = round(variable.value())
@@ -435,11 +436,10 @@ def materialize(s, selected, variables, gems, placements, removed):
                     effect=g["effect"],
                     unit=g["cost"],
                 )
-                if old and n == 0:
+                if pending:
+                    old = pending.pop(0)
                     entry.update(old, action="替换")
                     removed.append(f"-{old['amount']}% to {old['en']} Resistance")
                 else:
                     n += 1
-                if entry["action"] == "替换":
-                    old = None
                 placements.append(entry)

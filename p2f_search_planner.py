@@ -727,6 +727,53 @@ def replacement_route(entry, stats, worn, totals, floors, goal):
         }
 
 
+def ring_damage_route(entry, stats, worn, totals, floors, rates, cap):
+    """Price flat attack damage with the residual resistances after affordable rune upgrades."""
+    from p2f_purchase_solver import rune_choices, RUNE
+
+    slot = entry["slot"]
+    if slot not in ("左戒","右戒") or not worn.get(slot) or str(entry.get("rarity") or "rare").lower() != "rare":
+        return None
+    if entry.get("swap_role") or pools.unique.special(entry.get("name")):
+        return None
+    damage = [(v["weight"], sid, v["roll"]) for sid,v in stats.items()
+              if sid.startswith("explicit.") and str(v.get("key")).startswith("flat_")
+              and v.get("weight", 0)>0 and v.get("roll")]
+    if not damage:
+        return None
+    _, sid, roll = max(damage)
+    limits = rules.limits(entry)
+    selected = {sid: max(1, round(roll * 0.8))}
+    own = worn[slot].get("own") or {}
+    gaps = {k:max(0, own.get(k,0) + max(floors.get(k,0),75) - totals.get(k,75))
+            for k in ("fire","cold","light")}
+    reserve = 0
+    for part in ("鞋子","胸甲","头盔","手套"):
+        for old in rune_choices(part, worn.get(part) or {}, rates):
+            k = old["stat"]
+            if not gaps.get(k):
+                continue
+            options = [(amount-old["amount"], rates[code]) for key,code,_,amount,_ in RUNE
+                       if k == key and amount > old["amount"] and (rates.get(code) or 0)>0
+                       and (cap is None or reserve+rates[code] < cap)]
+            if options:
+                gain, cost = max(options)
+                gaps[k] = max(0, gaps[k]-gain)
+                reserve += cost
+    if not reserve:
+        return None
+    for k, label in (("cold","冰霜"),("light","闪电"),("fire","火焰")):
+        if not gaps[k]:
+            continue
+        for sid, row in stats.items():
+            if (sid.startswith("explicit.") and row.get("text","").startswith(label+"抗性")
+                    and row.get("roll") and rules.fits([*selected,sid],stats,limits)):
+                selected[sid] = min(int(row["roll"]), max(1, int(gaps[k])))
+                break
+    return dict(name="需求·换符文补抗与高点伤", ids=tuple(selected), minimums=selected,
+                reserve=reserve, sort="", loose=False, score=10, caps=limits)
+
+
 def prepare(entries, profile, xml, cap, state=None):
     entries = list(entries)
     standard = {}
@@ -760,6 +807,20 @@ def prepare(entries, profile, xml, cap, state=None):
                 if reduced and reduced["minimums"] != extra["minimums"]:
                     rows.insert(0, dict(reduced, name="需求·符文分摊"))
             rows.insert(0, extra)
+        if profile.get("goal") in ("offense","balanced","value"):
+            ring = ring_damage_route(e, local.get("item_stats") or {}, worn, totals,
+                                     ctx.get("floors") or {}, ctx.get("rates") or {}, cap)
+            if ring:
+                rows.insert(0, ring)
+                if budget(profile) is HIGH:
+                    for key, factor in (("life", .62), ("accuracy", .39), ("attack_speed", .63)):
+                        for sid, row in local["item_stats"].items():
+                            if (row.get("key") == key and row.get("weight", 0) > 0 and row.get("roll")
+                                    and sid.startswith("explicit.") and rules.fits([*ring["ids"],sid],local["item_stats"],ring["caps"])):
+                                rows.append(dict(ring, name=ring["name"]+" · "+key,
+                                                 ids=ring["ids"]+(sid,),
+                                                 minimums={**ring["minimums"],sid:round(row["roll"]*factor)}))
+                                break
         attr = joint.free_route(e, local.get("item_stats") or {}, worn.get(slot), available)
         if attr:
             rows.insert(0,attr)
@@ -789,6 +850,9 @@ def prepare(entries, profile, xml, cap, state=None):
         first = []
         for match in (
             lambda r: r["name"] == "现穿与缺口",
+            lambda r: r["name"] == "需求·换符文补抗与高点伤",
+            lambda r: r["name"].endswith("· life"),
+            lambda r: r["name"].endswith("· accuracy"),
             lambda r: r["name"].startswith("需求"),
             lambda r: True,
             lambda r: r["sort"] and r["sort"] != "price",

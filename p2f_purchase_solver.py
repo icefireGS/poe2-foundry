@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -31,6 +32,48 @@ RUNE = (
 
 def units(value):
     return round(float(value or 0) * 10)
+
+
+def rune_choices(slot, item, rates):
+    """Match every removable resistance rune to its exact effect, including merged lines."""
+    if slot not in ("头盔", "胸甲", "手套", "鞋子", "副手") or item.get("mirrored"):
+        return []
+    import p2f_augments
+    if p2f_augments.jewel_only(item):
+        return []
+    names = item.get("socketed_items") or []
+    count = item.get("sockets")
+    if isinstance(count, list):
+        count = len(count)
+    if not names or not isinstance(count, int) or count < len(names) or not all(isinstance(n, str) for n in names):
+        return []
+    mods = item.get("mods") or []
+    lines = item.get("rune_mods") or [m for m in mods if m.startswith("[符文]")]
+    if not lines or any(line not in mods for line in lines):
+        return []
+    lookup = {name:(key, amount, en, rates.get(code)) for key,code,name,amount,en in RUNE}
+    for k, name, en in (("fire","沙漠","Fire"), ("cold","冰川","Cold"), ("light","风暴","Lightning")):
+        for tier, amount in (("高级",18), ("次级",10)):
+            lookup[tier + name + "符文"] = (k, amount, en, None)
+    totals = defaultdict(int)
+    for line in lines:
+        match = re.fullmatch(r"(火焰|冰霜|闪电|混沌)抗性\s*\+(\d+)%", line.removeprefix("[符文]").strip())
+        if not match:
+            return []
+        totals[dict(火焰="fire",冰霜="cold",闪电="light",混沌="chaos")[match[1]]] += int(match[2])
+    choices = []
+    for name in names:
+        if name not in lookup:
+            return []
+        stat, amount, en, price = lookup[name]
+        totals[stat] -= amount
+        choices.append(dict(old=name, stat=stat, amount=amount, en=en,
+                            loss=units(price), loss_unknown=not price))
+    return choices if not any(totals.values()) else []
+
+
+def replacements(o):
+    return o.get("rune_choices", [o["replaceable"]] if o.get("replaceable") else [])
 
 
 def spent(s):
@@ -97,7 +140,7 @@ def impossible(s, allow_shortfall):
                 and (not s.get("level") or (o.get("req",{}).get("req_level") or 0) <= s["level"]))]
         if not choices:
             return True
-        holes += max(o["holes"] + bool(o.get("replaceable")) for o in choices)
+        holes += max(o["holes"] + len(replacements(o)) for o in choices)
         for k in ATTR + RES[:3]:
             stats[k] += max(o["delta"].get(k, 0) for o in choices)
     if not allow_shortfall and not s.get("jewels_only"):
@@ -177,10 +220,10 @@ def solve(s, rescue=False, allow_shortfall=False):
                     prices.append(units(o["price_ex"]) * x)
             holes.append(o["holes"] * x)
             free.append(o.get("free", o["holes"]) * x)
-            if not enhanced and (old_rune := o.get("replaceable")):
+            for position, old_rune in enumerate([] if enhanced else replacements(o)):
                 y = lp.LpVariable(f"replace_{len(swaps)}", cat="Binary")
                 model += y <= x
-                swaps[i, key] = (y, old_rune)
+                swaps[i, key, position] = (y, old_rune)
                 stats[old_rune["stat"]] -= old_rune["amount"] * y
             for k, amount in o["delta"].items():
                 stats[k] += amount * x
@@ -447,8 +490,8 @@ def solve(s, rescue=False, allow_shortfall=False):
         count = o.get("free", o["holes"])
         locations.extend([(int(bool(key)), slot, "空孔")] * count)
         locations.extend([(2, slot, "打孔")] * (o["holes"] - count))
-        if (i, key) in swaps:
-            y, old_rune = swaps[i, key]
+        for position in range(len(replacements(o)) if not enhanced else 0):
+            y, old_rune = swaps[i, key, position]
             if y.value() > 0.5:
                 placements.append(dict(slot=slot, action="替换", name=names.pop(), **old_rune))
                 removed.append(f"-{old_rune['amount']}% to {old_rune['en']} Resistance")

@@ -226,6 +226,7 @@
      if(check?.observed!=null)html+=note('精魂总量 · WeGame '+esc(check.observed)+' / 现穿 PoB '+esc(check.total??'未核验')+
        (check.inferred?'（按面板推断剧情奖励）':'')+(check.total!==Number(check.observed)?' · 总量未对齐，请核查任务和装备':'')+
        (check.linked!=null?' · 换入现有保留连线后剩余 '+esc(check.linked)+(check.assumedQuality?'（未知品质按 0）':''):'')+
+       (check.linkedReservations?.length?' · 模拟保留 '+check.linkedReservations.map(x=>esc(x.skill)+' '+esc(x.amount)).join(' + '):'')+
        (check.linkedBlock!=null?' · 格挡 '+esc(check.linkedBlock)+'%':'')+
        (check.wornES!=null?' · 现穿 PoB 护盾 '+esc(check.wornES):'')+
        (check.remaining!=null?' · 使用目标技能后剩余 '+esc(check.remaining):''));
@@ -286,7 +287,7 @@
      if(s.pending){
        html+='<div class="note"><b>采购调整 · 待确认</b>';
        for(const risk of s.tradeoffs||[])html+='<div>预计影响 · '+esc(risk)+'</div>';
-       for(const x of s.placements||[])if(x.old)html+='<div>'+esc(x.slot+' · '+x.old+' → '+x.name)+' · 原符文预计损失 '+money(x.loss)+'</div>';
+       for(const x of s.placements||[])if(x.old)html+='<div>'+esc(x.slot+' · '+x.old+' → '+x.name)+' · 原符文预计损失 '+(x.loss_unknown?'暂无报价':money(x.loss))+'</div>';
        for(const c of s.changes){
          html+='<div>'+esc(c.paid==null?'替换现穿':'替换已购')+' · '+esc(c.slot)+'　'+esc(c.name)+' → '+esc(c.new)+'</div>';
          if(c.paid!=null)html+='<small>实付 '+money(c.paid)+' · '+(c.resale==null?'回收未知，按全额损失估算':'预计回收 '+money(c.resale)+' · 预计损失 '+money(c.loss))+'</small>';

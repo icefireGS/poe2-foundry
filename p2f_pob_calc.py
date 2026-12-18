@@ -45,7 +45,7 @@ STAT_KEYS = [
     "ManaPerSecondCost", "ManaUnreserved", "NetManaRegen", "ManaPercentCost", "TotalBuildDegen",
     "ManaCost", "LifeCost", "ManaRegenRecovery", "LifeRegenRecovery", "Accuracy",
     "Life", "EnergyShield", "Mana", "Spirit", "SpiritUnreserved", "CharmLimit", "EmptyCharms",
-    "Armour", "Evasion", "PhysicalDamageReduction", "EffectiveBlockChance",
+    "Armour", "Evasion", "PhysicalDamageReduction", "EffectiveBlockChance", "BlockChance", "Rage", "MaximumRage",
     *resistance.FIELDS,
     "TotalEHP", "PhysicalMaximumHitTaken", "FireMaximumHitTaken",
     "ColdMaximumHitTaken", "LightningMaximumHitTaken", "ChaosMaximumHitTaken",
@@ -732,6 +732,12 @@ local function extract_snapshot(build)
     if env and env.weaponSet then
         table.insert(parts, string.format('"P2FWeaponSet": %d', env.weaponSet))
     end
+    local conditions = env and env.player and env.player.modDB and env.player.modDB.conditions
+    if conditions then
+        for _, key in ipairs({{"UsingMeleeWeapon", "UsingTwoHandedWeapon", "UsingShield"}}) do
+            table.insert(parts, json_escape("P2F"..key)..":"..(conditions[key] and "1" or "0"))
+        end
+    end
     -- Keep hand-specific non-critical hit components separate from total DPS.
     for _, hand in ipairs({{"MainHand", "OffHand", "Spell"}}) do
         local source = hand == "Spell" and out or out[hand]
@@ -902,7 +908,7 @@ if #batch_list > 0 then
                 table.insert(arena, '['..table.concat(effects,',')..']')
             end
         end
-        table.insert(b_parts, '{{"id": ' .. json_escape(item.id) .. ', "main_skill": ' .. json_escape(mn) .. ', "supports": ' .. linked .. ', "arena": [' .. table.concat(arena,",") .. '], "stats": ' .. sj .. '}}')
+        table.insert(b_parts, '{{"id": ' .. json_escape(item.id) .. ', "main_skill": ' .. json_escape(mn) .. ', "supports": ' .. linked .. ', "spirit_reservations": ' .. spirit_trace(b) .. ', "arena": [' .. table.concat(arena,",") .. '], "stats": ' .. sj .. '}}')
     end
     return '{{"base": ' .. base_json .. ', "batch": [' .. table.concat(b_parts, ", ") .. ']}}'
 elseif mod_path then
@@ -993,6 +999,7 @@ return '{"probe":[' .. table.concat(results, ",") .. ']}'
                 "main_skill": row.get("main_skill", ""),
                 "supports": row.get("supports", []),
                 "arena": row.get("arena", []),
+                "spirit_reservations": row.get("spirit_reservations", []),
                 "stats": mst,
                 "dps_before": round(b_dps, 1),
                 "dps_after": round(m_dps, 1),

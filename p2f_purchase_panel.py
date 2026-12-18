@@ -169,6 +169,7 @@ def add_option(s, b, o, idx, keep=False):
     delta = {k: 0 if keep or swap else own[k] - b["options"][""]["own"][k] for k in ATTR + RES}
     free = holes = 0
     replaceable = None
+    choices = []
     unknown = False
     if (
         not swap
@@ -197,13 +198,9 @@ def add_option(s, b, o, idx, keep=False):
             holes = (
                 free if o.get("corrupted") or o.get("corrupted_missing_sockets") else max(free, cap - used)
             )
-            if len(occupied) == len(mods) == 1 and actual and mods[0] in entry["mods"]:
-                for stat, code, rune, amount, en in RUNE:
-                    line = f"+{amount}% to {en} Resistance"
-                    if occupied[0] == rune and pe._cn_mods_to_pob_lines(mods) == [line]:
-                        replaceable = dict(
-                            old=rune, stat=stat, amount=amount, en=en, loss=units(s["rates"][code])
-                        )
+            from p2f_purchase_solver import rune_choices
+            choices = rune_choices(slot, o, s["rates"])
+            replaceable = choices[0] if choices else None
     b["options"][key] = dict(
         o,
         name=name,
@@ -212,7 +209,7 @@ def add_option(s, b, o, idx, keep=False):
         delta=delta,
         holes=holes,
         free=free,
-        replaceable=replaceable,
+        replaceable=replaceable, rune_choices=choices,
         unknown_sockets=unknown,
         quality=float(o.get("quality") or 0),
     )
@@ -1083,6 +1080,13 @@ def replan(s, failed=None, retry=False, refresh=False):
     if retry:
         upgrade_priorities(s)
     refresh_legacy_ratings(s)
+    from p2f_purchase_solver import rune_choices
+    for bundle in s["bundles"]:
+        for option in bundle["options"].values():
+            if "rune_choices" not in option and bundle["slot"] in augments.ARMOUR:
+                choices = rune_choices(bundle["slot"], option, s["rates"])
+                if choices:
+                    option.update(rune_choices=choices, replaceable=choices[0])
     if "required_slots" not in s and "scope" in s:
         # Older orders promoted every suggested listing to mandatory, even before purchase.
         for b in s["bundles"]:
@@ -1289,6 +1293,72 @@ def regular_control(s, plans):
         plans.append(alt)
 
 
+def rune_ring_trials(s, plans):
+    """Keep other purchases fixed and re-solve sockets for risky high-damage rings."""
+    if s.get("goal") not in ("offense", "balanced", "value") or not plans:
+        return
+    from p2f_purchase_solver import replacements
+    anchor = plans[0]
+    selected = [b["options"][k] for b,k in zip(s["bundles"], anchor["ids"])]
+    spare = sum(o.get("holes", 0) for o in selected)
+    old = [r for o in selected for r in replacements(o)]
+    if not old:
+        return
+    fixed = [dict(b, lock=k) for b,k in zip(s["bundles"], anchor["ids"])]
+    limits = depth.budget(s.get("profile"))
+    seen = {tuple(p["ids"]) for p in plans}
+    for i, b in enumerate(s["bundles"]):
+        if b["slot"] not in ("左戒", "右戒") or b["lock"] is not None or b.get("core"):
+            continue
+        pool = []
+        for key,o in b["options"].items():
+            if not key or key in s["paid"] or key in s["excluded"] or o.get("stale_reserved"):
+                continue
+            if o.get("random_verified") is False:
+                continue
+            gaps = {}
+            for stat in RES[:3]:
+                base = s["base"][stat] + sum(x["delta"][stat] for x in selected) - selected[i]["delta"][stat]
+                gaps[stat] = max(0, max(75,s.get("floors",{}).get(stat,0)) - base - o["delta"][stat])
+            if not any(gaps.values()):
+                continue
+            # An upper bound only. Each actual placement and price is checked by solve().
+            if sum(gaps.values()) > 22 * spare + sum(22-r["amount"] for r in old if r["stat"] in gaps):
+                continue
+            attack = sum((int(m[1])+int(m[2]))/2 for line in o.get("mods", [])
+                         if (m:=re.search(r"攻击附加\s*(\d+)\s*[-–]\s*(\d+).*伤害", line)))
+            if not attack:
+                continue
+            trial = (o.get("fit") or {}).get("trial") or {}
+            life = (o.get("global_stats") or {}).get("life", 0)
+            if not life:
+                life = sum(int(m[1]) for line in o.get("mods",[]) if (m:=re.search(r"\+(\d+) 生命上限",line)))
+            score = attack + o.get("offense_score", 0) + 2*trial.get("dps",0) + min(life, 100)*.12
+            pool.append((-score, o.get("price_ex",0), key))
+        built = 0
+        for _,_,key in sorted(pool)[:limits.probes*3]:
+            if len(plans) >= limits.final_plans or built >= limits.probes:
+                break
+            bundles = fixed.copy()
+            bundles[i] = dict(b, lock=key)
+            if tuple(x["lock"] for x in bundles) in seen:
+                continue
+            oil = anchor.get("anoint")
+            cap = s["budget"]
+            if cap is not None and oil:
+                cap -= oil["cost"]
+                if cap <= 0:
+                    continue
+            alt = solve(dict(s, bundles=bundles, budget=cap))
+            if not alt or alt["res_gaps"] or alt["deferred"]:
+                continue
+            if oil:
+                alt.update(anoint=oil, total=alt["total"]+oil["cost"])
+            plans.append(alt)
+            seen.add(tuple(alt["ids"]))
+            built += 1
+
+
 def single_upgrades(s, plans):
     """Re-solve promising measured swaps against worn gear and paid locks."""
     if s.get("goal") not in ("balanced", "offense", "defense"):
@@ -1419,6 +1489,7 @@ def verified_plan(s, p):
                         plans.append(keep)
         previous_control(s,plans,s.get("_previous_selection"))
         regular_control(s, plans)
+        rune_ring_trials(s, plans)
         single_upgrades(s, plans)
         # A low-cost feasible set can survive PoB verification when offensive picks fail.
         if (s.get("goal") != "cost" and len(plans) < depth.budget(s.get("profile")).final_plans
