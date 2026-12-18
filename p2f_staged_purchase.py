@@ -91,7 +91,7 @@ def economical(s, remaining, *, measured=False):
             if mechanism_review({"bundles": [b]}, {"ids": [key]}):
                 continue
             # Retain movement on this control only. The ordinary solver can still upgrade boots.
-            if b["slot"] == "鞋子" and not b["required"]:
+            if b["slot"] == "鞋子" and not b["required"] and not s.get("_joint_boots"):
                 continue
             opts[key] = item
         bundles.append(dict(b, options=opts))

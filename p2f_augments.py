@@ -409,6 +409,11 @@ def joint(model, s, choices, stats, scores, prices, lp):
         model += filled <= total + replaced
         model += filled >= replaced
         selected.append((i, quantities, replace))
+    if s.get("_regen_sockets"):
+        # One alternative explicitly budgets space for recovery. Percentage
+        # regeneration is never treated as flat mana/s; PoB checks the result.
+        model += lp.lpSum(q for _,items,_ in selected for q,g in items
+                          if g.get("regen_control")) >= s["_regen_sockets"]
     for group in limits.values():
         model += lp.lpSum(group) <= 1
     return selected, attrs

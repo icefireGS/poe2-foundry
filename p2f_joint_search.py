@@ -652,7 +652,7 @@ def apply_reservation(xml, choice):
     return ET.tostring(root, encoding="unicode")
 
 
-def spirit_review(xml, limit=8):
+def spirit_review(xml, limit=8, *, allow_surplus=False):
     """Counterfactuals only. Never silently deactivate a reservation."""
     from xml.etree import ElementTree as ET
 
@@ -700,7 +700,7 @@ def spirit_review(xml, limit=8):
     rows = result["batch"]
     base = rows.get("base", {})
     before = base.get("stats", {}).get("SpiritUnreserved")
-    if before is None or before >= 0 or base.get("unverified_skill"):
+    if before is None or (before >= 0 and not allow_surplus) or base.get("unverified_skill"):
         return []
     suggestions = []
     for k, label in labels.items():
@@ -881,7 +881,7 @@ def continuity_route(stats, entry, worn, gaps):
     """Preserve leech or skill levels when moving a large spirit deficit across pieces."""
     import p2f_affix_rules as rules
     slot=entry["slot"]
-    if slot not in ("左戒","右戒","项链") or not gaps.get("spirit"):
+    if slot not in ("左戒","右戒","项链","手套") or (slot=="项链" and not gaps.get("spirit")):
         return None
     selected = {}
     caps = rules.limits(entry)
@@ -901,9 +901,11 @@ def continuity_route(stats, entry, worn, gaps):
         if not add("spirit", min(35,math.ceil(gaps["spirit"]/2))):
             return None
     else:
-        if not re.search(r"转化为魔力偷取|Damage Leeched as Mana",mods,re.I):
-            return None
-        if not add(None,1,"转化为魔力偷取"):
+        for cn,en in (("魔力","Mana"),("生命","Life")):
+            if re.search(rf"转化为{cn}偷取|Damage Leeched as {en}|Leech .* Physical (?:Attack )?Damage as {en}",mods,re.I):
+                if not add(None,1,"转化为"+cn+"偷取"):
+                    return None
+        if not selected:
             return None
     for key in sorted(RES[:3],key=lambda k:-gaps.get(k,0)):
         if gaps.get(key,0)>0:

@@ -34,6 +34,7 @@ def summarize(folder):
         else:
             status = "upgrade"
         ok = status=="upgrade"
+        setup = pick.get("setup") or {}
         yield dict(skill=base["skill"],level=data["levels"][0],target=data["levels"][1],
                    budget_d=case["budget"],goal=case["goal"],rate=rate,solved=case["solved"],
                    valid=case["valid"],frontier=case["frontier"],status=status,
@@ -41,6 +42,10 @@ def summarize(folder):
                    dps_per_e=round(base["dps"]*d/100/cost,5) if ok else "",
                    ehp_per_e=round(base["ehp"]*e/100/cost,5) if ok else "",
                    slots="/".join(pick.get("slots",[])) if ok else "",
+                   disabled=setup.get("reservation",{}).get("skill","") if ok else "",
+                   swap=setup.get("swap",{}).get("label","") if ok else "",
+                   augments="/".join(f"{a or '通用'} {b}×{n}" for a,b,n,_ in pick.get("augments",[])) if ok else "",
+                   seconds_per_run=round(data.get("seconds",0),1),
                    risks="/".join([*pick.get("risks",[]),
                                    *(m["message"] for m in pick.get("mechanisms",[])),
                                    *([f"DPS {d:+.2f}% EHP {e:+.2f}%"] if min(d,e)<0 else [])]))

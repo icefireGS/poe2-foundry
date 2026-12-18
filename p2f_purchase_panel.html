@@ -252,8 +252,11 @@
      if(s.ownedNote)html+=note(s.ownedNote);
      if(s.fullyPaid&&s.blocked)html+=note('原单已购齐，以下提示仅涉及原单上次重算。');
      if(s.notice)html+=note(s.notice);
+     if(s.jointSetup)html+=note('联合调整待确认 · '+s.jointSetup+'。请核对触发、增益与清图效果。天赋调整的金币费用未计入市集预算。');
      if(!s.finalTree&&!s.treeStatus){
-       if(s.confirmedReservation)html+=note((s.confirmedReservation.transition?'本单过渡模拟 · ':'本单模拟停用 ')+s.confirmedReservation.skill)+button('reset_reservation','恢复技能并重查');
+       if(s.acceptedSwap)html+=note('本单天赋调整 · '+s.acceptedSwap);
+       if(s.confirmedReservation)html+=note((s.confirmedReservation.transition?'本单过渡模拟 · ':'本单模拟停用 ')+s.confirmedReservation.skill)+button('reset_reservation',s.acceptedSwap?'恢复技能和天赋并重查':'恢复技能并重查');
+       else if(s.acceptedSwap)html+=button('reset_reservation','恢复天赋并重查');
        else if(s.reservationCandidate?.transition)html+=note('PoB 过渡试算 · '+s.reservationCandidate.skill+'。请核对技能联动，替换宝石的费用未计入。')+button('confirm_reservation','采用过渡配置并重查');
        else if(s.reservationCandidate)html+=button('confirm_reservation','确认技能开关并重查');
      }
@@ -345,7 +348,7 @@
          html+='<div>'+esc(c.paid==null?'替换现穿':'替换已购')+' · '+esc(c.slot)+'　'+esc(c.name)+' → '+esc(c.new)+'</div>';
          if(c.paid!=null)html+='<small>实付 '+money(c.paid)+' · '+(c.resale==null?'回收未知，按全额损失估算':'预计回收 '+money(c.resale)+' · 预计损失 '+money(c.loss))+'</small>';
        }
-       html+=(s.changes.length>1?'<div>合计预计损失 '+money(s.changes.reduce((n,x)=>n+x.loss,0))+'</div>':'')+'<div>需追加 '+money(s.extra)+' · 转售收入未抵扣</div><div class="pa">'+button('accept',s.extra?'增加预算并接受':'接受补救方案','','primary')+button('cancel','保留原锁定')+'</div></div>';
+       html+=(s.changes.length>1?'<div>合计预计损失 '+money(s.changes.reduce((n,x)=>n+x.loss,0))+'</div>':'')+'<div>需追加 '+money(s.extra)+' · 转售收入未抵扣</div><div class="pa">'+button('accept',s.extra?'增加预算并接受':s.jointSetup?'确认联合调整':'接受补救方案','','primary')+button('cancel','保留原锁定')+'</div></div>';
      }
      for(const r of s.rows){
         const url=/^https?:\/\//i.test(r.url)?'<a href="'+esc(r.url)+'" target="_blank" rel="noopener noreferrer">市集 ↗</a>':'';
@@ -499,6 +502,7 @@
       if(!(Number(amount)>0)){error='请输入正数。';draw();return}
       req.amount=Number(amount);
    }
+   if(action==='accept'&&s.jointSetup&&!confirm('确认仅在本单模拟以下调整？\n'+s.jointSetup))return;
    if(action==='confirm_reservation'&&!confirm((s.reservationCandidate.transition?'确认模拟过渡配置「':'确认模拟停用「')+s.reservationCandidate.skill+'」并重新查价？请核对触发、增益与充能依赖。此操作只影响本单。'))return;
    if(action==='archive'&&!confirm('归档后保留本地记录，新计划将独立记账。继续吗？'))return;
    busy=['replan','increase','goal','confirm_reservation','reset_reservation'].includes(req.action)?'正在重算各部位权重并重新查价…':action==='miss'?'正在匹配装备并核算整套方案…':'正在保存…';

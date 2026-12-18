@@ -13,7 +13,7 @@ from p2f_purchase_solver import solve, spent, units
 def signature(p):
     # Same item IDs can have very different sockets, attribute choices and oil costs.
     return json.dumps([p.get(k) for k in ("ids", "placements", "runes", "transfers", "points",
-                                           "finishes", "anoint", "total")], sort_keys=True, default=str)
+                                           "finishes", "anoint", "total", "joint_setup")], sort_keys=True, default=str)
 
 
 def feasible(s, p):
@@ -262,6 +262,7 @@ def frontier(plans):
         mana = evidence.mana_balance(stats)
         risks = tuple(evidence.tradeoffs(before, after))
         group = (before["main_skill"], before["dps_after"], before["ehp_after"],
+                 json.dumps(p.get("joint_setup") or {},sort_keys=True),
                  bool(mana), risks, bool(p.get("unverified")), bool(p.get("progress")),
                  tuple(p.get("deferred", ())), bool(p.get("res_gaps")))
         axes = (*gain, -p["total"], mana["net"] if mana else 0, mana["pool"] if mana else 0,

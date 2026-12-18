@@ -201,6 +201,9 @@ def fitted(xml, s, plan):
         import p2f_tree_optimizer as tree
         seed = attributes.native_seed(xml)
         xml = tree.variant(xml, set(seed["node_ids"]), set(), attributes.layout(seed, plan))
+    if plan.get("joint_setup"):
+        from p2f_joint_transition import apply
+        xml = apply(xml,plan["joint_setup"])
     if not changed:
         return xml
     slim = dict(
@@ -282,7 +285,7 @@ def production_choice(record, can_keep, div):
     )["candidate"]
 
 
-def procurement(xml, base, board, entries, groups, profile, level, report, original=None, *, low_only=False, budgets=None, portfolio=False):
+def procurement(xml, base, board, entries, groups, profile, level, report, original=None, *, low_only=False, budgets=None, portfolio=False, combined=False):
     worn = {e["slot"]: e for e in full.targets(xml)[1]}
     before = stats(base)
     s = {
@@ -444,6 +447,13 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     attributes.prepare(guided, native=xml)
     report["travel_moves"] = list(guided.get("attr_pool", {}).get("moves", {}))
     remaining = base["stats"].get("SpiritUnreserved")
+    if combined:
+        import p2f_joint_transition as bridge
+        setups = bridge.configurations(xml,guided,base)
+        guided["augment_market"]=board["augment_market"]
+        sockets = bridge.resources(guided)
+        report["joint_setups"] = setups
+        report["joint_controls"] = 0
     extra = {}
     for amount in budgets or ((0.5, 1) if low_only else (0.5, 1, 5, 10, 25)):
         for goal in ["balanced", "offense", "defense"]:
@@ -471,6 +481,10 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             controls = extra[amount] + list(staged.candidates(guided, remaining, include_cost=False))
             if economical:
                 controls.append(economical)
+            if combined and goal=="balanced":
+                generated=list(bridge.controls(guided,setups,remaining,sockets,time.monotonic()+30))
+                report["joint_controls"]+=len(generated)
+                controls.extend(generated)
             if goal == "balanced":
                 controls.extend(staged.conservative(guided, remaining))
                 measured = staged.economical(guided, remaining, measured=True)
@@ -488,7 +502,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                     if alternative:
                         controls.append(alternative)
             for plan in controls:
-                if not any(all(plan.get(k) == q.get(k) for k in ("ids", "runes", "transfers")) for q in plans):
+                if not any(all(plan.get(k) == q.get(k) for k in ("ids", "runes", "transfers","joint_setup")) for q in plans):
                     plans.append(plan)
             previous=report.get("prior_controls",{}).get(f"{amount}/{goal}")
             if previous:
@@ -497,7 +511,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 ids = [k for k in plan["ids"] if k]
                 if len(ids) != len(set(ids)) or plan["total"] > s["budget"]:
                     raise ValueError("Duplicate item or budget overflow")
-                token = "v" + full.fingerprint([plan["ids"], plan["runes"], plan.get("transfers")])[:14]
+                token = "v" + full.fingerprint([plan["ids"], plan["runes"], plan.get("transfers"),plan.get("joint_setup")])[:14]
                 plan["token"] = token
                 if token not in trials:
                     trials[token] = fitted(xml, s, plan)
@@ -513,13 +527,33 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 p["pob"] = dict(before=base, after=rows[p["token"]])
             parents = [p for p in plans if eligible(p["pob"]["after"]) and not search.mechanisms(state,p)]
             added = baskets.refine(state, plans, baskets.frontier(parents), time.monotonic()+20)
+            if combined and goal=="balanced":
+                repaired=list(bridge.corrections(state,plans,sockets,time.monotonic()+12))
+                plans.extend(repaired)
+                added=added+repaired
+                report["joint_repaired"]=report.get("joint_repaired",0)+len(repaired)
             for p in added:
-                token = "v"+full.fingerprint([p["ids"],p["runes"],p.get("transfers")])[:14]
+                token = "v"+full.fingerprint([p["ids"],p["runes"],p.get("transfers"),p.get("joint_setup")])[:14]
                 p["token"] = token
                 if token not in rows and token not in feedback:
                     feedback[token] = fitted(xml,state,p)
         rows.update(batch(xml,feedback))
         report["refined_trials"] = len(feedback)
+        if combined:
+            extra_trials = {}
+            for amount,goal,plans in cases:
+                state=dict(guided,goal=goal,budget=units(amount*board["rates"]["divine"]))
+                for plan in plans:
+                    plan["pob"]=dict(before=base,after=rows[plan["token"]])
+                for p in list(bridge.complement(state,plans,setups)):
+                    token="v"+full.fingerprint([p["ids"],p["runes"],p.get("transfers"),p["joint_setup"]])[:14]
+                    p["token"]=token
+                    if token not in rows and token not in extra_trials:
+                        extra_trials[token]=fitted(xml,state,p)
+                    plans.append(p)
+            if extra_trials:
+                rows.update(batch(xml,extra_trials))
+            report["complement_trials"]=len(extra_trials)
     report["reused_probes"] = len(reused)
     report["cases"] = []
     standalone = {}
@@ -583,6 +617,8 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             record.setdefault("candidates", []).append(
                 {
                     "token": p["token"],
+                    "setup":p.get("joint_setup"),
+                    "augments":[[g.get("slot"),g["name"],g["cnt"],g["cost_ex"]] for g in p["runes"]],
                     "mechanisms": search.mechanism_review(s, p),
                     "gain": gain,
                     "cost": p["total"] / 10,
@@ -615,7 +651,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                     b["slot"] for b, k in zip(s["bundles"], p["ids"], strict=True) if k
                 ]
                 if original:
-                    standalone[p["token"]] = (fitted(original[0], s, p), p["total"])
+                    standalone[p["token"]] = (fitted(original[0], s, dict(p,joint_setup=None)), p["total"])
                 record.update(
                     status="upgrade", token=p["token"],
                     selection={b["slot"]:k for b,k in zip(s["bundles"],p["ids"],strict=True)},
@@ -704,6 +740,7 @@ def evaluate(
     optional_uniques=(),
     controls_by_case=None,
     portfolio=False,
+    combined=False,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -830,7 +867,7 @@ def evaluate(
     if controls_by_case:
         report["prior_controls"]=controls_by_case
     report["bd_eligible"] = eligible(base)
-    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only, budgets=budgets, portfolio=portfolio)
+    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None, low_only=low_only, budgets=budgets, portfolio=portfolio,combined=combined)
     return report
 
 

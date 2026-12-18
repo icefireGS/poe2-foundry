@@ -19,6 +19,7 @@ import p2f_purchase_depth as depth
 import p2f_staged_purchase as staged
 import p2f_joint_search as joint
 import p2f_portfolio as portfolio
+import p2f_joint_transition as bridge
 import p2f_purchase_preferences as prefs
 import p2f_swap_roles as roles
 import p2f_global_needs as needs
@@ -585,9 +586,10 @@ def simulate(s, plan, alternatives=()):
 
             def native(p):
                 xml = tree.locked_xml(dict(s, current=p))
-                return tree.variant(
+                xml = tree.variant(
                     xml, set(map(str, seed["node_ids"])), set(), attributes.layout(seed, p)
                 )
+                return bridge.apply(xml,p.get("joint_setup"))
 
             baseline = native({"ids": [""] * len(s["bundles"]), "runes": []})
             result = evidence.batch(
@@ -1668,6 +1670,37 @@ def verified_plan(s, p):
                     if not review(alt, checks, "after" if not i else f"alt{i-1}"):
                         verified.append(alt)
                     plans.append(alt)
+    joint_cache = {"swap_shortfall": any(
+        (((v.get("pob") or {}).get("after") or {}).get("metrics",{}).get("SpiritUnreserved") or 0)<0
+        for v in plans)}
+
+    def test_controls(seconds):
+        if not (batch.get("before") and bridge.eligible(s)) or p["changes"] or p["extra"]:
+            return
+        try:
+            seen_plans = {portfolio.signature(v) for v in plans}
+            controls = [v for v in bridge.panel_controls(s,batch["before"],seconds,joint_cache)
+                        if portfolio.signature(v) not in seen_plans]
+            if controls:
+                for phase in range(2):
+                    checks = simulate(s,controls[0],controls[1:])
+                    if not checks.get("before"):
+                        s["notice"] += "联合调整未取得 PoB 结果，保留常规候选。"
+                        break
+                    for i,alt in enumerate(controls):
+                        plans.append(alt)
+                        if not review(alt,checks,"after" if not i else f"alt{i-1}") and bridge.safe(s,alt):
+                            verified.append(alt)
+                    if phase:
+                        break
+                    controls = list(bridge.corrections(s,controls,joint_cache.get("sockets"),
+                                                       time.monotonic()+min(12,seconds)))
+                    if not controls:
+                        break
+        except (KeyError,ValueError,TypeError,OSError,RuntimeError,ET.ParseError) as exc:
+            s["notice"] += "联合调整未完成，保留常规候选。"
+            print(f"[采购] 联合调整跳过 {exc}",flush=True)
+    test_controls(effort.final_seconds)
     rounds = []
     if seed and batch and s.get("goal") in ("offense", "defense", "balanced", "value") and portfolio.feasible(s,p):
         for _ in range(1 if effort is depth.LOW else 2):
@@ -1691,6 +1724,7 @@ def verified_plan(s, p):
         deadline = time.monotonic() + effort.demand_seconds
         seen = {tuple(plan["ids"]) for plan in plans}
         searched = set()
+        refreshed = False
         for _ in range(effort.feedback_rounds):
             if time.monotonic() >= deadline:
                 break
@@ -1722,6 +1756,7 @@ def verified_plan(s, p):
             if refill(s, [i], query) is False:
                 break
             added = b["options"].keys() - old_keys - set(s["excluded"]) - set(s["paid"])
+            refreshed |= bool(added)
             if not added or time.monotonic() >= deadline:
                 continue
             joint.reprice(s)
@@ -1767,8 +1802,20 @@ def verified_plan(s, p):
                 plans.append(candidate)
                 if not errors:
                     verified.append(candidate)
+        if refreshed and "variants" in joint_cache:
+            # Reuse the same skill and tree probes, but solve with all fresh listings.
+            test_controls(effort.demand_seconds)
         if searched:
             s["notice"] += f"按 PoB 实测缺口补查 {len(searched)} 次。"
+    if "variants" in joint_cache and not s.get("accepted_swap"):
+        extras=list(bridge.complement(s,verified,joint_cache["variants"]))
+        if extras:
+            checks=simulate(s,extras[0],extras[1:])
+            if checks.get("before"):
+                for i,alt in enumerate(extras):
+                    plans.append(alt)
+                    if not review(alt,checks,"after" if not i else f"alt{i-1}") and bridge.safe(s,alt):
+                        verified.append(alt)
     if seed and not any((v.get("pob", {}).get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) >= 0
                         and v.get("pob") and not joint.deficits(v["pob"].get("before", {}), v["pob"].get("after", {}))
                         for v in verified):
@@ -1952,6 +1999,15 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
                 s["notice"] += f"按锁定装备实测缺口补查 {len(searched)} 次。"
     if not p:
         p = expand_coverage(s)
+    if not p and bridge.eligible(s) and s.get("augment_market"):
+        # Try a priced resource repair before proposing a shortfall or breaking a lock.
+        try:
+            pool = bridge.resources(s)
+            if pool:
+                p = solve(dict(s,_augments=pool,_optional_stage=True))
+        except (ValueError,KeyError,OSError,RuntimeError) as exc:
+            s["notice"] += "资源补缺试算未完成。"
+            print(f"[采购] 资源补缺跳过 {exc}",flush=True)
     if not p:
         # An explicitly requested slot without any offer cannot be fixed by selling other gear.
         missing = [
@@ -2074,7 +2130,10 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
     if (p.get("pob") and (s.get("tree_context") or {}).get("seed")
             and evidence.steady(s["xml"]) != s["xml"]):
         conditional_preview(s, p)
-    if p["changes"] or p["extra"] or p["removed_rune_lines"] or p.get("goal_risk") or p.get("unverified"):
+    if p.get("joint_setup"):
+        s.pop("reservation_candidate",None)
+        s["_entry_reviewed"]=True
+    if p.get("joint_setup") or p["changes"] or p["extra"] or p["removed_rune_lines"] or p.get("goal_risk") or p.get("unverified"):
         s["proposal"] = p
     else:
         accept_plan(s, p)
@@ -2089,6 +2148,7 @@ def conditional_preview(s, plan):
     try:
         xml = tree.variant(tree.locked_xml(dict(s, current=plan)),
                            set(map(str, seed["node_ids"])), set(), attributes.layout(seed, plan))
+        xml=bridge.apply(xml,plan.get("joint_setup"))
         scenarios = [dict(id="imported", xml=xml)]
         root = ET.fromstring(evidence.steady(xml))
         for node in root.iter("Input"):
@@ -2495,6 +2555,8 @@ def view(s):
                       notice=f"旧方案涂油「{p['anoint']['name']}」与目标天赋树重复，请重算剩余装备。已购记录保留。")
         return result
     pob = p.get("pob") or {}
+    result["jointSetup"] = bridge.describe(p.get("joint_setup") or {}) if s.get("proposal") else ""
+    result["acceptedSwap"] = (s.get("accepted_swap") or {}).get("label")
     result["tradeoffs"] = p.get("tradeoffs", [])
     result["manaBalance"] = evidence.mana_balance((pob.get("after") or {}).get("metrics") or {})
     if not (s.get("blocked") or p.get("unverified") or p.get("changes") or p.get("extra")):
@@ -2772,11 +2834,14 @@ def action(body):
                 joint.apply_reservation(s["xml"], choice)
                 s["confirmed_reservation"] = choice
             else:
-                s.pop("confirmed_reservation", None)
+                bridge.reset(s)
             s.pop("attr_pool", None)
             replan(s, retry=True, refresh=True)
         elif cmd == "accept" and s["proposal"]:
             p = s["proposal"]
+            bridge.confirm(s,p)
+            # Future simulations already use the confirmed reservation and seed.
+            p.pop("joint_setup",None)
             if p["extra"]:
                 s["budget"] += p["extra"]
             for item in p["changes"]:
