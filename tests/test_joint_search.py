@@ -119,6 +119,34 @@ class Resources(unittest.TestCase):
         self.assertEqual(best["groups"], [2, 3])
         self.assertEqual(best["remaining"], 5)
 
+    def test_post_purchase_failures_are_not_baseline_shortfalls(self):
+        from procurement_pair_benchmark import failed_requirements
+
+        panel = dict(gaps={"Str": 0, "ColdResist": 2}, spirit=-1)
+        self.assertEqual(failed_requirements(panel), ["ColdResist", "spirit"])
+        panel["gaps"]["ColdResist"] = 0
+        self.assertEqual(failed_requirements(dict(panel, spirit=None)), ["unknown_spirit"])
+        self.assertEqual(failed_requirements(dict(panel, spirit=0)), [])
+
+    def test_entry_band_only_counts_verified_buyers(self):
+        from procurement_stage_audit import buyer_band, summarize
+
+        self.assertEqual([buyer_band(n) for n in (64, 65, 75, 76, 84, 85)], [
+            "under_65", "entry_65_75", "entry_65_75", "transition_76_84",
+            "transition_76_84", "advanced_85_plus",
+        ])
+        for bad in (None, True, 0, 101):
+            with self.assertRaises(ValueError):
+                buyer_band(bad)
+        rows = {
+            n: dict(band=buyer_band(n), supplemental=n == 72, upgrades=int(n != 65),
+                    low_budget_upgrades=int(n != 65), low_budget_unresolved=2, low_budget_repair_cases=1)
+            for n in (65, 72, 98)
+        }
+        entry = summarize(rows)["entry_65_75"]
+        self.assertEqual(entry, dict(verified=1, wins=0, low_budget_wins=0,
+                                     low_budget_cases=6, low_budget_unresolved=2, low_budget_repair_cases=1))
+
     def test_incomplete_grid_and_unexplained_results_are_rejected(self):
         from procurement_stage_audit import GRID, inspect
 
@@ -128,7 +156,13 @@ class Resources(unittest.TestCase):
                 for n, goal in GRID
             ]
         }
+        with self.assertRaisesRegex(ValueError, "preview"):
+            inspect(dict(row, quest_preview={}), 100)
         self.assertEqual(inspect(row, 100)["upgrades"], 0)
+        self.assertEqual(inspect(row, 100)["low_budget_unresolved"], 6)
+        for c in row["cases"]:
+            c["repairs"] = 3
+        self.assertEqual(inspect(row, 100)["low_budget_repair_cases"], 6)
         row["cases"][0].pop("reason")
         with self.assertRaisesRegex(ValueError, "unexplained"):
             inspect(row, 100)

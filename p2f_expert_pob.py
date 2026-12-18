@@ -330,7 +330,7 @@ def brief(stats):
         a + "不足" for a in ("Str", "Dex", "Int") if stats.get(a, 0) < stats.get("Req" + a, 0)
     ]
     if stats.get("SpiritUnreserved", 0) < 0:
-        result["issues"].append("导出精魂为负，须先核查剧情奖励" if stats.get("Spirit") == 1 else "未保留精魂为负")
+        result["issues"].append("未保留精魂为负，须先核查剧情奖励、武器组及技能保留，不能直接认定实穿缺口")
     result["hit"] = {k: v for k, v in stats.items() if k.endswith("HitAverage")}
     return result
 

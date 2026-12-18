@@ -47,12 +47,16 @@ def metrics(row):
 
 
 def eligible(row):
-    stats = metrics(row)
-    return (
-        all(n == 0 for n in stats["gaps"].values())
-        and stats["spirit"] is not None
-        and stats["spirit"] >= 0
-    )
+    return not failed_requirements(metrics(row))
+
+
+def failed_requirements(panel):
+    failures = [key for key, value in panel["gaps"].items() if value != 0]
+    if panel["spirit"] is None:
+        failures.append("unknown_spirit")
+    elif panel["spirit"] < 0:
+        failures.append("spirit")
+    return failures
 
 
 def batch(xml, scenarios):
@@ -468,13 +472,22 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             > 0
             for cost, delta in singles
         )
+        record["blocked_by"] = blocked = {}
         for p in plans:
             row = rows[p["token"]]
             gain = ev.gain(base, row)
-            if not gain or not eligible(row) or p["deferred"]:
+            failures = failed_requirements(metrics(row))
+            if not gain:
+                failures.append("missing_gain")
+            if p["deferred"]:
+                failures.append("deferred")
+            if failures:
+                for key in failures:
+                    blocked[key] = blocked.get(key, 0) + 1
                 continue
             issues = search.mechanisms(s, p)
             if issues:
+                blocked["mechanism"] = blocked.get("mechanism", 0) + 1
                 record.setdefault("warnings", []).append(issues)
                 continue
             record["valid"] += 1
@@ -583,6 +596,7 @@ def evaluate(
     supplemental=False,
     archive=None,
     preview=False,
+    quest_preview=False,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -653,6 +667,18 @@ def evaluate(
             report["continuity"][slot] = len(added)
     if not entries:
         raise ValueError("No overlapping rare slots")
+    if quest_preview:
+        import p2f_quest_panel as quests
+
+        # Hold market listings fixed and only change the buyer's three reward flags.
+        trial = ET.fromstring(xml)
+        quests.apply(trial, dict.fromkeys(quests.SPIRIT, True))
+        xml = ET.tostring(trial, encoding="unicode")
+        changed = batch(xml, {"quest": xml})["quest"]
+        if changed.get("main_skill") != a.get("main_skill") or changed.get("unverified_skill"):
+            raise ValueError("Quest preview changed the main skill")
+        report["quest_preview"] = metrics(changed)
+        a = changed
     control = {}
     optimize(xml, target, a, control, False)
     report["relaxed"] = control
@@ -700,7 +726,11 @@ def main():
         action="store_true",
         help="Separate what-if only. Never included in stage audit.",
     )
+    parser.add_argument("--preview-quest-spirit", action="store_true",
+                        help="Assume all three Spirit rewards on a copy. Offline, excluded from audit.")
     args = parser.parse_args()
+    if args.preview_quest_spirit and (args.preview_reservation or args.live):
+        parser.error("Run the Spirit quest preview separately on cached listings")
     if len(args.pairs) % 2:
         parser.error("expected alternating low and high XML files")
     args.market.mkdir(parents=True, exist_ok=True)
@@ -716,6 +746,7 @@ def main():
             args.supplemental,
             args.archive,
             args.preview_reservation,
+            args.preview_quest_spirit,
         )
         output = args.market / (
             low.stem
@@ -727,6 +758,8 @@ def main():
             + (".replacement" if args.replacement else "")
             + (".bands" if args.bands else ".verified")
         )
+        if args.preview_quest_spirit:
+            output = output.with_name(output.name + ".quest-preview")
         if args.preview_reservation:
             output=output.with_name(output.name+".preview")
         output.write_text(json.dumps(result, ensure_ascii=False, indent=2), "utf8")

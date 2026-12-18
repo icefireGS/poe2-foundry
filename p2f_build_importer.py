@@ -478,6 +478,51 @@ def _parse_pob_item_text(raw_text: str, db: Any) -> dict[str, Any]:
     }
 
 
+def spirit_export(root, stats):
+    from p2f_quest_panel import SPIRIT
+
+    cfg = root.find("Config")
+    if cfg is None:
+        active = None
+    else:
+        active = next((s for s in cfg.findall("ConfigSet")
+                       if s.get("id") == cfg.get("activeConfigSet", "1")), cfg)
+    flags = {i.get("name"): i.get("boolean") for i in active.findall("Input")
+             if i.get("name") in SPIRIT} if active is not None else {}
+    return {"export": {k: stats[k] for k in ("Spirit", "SpiritUnreserved") if k in stats},
+            "quest_flags": flags}
+
+
+def spirit_note(audit):
+    if not audit:
+        return ""
+    from p2f_quest_panel import SPIRIT
+
+    def values(source):
+        return tuple(source.get(k) for k in ("Spirit", "SpiritUnreserved"))
+
+    raw = values(audit["export"])
+    local = values(audit.get("local", {}))
+    if raw == local == (None, None):
+        return ""
+    notes = []
+    for label, pair in (("原始导出", raw), ("本地 PoB", local)):
+        if pair != (None, None):
+            notes.append(f"{label}总精魂 {pair[0] if pair[0] is not None else '未知'}，剩余 {pair[1] if pair[1] is not None else '未知'}")
+    flags = audit["quest_flags"]
+    if all(flags.get(k) == "false" for k in SPIRIT):
+        notes.append("导出中三项剧情精魂奖励全部关闭，实际完成情况未知")
+    elif not all(flags.get(k) in ("true", "false") for k in SPIRIT):
+        notes.append("剧情精魂奖励记录不完整")
+    try:
+        if any(float(a) != float(b) for a, b in zip(raw, local) if a is not None and b is not None):
+            notes.append("两次结果不一致，核对武器组、启用技能和保留倍率")
+    except (TypeError, ValueError):
+        notes.append("精魂数值无法核实")
+    notes.append("以实穿面板核实，禁止直接推断采购缺口或自动补满任务奖励")
+    return "。".join(notes)
+
+
 def target_reference(root):
     """Keep exported values tied to the original selection even if the skill sweep changes it."""
     build = root.find("Build")
@@ -715,6 +760,7 @@ def _parse_pob_xml(xml_text: str, db: Any) -> dict[str, Any]:
         "ok": True,
         "pob_snapshot": remember(xml_text),
         "target_reference": target_reference(root),
+        "spirit_audit": spirit_export(root, stats),
         "source_type": "pob_code",
         "overview": overview,
         "stats": stats,
@@ -842,6 +888,9 @@ def format_build_as_markdown(parsed: dict[str, Any]) -> str:
 
     if ref := parsed.get("target_reference"):
         lines.append("- 目标原始导出面板 " + json.dumps(ref, ensure_ascii=False) + "。" + TARGET_RULE)
+
+    if note := spirit_note(parsed.get("spirit_audit")):
+        lines.append("- **精魂核查** " + note)
 
     warns = parsed.get("export_warnings") or []
     if warns:
@@ -1741,6 +1790,10 @@ def build_prompt_from_ext_payload(db: Any, payload: dict[str, Any]) -> dict[str,
                 # 用修补后的 PoB2 实算主面板同步覆盖顶部旧 <PlayerStat>，彻底消除“两套护甲/EHP/攻速打架”！
                 if calc_res.get("ok") and isinstance(calc_res.get("stats"), dict):
                     st_sync = calc_res["stats"]
+                    if "spirit_audit" in parsed_pob:
+                        parsed_pob["spirit_audit"]["local"] = {
+                            k: st_sync[k] for k in ("Spirit", "SpiritUnreserved") if k in st_sync
+                        }
                     synced_top: dict[str, Any] = {}
                     for k_s in (
                         "TotalDPS", "CombinedDPS", "Speed", "CritChance", "CritMultiplier", "HitChance",

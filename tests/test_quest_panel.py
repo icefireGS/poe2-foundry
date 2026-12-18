@@ -5,6 +5,24 @@ import p2f_quest_panel as q
 
 
 class QuestPanel(unittest.TestCase):
+    def test_spirit_export_respects_active_config_and_keeps_original(self):
+        from p2f_build_importer import spirit_export, spirit_note
+
+        root = ET.fromstring('<PathOfBuilding><Config activeConfigSet="2">'
+                             '<ConfigSet id="1"/><ConfigSet id="2"/></Config></PathOfBuilding>')
+        q.apply(root, dict.fromkeys(q.SPIRIT, False))
+        stats = {"Spirit": "13", "SpiritUnreserved": "-77"}
+        data = spirit_export(root, stats)
+        data["local"] = {"Spirit": 13, "SpiritUnreserved": 0}
+        text = spirit_note(data)
+        self.assertIn("三项剧情精魂奖励全部关闭", text)
+        self.assertIn("两次结果不一致", text)
+        self.assertIn("剩余 0", text)
+        self.assertEqual(data["export"], stats)
+        q.apply(root, dict.fromkeys(q.SPIRIT, True))
+        self.assertNotIn("全部关闭", spirit_note(spirit_export(root, stats)))
+        self.assertEqual(spirit_note(spirit_export(root, {})), "")
+
     def test_verified_only(self):
         char = dict(
             panelStats={"精魂": 100, "生命": 1589, "魔力": 460},
