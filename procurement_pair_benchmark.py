@@ -319,6 +319,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         own = {k: before[k] - empty[k] for k in before}
         keep = {
             "name": "现穿",
+            "rarity": e.get("worn_rarity", "rare"),
             "measured_spirit": base["stats"].get("Spirit", 0) - stripped[f"slot{i}"]["stats"].get("Spirit", 0),
             "mods": worn.get(slot, {}).get("mods", []),
             "req": {},
@@ -549,6 +550,10 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             if issues:
                 blocked["mechanism"] = blocked.get("mechanism", 0) + 1
                 record.setdefault("warnings", []).append(issues)
+                record.setdefault("review_only", []).append({
+                    "issues": issues, "gain": gain, "spent":p["total"]/10,
+                    "tradeoffs":ev.tradeoffs(base,row), "after":metrics(row),
+                })
                 continue
             record["valid"] += 1
             record.setdefault("candidates", []).append(
@@ -662,6 +667,8 @@ def evaluate(
     tiered=False,
     budgets=None,
     protected_slots=(),
+    transition=False,
+    optional_uniques=(),
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -697,6 +704,8 @@ def evaluate(
         entries = [e for e in entries if e["slot"] in scope and market.get(full.category(e))]
         groups = {}
         for e in entries:
+            if e["slot"] in optional_uniques:
+                e["worn_rarity"] = "unique"
             pool = [dict(o) for o in market[full.category(e)].values()]
             for item in pool:
                 scores = full.pe._score_worn_item(
@@ -753,6 +762,21 @@ def evaluate(
     optimize(xml, target, a, control, False)
     report["relaxed"] = control
     improved, base = optimize(xml, target, a, report)
+    if transition:
+        import p2f_entry_transition as entry
+        choice = entry.suggest(improved, level, base=base)
+        if choice:
+            trial = entry.apply(improved, choice, level)
+            changed = batch(improved, {"transition": trial})["transition"]
+            gain = ev.gain(base, changed)
+            if (not gain or min(gain) < 0 or ev.tradeoffs(base, changed) or changed.get("unverified_skill")
+                    or search.deficits(base, changed) != choice["gaps"]):
+                raise ValueError("Transition did not reproduce")
+            report["transition"] = entry.describe(choice)
+            report["before_transition"] = report["bd"]
+            report["bd"] = metrics(changed)
+            report["bd_gain"] = ev.gain(a, changed)
+            improved, base = trial, changed
     if preview:
         options = search.spirit_review(improved, 16)
         choice = next((x for x in options if x["remaining"] >= 0), None)

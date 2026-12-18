@@ -942,6 +942,18 @@ def continuity_search(s, failed=None):
                 b["options"][key]["continuity_probe"] = True
 
 
+def optional_unique(s, bundle):
+    """Only consider the player's replaceable armour or jewellery on the rescue pass."""
+    worn = bundle["options"].get("") or {}
+    if (not 1 <= (s.get("level") or 0) <= 80 or bundle.get("required") or bundle.get("core")
+            or bundle["lock"] is not None or bundle["slot"] in s.get("required_slots", ())
+            or bundle["slot"] not in ("手套", "鞋子", "腰带", "头盔", "胸甲", "左戒", "右戒", "项链")
+            or str(worn.get("rarity", "")).lower() not in ("unique", "暗金")):
+        return False
+    return not any(re.search(r"获得技能|赋予技能|Grants Skill|额外技能栏|[Jj]ewel [Ss]ocket|珠宝孔", str(line))
+                   for line in worn.get("mods") or ())
+
+
 def transition_search(s, attempted, force=False):
     """Compare affordable live alternatives before touching locks or proposing extra spend."""
     cap = None if s["budget"] is None else s["budget"] - spent(s)
@@ -959,7 +971,8 @@ def transition_search(s, attempted, force=False):
         floor = min(prices, default=None)
         if b.get("core") or b["required"]:
             minimum += floor or 0
-        if (i not in attempted and b.get("core") and not b["entry"].get("swap_role") and not b["entry"].get("weapon")
+        if (i not in attempted and (b.get("core") or (force and optional_unique(s,b)))
+                and not b["entry"].get("swap_role") and not b["entry"].get("weapon")
                 and b["slot"] not in ws.SWAPS and b["slot"] not in s.get("required_slots", ())
                 and not (jewel_slot(b["slot"]) and "珠宝" in s.get("required_slots", ()))):
             targets.append((i, b, floor))
@@ -1081,6 +1094,8 @@ def replan(s, failed=None, retry=False, refresh=False):
     s.pop("reservation_candidate", None)
     s.pop("augment_info", None)
     check = s.get("panelCheck") or {}
+    if check.get("attributeConflict"):
+        s["notice"] += "现穿属性与国服不一致，请先核对天赋、技能和武器组。" + "、".join(check["attributeConflict"]) + "。"
     if (
         not s.get("jewels_only")
         and check.get("total") is not None
@@ -1178,6 +1193,11 @@ def replan(s, failed=None, retry=False, refresh=False):
             print(f"[采购] 确定性加工跳过 {exc}", flush=True)
             local["notice"] += "加工报价或实算不可用，已跳过。"
     _plan_order(local, failed, retry and not refresh, attempted, refreshed=refresh)
+    if (local.get("blocked") and local.get("xml") and not local.get("confirmed_reservation")
+            and 1 <= (local.get("level") or 0) <= 80 and (local.get("tree_context") or {}).get("seed")
+            and not local.get("_entry_reviewed")):
+        transition_notice(local)
+    local.pop("_entry_reviewed", None)
     local.pop("_finishes", None)
     local.pop("_augments", None)
     s.update(local)
@@ -1273,6 +1293,24 @@ def single_upgrades(s, plans):
             break
 
 
+def transition_notice(s):
+    import p2f_entry_transition as entry
+    import p2f_tree_optimizer as tree
+    seed = s["tree_context"]["seed"]
+    s["_entry_reviewed"] = True
+    plan = {"ids": [b["lock"] or "" for b in s["bundles"]], "runes": []}
+    try:
+        xml = tree.variant(tree.locked_xml(dict(s, current=plan)), set(map(str, seed["node_ids"])),
+                           set(), attributes.layout(seed, plan))
+        protected = (s.get("profile") or {}).get("core_skills") or []
+        choice = entry.suggest(xml, s["level"], protected)
+        if choice:
+            s["reservation_candidate"] = dict(transition=choice, skill=entry.describe(choice),
+                    remaining=choice["remaining"], level=s["level"], protected=protected)
+    except (KeyError, TypeError, OSError, ValueError, RuntimeError, ET.ParseError):
+        s["notice"] += "未完成低等级过渡复核，技能配置保留。"
+
+
 def reservation_notice(s, plan=None):
     """Show a what-if on the final selected equipment without changing any skills."""
     seed = (s.get("tree_context") or {}).get("seed")
@@ -1280,6 +1318,10 @@ def reservation_notice(s, plan=None):
         return
     import p2f_tree_optimizer as tree
 
+    if 1 <= (s.get("level") or 0) <= 80 and not s.get("confirmed_reservation"):
+        if not s.get("_entry_reviewed"):
+            transition_notice(s)
+        return
     baseline = plan or {"ids": [b["lock"] or "" for b in s["bundles"]], "runes": []}
     try:
         xml = tree.variant(
@@ -1781,6 +1823,11 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
     if ((p.get("pob") or {}).get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) < 0:
         p["unverified"] = True
         reservation_notice(s, p)
+    if (s.get("panelCheck") or {}).get("attributeConflict") and any(
+        key and b["lock"] is None for b,key in zip(s["bundles"],p["ids"])
+    ):
+        p["unverified"] = True
+        s["notice"] += "属性差异可能引起多买，确认前保留现穿及已购装备。"
     p["mechanisms"] = joint.mechanism_review(s, p)
     issues = [r["message"] for r in p["mechanisms"]]
     if issues:
@@ -2410,6 +2457,8 @@ def action(body):
                 choice = s.get("reservation_candidate")
                 if not choice or choice["remaining"] < 0 or s.get("confirmed_reservation"):
                     raise ValueError("请先复核技能保留")
+                if choice.get("transition") and choice["level"] != s["level"]:
+                    raise ValueError("角色等级已变化，请重新试算")
                 joint.apply_reservation(s["xml"], choice)
                 s["confirmed_reservation"] = choice
             else:

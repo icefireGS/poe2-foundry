@@ -200,7 +200,8 @@
      if(s.fullyPaid&&s.blocked)html+=note('原单已购齐，以下提示仅涉及原单上次重算。');
      if(s.notice)html+=note(s.notice);
      if(!s.finalTree&&!s.treeStatus){
-       if(s.confirmedReservation)html+=note('本单模拟停用 '+s.confirmedReservation.skill)+button('reset_reservation','恢复技能并重查');
+       if(s.confirmedReservation)html+=note((s.confirmedReservation.transition?'本单过渡模拟 · ':'本单模拟停用 ')+s.confirmedReservation.skill)+button('reset_reservation','恢复技能并重查');
+       else if(s.reservationCandidate?.transition)html+=note('PoB 过渡试算 · '+s.reservationCandidate.skill+'。请核对技能联动，替换宝石的费用未计入。')+button('confirm_reservation','采用过渡配置并重查');
        else if(s.reservationCandidate)html+=button('confirm_reservation','确认技能开关并重查');
      }
      if(s.searches?.length){
@@ -431,7 +432,7 @@
       if(!(Number(amount)>0)){error='请输入正数。';draw();return}
       req.amount=Number(amount);
    }
-   if(action==='confirm_reservation'&&!confirm('确认模拟停用「'+s.reservationCandidate.skill+'」并重新查价？请核对触发、增益与充能依赖。此操作只影响本单。'))return;
+   if(action==='confirm_reservation'&&!confirm((s.reservationCandidate.transition?'确认模拟过渡配置「':'确认模拟停用「')+s.reservationCandidate.skill+'」并重新查价？请核对触发、增益与充能依赖。此操作只影响本单。'))return;
    if(action==='archive'&&!confirm('归档后保留本地记录，新计划将独立记账。继续吗？'))return;
    busy=['replan','increase','goal','confirm_reservation','reset_reservation'].includes(action)?'正在重算各部位权重并重新查价…':action==='miss'?'正在匹配装备并核算整套方案…':'正在保存…';
    ++counter;draw();

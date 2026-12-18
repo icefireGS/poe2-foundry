@@ -374,7 +374,13 @@ def enrich(sheet, data, preferred=""):
                     row, _, inferred = measure(xml, group, observed, version)
         name, english, number, count = groups[group - 1]
         st = row["stats"]
-        notes = []
+        from p2f_entry_transition import mismatch
+        notes = mismatch(data.get("stats"), st)
+        for gem in (data.get("raw") or {}).get("skills") or []:
+            reqs = [str(value[0]) for r in gem.get("requirements") or [] if r.get("name")=="等级"
+                    for value in r.get("values") or [] if value]
+            if any(v.isdigit() and int(v)>int(data["overview"]["level"]) for v in reqs):
+                notes.append(f"{gem.get('baseType','技能')}的回传需求超过角色等级，请核对技能来源和启用状态。")
         # Never replace measured game fields or accept PoB's default unarmed fallback.
         if row.get("main_skill") == english and st.get("CombinedDPS", 0) > 0:
             sheet["main"] = number or group

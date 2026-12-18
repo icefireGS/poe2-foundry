@@ -15,6 +15,17 @@ from procurement_live_cohort import verify
 CAPS = (0.5, 1, 5, 25, 100, 150, 200)
 
 
+def market_page(*args):
+    # A dedicated benchmark may wait through the advertised cooldown.
+    # Never issue a new request early, or change the interactive UI timeout.
+    limit = full.pe._trade_wait_limit
+    token = limit.set(3600.0)
+    try:
+        return full.market_page(*args)
+    finally:
+        limit.reset(token)
+
+
 def inputs(root, key):
     name = next((n for n, v in PAIRS.items() if v == key), None)
     lo = root / "advanced" / "buyers" / name if name else root / "verified" / (key + "lo")
@@ -45,7 +56,7 @@ def board_for(out):
 
 @pc.warm_search
 def capture(root, out, key):
-    if (out / key).exists():
+    if (out / key / "done.json").exists():
         raise FileExistsError("Use a fresh output directory for new listings")
     board = board_for(out)
     div = board["rates"]["divine"]
@@ -66,7 +77,7 @@ def capture(root, out, key):
     def query(e, local, req, label, band=None):
         cat = full.category(e)
         start = time.time()
-        rows = full.market_page(out, board, True, "live-stage", req, dict(local, stat_weights={}), e, level)
+        rows = market_page(out, board, True, "live-stage", req, dict(local, stat_weights={}), e, level)
         accepted = [
             v
             for v in rows
@@ -149,7 +160,7 @@ def capture(root, out, key):
 
 
 @pc.warm_search
-def solve_live(root, out, key, label):
+def solve_live(root, out, key, label, *, transition=False, fallback=False):
     folder = out / key
     board = read(folder / "board.json")
     lo, hi, profiles = inputs(root, key)
@@ -164,6 +175,16 @@ def solve_live(root, out, key, label):
     archive = folder / (label + "_eligible.json")
     dump(archive, pool)
     locked = {o["slot"] for o in profiles[0]["equipped_items"] if o["rarity"] == "Unique"}
+    optional = set()
+    if fallback:
+        level = profiles[0]["overview"]["level"]
+        for old in profiles[0]["equipped_items"]:
+            slot = old["slot"]
+            if slot in locked and full.panel.optional_unique(
+                {"level": level}, {"slot": slot, "lock": None, "options": {"": old}}
+            ):
+                optional.add(slot)
+        locked -= optional
     start = time.monotonic()
     result = pair.evaluate(
         lo,
@@ -177,7 +198,10 @@ def solve_live(root, out, key, label):
         tiered=True,
         budgets=CAPS,
         protected_slots=locked,
+        transition=transition,
+        optional_uniques=optional,
     )
+    result["review_only_uniques"] = sorted(optional)
     result["seconds"] = time.monotonic() - start
     result["source_archive"] = meta["archive"]
     result["listings"] = len({k for m in pool.values() for k in m})
@@ -230,7 +254,7 @@ def refine(root, out, key):
                 break
             req = planner.query(raw, route, stats, div * 200)
             start = time.time()
-            rows = full.market_page(
+            rows = market_page(
                 out, board, True, "live-stage", req, dict(local, stat_weights={}), entry, level
             )
             seen = pool.setdefault(full.category(entry), {})
@@ -269,7 +293,7 @@ def refine(root, out, key):
             "sort": {"price": "asc"},
         }
         start = time.time()
-        rows = full.market_page(out, board, True, "live-stage", req, {}, e, level)
+        rows = market_page(out, board, True, "live-stage", req, {}, e, level)
         valid = [
             o for o in rows if o["live_item_name"] == e["name"] and o["live_base_type"] == e["base_type"]
         ]
@@ -339,7 +363,7 @@ def economy(root, out, key):
         )
         req = planner.query(raw, route, stats, cap)
         start = time.time()
-        rows = full.market_page(out, board, True, "live-stage", req, dict(local, stat_weights={}), e, level)
+        rows = market_page(out, board, True, "live-stage", req, dict(local, stat_weights={}), e, level)
         bucket = pool.setdefault(full.category(e), {})
         n = len(bucket)
         for o in rows:
@@ -380,7 +404,7 @@ def export(root, out, keys, dest):
         check_pair(
             report, inputs(root, key)[2], seen, buyer_levels=(85, 95) if key in PAIRS.values() else (65, 75)
         )
-        if (report["bd"], report["low"]) != (first["bd"], first["low"]):
+        if (report.get("before_transition", report["bd"]), report["low"]) != (first["bd"], first["low"]):
             raise ValueError("different starting build")
         verify(first, board["rates"]["divine"], budgets=CAPS)
         verify(report, board["rates"]["divine"], budgets=CAPS)
@@ -417,7 +441,10 @@ def export(root, out, keys, dest):
             ):
                 status = "需确认取舍"
             if ok and (
-                risks or not best.get("costs_ok") or spent > board["rates"]["divine"] * c["budget"] + 0.01
+                risks
+                or not best.get("costs_ok")
+                or best.get("token") != c.get("token")
+                or spent > board["rates"]["divine"] * c["budget"] + 0.01
             ):
                 raise ValueError("unexpected loss or overspend")
             records.append(
@@ -428,7 +455,14 @@ def export(root, out, keys, dest):
                     "参考等级": report["levels"][1],
                     "预算D": c["budget"],
                     "方向": {"offense": "输出", "defense": "生存", "balanced": "均衡"}[c["goal"]],
+                    "过渡模拟（需确认）": report.get("transition", ""),
+                    "过路点调整": str(c.get("transfers") or ""),
                     "首轮通过": int(old["status"] == "upgrade"),
+                    "首轮报价E": old["spent"] if old["status"] == "upgrade" else "",
+                    "首轮DPS提升%": round(old["gain"][0], 3) if old["status"] == "upgrade" else "",
+                    "首轮EHP提升%": round(old["gain"][1], 3) if old["status"] == "upgrade" else "",
+                    "通过后换装部位": " / ".join(c["slots"]) if ok else "",
+                    "PoB可穿但机制待核对": len(c.get("review_only", [])),
                     "复查结果": status,
                     "原DPS": report["low"]["dps"],
                     "原EHP": report["low"]["ehp"],

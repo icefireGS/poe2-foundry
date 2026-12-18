@@ -595,6 +595,9 @@ def apply_reservation(xml, choice):
     from xml.etree import ElementTree as ET
     from p2f_expert_pob import selected
 
+    if choice.get("transition"):
+        from p2f_entry_transition import apply
+        return apply(xml, choice["transition"], choice["level"], choice.get("protected", ()))
     root = ET.fromstring(xml)
     primary, names = evidence.selected_skills(xml)
     groups = choice.get("groups") or [choice["group"]]

@@ -538,7 +538,9 @@ def calibrate_worn(s, char):
                 own = results.get("linked", {})
         known = {name for name, cost in quests.reservation(skills)}
         s["questFlags"] = flags
+        from p2f_entry_transition import mismatch
         s["panelCheck"] = {
+            "attributeConflict": mismatch(char["panelStats"], st),
             "observed": int(char["panelStats"]["精魂"]),
             "defences": [
                 {"name": cn, "actual": char["panelStats"][cn], "pob": st[k]}
