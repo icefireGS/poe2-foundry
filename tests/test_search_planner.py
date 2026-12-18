@@ -59,6 +59,26 @@ class PlannerTests(unittest.TestCase):
             planner.continuity_routes(e, stats, {"mods": ["每击中一名敌人获得 6 点生命"]}, profile)
         )
 
+    def test_leech_ring_can_cover_chaos_with_implicit_and_suffix(self):
+        entry = {"slot": "右戒", "rarity": "rare"}
+        profile = {"stat_weights": {"accuracy": 2}}
+        planner.pools.assign(profile, planner.pools.collect([entry]))
+        stats = planner.pools.for_item(profile, entry)["item_stats"]
+        old = {
+            "mods": ["Leech 6% of Physical Attack Damage as Mana", "+124 to maximum Life"],
+            "own": {"chaos": 25},
+        }
+        routes = planner.continuity_routes(entry, stats, old, profile)
+        filters = planner.query(BASE, routes[0], stats, 100)["query"]["stats"][0]["filters"]
+        self.assertIn({"id": "pseudo.pseudo_total_chaos_resistance", "value": {"min": 25}}, filters)
+        self.assertTrue(any(stats[i]["text"].endswith("魔力偷取") for i in routes[0]["ids"]))
+        self.assertTrue(
+            any(
+                not r.get("totals") and all(stats[i]["key"] != "chaos_res" for i in r["ids"])
+                for r in routes[:3]
+            )
+        )
+
     def test_boot_armour_and_speed_require_same_item(self):
         e = {"slot": "鞋子"}
         profile = {"stat_weights": {"armour_to_ele": 1}}

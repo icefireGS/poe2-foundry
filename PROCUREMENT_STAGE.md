@@ -11,9 +11,9 @@
 
 ## 结果
 
-[150 个场景的逐项结果](procurement_stage_results.csv)汇总了 2,216 个按部位计数的候选、330 次单件试算。24 个场景找到付费升级，其中 9 个需要确认清图影响。30 个保留现穿，96 个因原有缺口或换装代价未找到通过全部条件的升级。同一套方案可能在多个预算下重复出现。通过的组合中未发现超预算、三维或精魂不足，生产排序与严格筛选一致。全部场景有结果或未升级原因。
+[150 个场景的逐项结果](procurement_stage_results.csv)汇总了 2,227 个按部位计数的候选、359 次单件试算。24 个场景找到付费升级，其中 9 个需要确认清图影响。30 个保留现穿，96 个因原有缺口或换装代价未找到通过全部条件的升级。同一套方案可能在多个预算下重复出现。通过的组合中未发现超预算、三维或精魂不足，生产排序与严格筛选一致。全部场景有结果或未升级原因。
 
-488 项自动化测试通过。已购锁和机制提示有专项回归，不能由本次空订单起步的市场回放推断所有已购状态都已验证。
+492 项自动化测试通过。已购锁和机制提示有专项回归，不能由本次空订单起步的市场回放推断所有已购状态都已验证。
 
 | 低配与参考 | 升华和主技能 | 严格升级 / 15 | 结论 |
 | --- | --- | ---: | --- |
@@ -34,15 +34,25 @@
 
 另用早期版本将 1,305 条按类别汇总的挂单重新评分做压力对照，150 个场景未取得严格升级。扩大候选池仍会在有限的单件试算中漏掉功能匹配的物件。该对照与按流派定向搜索的样本构成不同，无法直接归因于单个算法改动。
 
+## 第二轮复测发现
+
+同一组 p55 快照中，5 D 均衡方向仍花 707.8 E。输出方向改用头盔和两枚戒指，花 1,375.8 E，DPS 从 119,913 到 126,767（+5.72%），EHP +8.39%。此前同档输出方向花 707.8 E，DPS +2.00%。相同预算下的防御方向仍能选到 EHP +11.98% 的组合。25 D 输出方向从 +4.49% DPS、+10.94% EHP 改为 +5.72% DPS、+8.39% EHP，少花 1,094.7 E，仍需确认分裂效果。
+
+对 p23 和 p68 旧查询池的 233 和 272 个单件场景逐件复算，没有单件独立通过全部条件。按总混抗查价后，p23 新增了一件底材混抗 9% 和显式混抗 20% 的戒指，PoB 复核后仍保留现穿。低档查询保留一个不限定混抗的入口，让其他部位也能补足缺口。
+
+单独执行 `--preview-reservation` 时，脚本将试停技能写入临时 XML，再跑 15 个组合。p75 试停 Berserk 后 15 个场景都可以保留现穿。p62 试停两组技能后仍缺 32 智慧，有组合可修复，但没通过严格升级判定。两组共 30 个条件试验输出到独立的 .preview 文件，不参与正式成绩。面板仅针对已选装备、符文和属性点试算保留变化，不会替用户关闭技能。
+
+本次回放与实际采购共用缺口候选筛选函数。回放用 25 D 的上限预选，再按各档预算求解，实际面板按当次剩余预算预选。两者试算数量和普通候选顺序仍有差异。
+
 ## 复测
 
 原始 XML、来源与脱敏挂单在本机 output/ninja_bench 下，未提交到仓库。脚本默认只回放，缺页时显式失败。采集新挂单需要配置国服市集并加 `--live`。审计时将 XML 和同名 .source 放在回放目录的上一级，忍者网 rank0 来自同级的 liveboard 目录。每组只跑一次，汇总时排除补充组。
 
 ```powershell
 $dir = "output/ninja_bench/pairs"
-python procurement_pair_benchmark.py "$dir/stage3" "$dir/p55.xml" "output/ninja_bench/liveboard/rank0.xml" --bands --replacement --joint
-python procurement_pair_benchmark.py "$dir/stage3" "$dir/E57LZOFg7Lfn.xml" "$dir/p36.xml" --supplemental --replacement --joint
-python procurement_stage_audit.py "$dir/stage3"
+python procurement_pair_benchmark.py "$dir/stage5" "$dir/p55.xml" "output/ninja_bench/liveboard/rank0.xml" --bands --replacement --joint
+python procurement_pair_benchmark.py "$dir/stage5" "$dir/E57LZOFg7Lfn.xml" "$dir/p36.xml" --supplemental --replacement --joint
+python procurement_stage_audit.py "$dir/stage5"
 python -m unittest discover -s tests -t .
 ```
 

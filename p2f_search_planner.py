@@ -558,6 +558,13 @@ def continuity_routes(entry, stats, worn, profile):
         return results
     chaos = int(own.get("chaos", 0))
     if chaos > 0 and "chaos_res" in pool and keys:
+        # A base implicit can supply part of the chaos floor. Keep the leech and life
+        # requirements, then ask Trade2 for the combined amount, not one suffix.
+        for key in keys[:2]:
+            size = len(results)
+            add(anchors + attrs + [(key, max(1, int(stats[pool[key]]["roll"] * 0.6)))])
+            if len(results) > size:
+                results[-1]["totals"] = {"pseudo.pseudo_total_chaos_resistance": chaos}
         key = keys[0]
         add(
             anchors
@@ -566,14 +573,24 @@ def continuity_routes(entry, stats, worn, profile):
         )
         # A little less flat life can be recovered by a second slot. Keep the
         # functional suffix and chaos floor in the fallback query.
-        add([p for p in anchors if p[0] != "life"] + [("chaos_res", min(chaos,25)),
-             (key,max(1,int(stats[pool[key]]["roll"]*.65)))])
+        add(
+            [p for p in anchors if p[0] != "life"]
+            + [("chaos_res", min(chaos, 25)), (key, max(1, int(stats[pool[key]]["roll"] * 0.65)))]
+        )
     for key in keys[:2]:
         roll = stats[pool[key]].get("roll") or 1
         extra = [(key, max(1, int(roll * 0.6)))]
         add(anchors + attrs + extra)
     if attrs:
         add(anchors + attrs)
+    # Keep a relaxed search inside the low-depth three-query allowance.
+    if len(results) > 3 and results[0].get("totals"):
+        fallback = next(
+            (r for r in results if not r.get("totals") and pool["chaos_res"] not in r["ids"]), None
+        )
+        if fallback and results.index(fallback) >= 3:
+            results.remove(fallback)
+            results.insert(2, fallback)
     return results
 
 
@@ -767,6 +784,7 @@ def query(base, route, stats, cap, factor=0.55):
         elif not route["loose"] and r.get("roll", 0) >= 1 and r.get("key"):
             f["value"] = {"min": max(1, int(r["roll"] * factor))}
         fs.append(f)
+    fs.extend({"id":sid,"value":{"min":amount}} for sid,amount in route.get("totals",{}).items())
     q["stats"] = [{"type": "and", "filters": fs}] if fs else []
     if route["name"] == "高阶核心与空位":
         # No trusted free-prefix filter on CN. Fetch uncorrupted high rolls; verify groups locally.

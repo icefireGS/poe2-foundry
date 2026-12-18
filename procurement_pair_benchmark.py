@@ -10,6 +10,7 @@ import p2f_expert_pob as expert
 import p2f_joint_search as search
 import p2f_pob_calc as pc
 import procurement_full_benchmark as full
+from p2f_item_value import coverage_probes, prioritize_coverage
 from p2f_purchase_solver import ATTR, RES, solve, units
 
 ev = full.evidence
@@ -302,6 +303,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     probes = {}
     refs = {}
     probe_slots = {}
+    extra_probes=set()
     report["offers"] = {}
     for i, e in enumerate(entries):
         slot = e["slot"]
@@ -342,7 +344,12 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         continuity = [(k, o) for k, o in offers if o.get("continuity_probe")]
         regular, focused = full.pe.planner.probe_order((k, o) for k, o in offers if not o.get("continuity_probe"))
         report.setdefault("focused", {})[slot] = len(focused)
-        for key, o in regular[:6] + focused[:2] + continuity[:6]:
+        picked = dict(regular[:6] + focused[:2] + continuity[:6])
+        for key in coverage_probes(dict(s, budget=units(25 * div)), bundle, offers):
+            if key not in picked:
+                extra_probes.add((i, key))
+            picked[key] = bundle["options"][key]
+        for key, o in picked.items():
             token = "p" + str(len(probes))
             probes[token] = fitted(
                 xml, dict(s, bundles=[bundle]), {"ids": [key], "runes": []}
@@ -398,12 +405,22 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 "trial": {"dps": gain[0], "ehp": gain[1]},
             }
     report.update(probes=len(probes), positive_probes=len(singles))
+    extra_fits = [
+        (refs[k], refs[k]["fit"])
+        for k, pair in probe_slots.items()
+        if pair in extra_probes and "fit" in refs[k]
+    ]
     # Retain unprobed options in the full pool, verify the final combinations natively.
     trials = {}
     cases = []
     for amount in [0.5, 1, 5, 10, 25]:
         for goal in ["balanced", "offense", "defense"]:
             s.update(goal=goal, budget=units(amount * board["rates"]["divine"]))
+            for offer, fit in extra_fits:
+                if prioritize_coverage(goal):
+                    offer["fit"] = fit
+                else:
+                    offer.pop("fit", None)
             search.reprice(s)
             plans = []
             for _ in range(3):
@@ -556,7 +573,16 @@ def joint_market(xml, folder, board, live, level):
 
 @pc.warm_search
 def evaluate(
-    low, high, folder, live, bands=False, replacement=False, joint=False, supplemental=False, archive=None
+    low,
+    high,
+    folder,
+    live,
+    bands=False,
+    replacement=False,
+    joint=False,
+    supplemental=False,
+    archive=None,
+    preview=False,
 ):
     xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
@@ -631,6 +657,21 @@ def evaluate(
     optimize(xml, target, a, control, False)
     report["relaxed"] = control
     improved, base = optimize(xml, target, a, report)
+    if preview:
+        options = search.spirit_review(improved, 16)
+        choice = next((x for x in options if x["remaining"] >= 0), None)
+        if not choice:
+            raise ValueError("No complete reservation repair proposed")
+        trial = ET.fromstring(improved)
+        for group in choice.get("groups") or [choice["group"]]:
+            expert.selected(trial, group).set("enabled", "false")
+        improved = ET.tostring(trial, encoding="unicode")
+        changed = batch(improved, {"preview": improved})["preview"]
+        gain = ev.gain(base, changed)
+        if not gain or min(gain) < 0 or ev.tradeoffs(base, changed) or changed.get("unverified_skill"):
+            raise ValueError("Reservation preview did not reproduce")
+        report["reservation_preview"] = {"disabled": choice, "baseline": metrics(changed)}
+        base = changed
     report["bd_eligible"] = eligible(base)
     procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None)
     return report
@@ -654,6 +695,11 @@ def main():
         help="Unverified characters, excluded from cross-player totals",
     )
     parser.add_argument("--archive", type=Path, help="Replay sanitized listings grouped by trade category")
+    parser.add_argument(
+        "--preview-reservation",
+        action="store_true",
+        help="Separate what-if only. Never included in stage audit.",
+    )
     args = parser.parse_args()
     if len(args.pairs) % 2:
         parser.error("expected alternating low and high XML files")
@@ -669,6 +715,7 @@ def main():
             args.joint,
             args.supplemental,
             args.archive,
+            args.preview_reservation,
         )
         output = args.market / (
             low.stem
@@ -680,6 +727,8 @@ def main():
             + (".replacement" if args.replacement else "")
             + (".bands" if args.bands else ".verified")
         )
+        if args.preview_reservation:
+            output=output.with_name(output.name+".preview")
         output.write_text(json.dumps(result, ensure_ascii=False, indent=2), "utf8")
         print(
             output,

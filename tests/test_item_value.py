@@ -9,6 +9,66 @@ from tests import test_purchase_panel as fixtures
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_coverage_does_not_displace_defensive_shortlist(self):
+        self.assertTrue(value.prioritize_coverage("offense"))
+        self.assertTrue(value.prioritize_coverage("balanced"))
+        self.assertFalse(value.prioritize_coverage("defense"))
+        self.assertFalse(value.prioritize_coverage("cost"))
+
+    def test_coverage_probes_preserve_leech_and_exclude_unaffordable_listings(self):
+        keep = {"mods": ["Leech 6% of Physical Attack Damage as Mana"]}
+        options = {"": keep}
+        for key, price, chaos, quality in [
+            ("expensive", 51, 0, 99),
+            ("paid", 10, 0, 99),
+            ("gap", 20, -20, 100),
+            ("missing", 10, 0, 100),
+            ("good", 45, 0, 90),
+            ("cheap", 20, -1, 84),
+        ]:
+            options[key] = {
+                "mods": [] if key == "missing" else keep["mods"],
+                "price_ex": price,
+                "quality": quality,
+                "delta": {"chaos": chaos},
+            }
+        b = {"slot": "右戒", "lock": None, "options": options}
+        s = {
+            "base": {"chaos": 57},
+            "bundles": [b],
+            "paid": {"paid": 500},
+            "budget": 1000,
+            "prior": 0,
+            "excluded": [],
+            "retired": [],
+        }
+        self.assertEqual(value.coverage_probes(s, b, list(options.items())), ["good", "cheap"])
+
+    def test_reservation_notice_uses_the_final_gear_and_runes(self):
+        import p2f_tree_optimizer as tree
+        from unittest.mock import patch
+
+        state = {
+            "tree_context": {"seed": {"node_ids": [42], "attr_choices": {}}},
+            "notice": "",
+            "bundles": [],
+        }
+        plan = {"ids": ["replacement"], "runes": [{"name": "cold"}]}
+        with (
+            patch.object(tree, "locked_xml", return_value="xml") as native,
+            patch.object(tree, "variant", return_value="variant"),
+            patch.object(
+                panel.joint,
+                "spirit_review",
+                return_value=[{"skill": "test", "remaining": 5, "released": 60}],
+            ),
+        ):
+            panel.reservation_notice(state, plan)
+        self.assertIs(native.call_args.args[0]["current"], plan)
+        self.assertIn("剩余 5", state["notice"])
+        self.assertIn("未自动停用",state["notice"])
+        self.assertNotIn("current",state)
+
     def test_standard_weapon_preserves_flat_and_local_multiplier(self):
         o = dict(weapon=dict(aps=2, pdps=396, edps=30), props=["品质: +20%"],
                  mods=["物理伤害提高 100%", "物理伤害提高 20%", "附加 10 - 20 火焰伤害"],

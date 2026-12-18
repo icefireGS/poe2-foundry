@@ -1243,6 +1243,33 @@ def single_upgrades(s, plans):
             break
 
 
+def reservation_notice(s, plan=None):
+    """Show a what-if on the final selected equipment without changing any skills."""
+    seed = (s.get("tree_context") or {}).get("seed")
+    if not seed:
+        return
+    import p2f_tree_optimizer as tree
+
+    baseline = plan or {"ids": [b["lock"] or "" for b in s["bundles"]], "runes": []}
+    try:
+        xml = tree.variant(
+            tree.locked_xml(dict(s, current=baseline)),
+            set(map(str, seed["node_ids"])),
+            set(),
+            attributes.layout(seed, baseline),
+        )
+        suggestions = joint.spirit_review(xml, 2 * depth.budget(s.get("profile")).per_slot + 2)
+        if suggestions:
+            first = suggestions[0]
+            scope = "换装后" if plan is not None else "保留现穿与已购装备时"
+            s["notice"] += (
+                f"{scope}，PoB 试算停用「{first['skill']}」可释放 {first['released']:g} 精魂，"
+                f"剩余 {first['remaining']:g}。请核对功能依赖，未自动停用。"
+            )
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError, ET.ParseError):
+        s["notice"] += "未能复核技能保留，未自动关闭技能。"
+
+
 def verified_plan(s, p):
     # Enumerate only a small local shortlist. Never unlock a purchase on a failed PoB check.
     plans = [p]
@@ -1324,33 +1351,6 @@ def verified_plan(s, p):
         errors = review(plan, batch, f"alt{i - 1}" if i else "after")
         if not errors:
             verified.append(plan)
-    if (
-        seed
-        and ((batch.get("before", {}).get("metrics") or {}).get("SpiritUnreserved") or 0) < 0
-        and not any(
-            (v["pob"].get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) >= 0
-            for v in verified
-        )
-    ):
-        import p2f_tree_optimizer as tree
-
-        try:
-            baseline = {"ids": [b["lock"] or "" for b in s["bundles"]], "runes": []}
-            xml = tree.variant(
-                tree.locked_xml(dict(s, current=baseline)),
-                set(map(str, seed["node_ids"])),
-                set(),
-                attributes.layout(seed, baseline),
-            )
-            suggestions = joint.spirit_review(xml, 2 * depth.budget(s.get("profile")).per_slot + 2)
-            if suggestions:
-                first = suggestions[0]
-                s["notice"] += (
-                    f"PoB 试算停用「{first['skill']}」可释放 {first['released']:g} 精魂，"
-                    f"剩余 {first['remaining']:g}。请核对功能依赖，未自动停用。"
-                )
-        except (OSError, ValueError, KeyError, RuntimeError, TypeError, ET.ParseError):
-            s["notice"] += "未能复核技能保留，未自动关闭技能。"
     if (
         seed
         and batch
@@ -1453,6 +1453,7 @@ def verified_plan(s, p):
         spirit = (batch.get("before", {}).get("metrics") or {}).get("SpiritUnreserved")
         if spirit is not None and spirit < 0:
             s["notice"] += f"。现穿已缺 {-spirit:g} 精魂，请先核对常驻技能和武器组的保留配置。"
+            reservation_notice(s)
         return None
     if len(verified) < len(plans):
         s["notice"] += f"PoB 已排除 {len(plans) - len(verified)} 套未达标组合。"
@@ -1646,6 +1647,9 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
         if risks:
             p["unverified"] = True
             s["notice"] += "PoB 复核需确认取舍：" + "，".join(risks) + "。"
+    if ((p.get("pob") or {}).get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) < 0:
+        p["unverified"] = True
+        reservation_notice(s, p)
     p["mechanisms"] = joint.mechanism_review(s, p)
     issues = [r["message"] for r in p["mechanisms"]]
     if issues:

@@ -208,12 +208,74 @@ def score(o, base, goal):
     return value + fit.get("potential", 0)
 
 
+def prioritize_coverage(goal):
+    # Preserve the native defence shortlist. Extra offensive probes can otherwise
+    # crowd out the highest EHP combination in the bounded beam.
+    return goal in ("offense", "balanced", "value")
+
+
+def coverage_probes(s, bundle, offers):
+    """Pick a feasible swap and a gap repair from the same live pool as the solver."""
+    from p2f_purchase_solver import ATTR, RES, spent, units
+    from p2f_joint_search import mechanisms
+
+    if not offers or bundle.get("lock") is not None:
+        return []
+    funds = None if s.get("budget") is None else s["budget"] - spent(s)
+    unavailable = set(s.get("paid", {})) | set(s.get("excluded", []))
+    base = dict(s["base"])
+    targets = {
+        **dict.fromkeys(RES[:3], 75),
+        "chaos": min(75, base.get("chaos", 0)),
+        **(s.get("extra") or {}),
+        **(s.get("floors") or {}),
+    }
+    for b in s["bundles"]:
+        if b["slot"] in ws.SWAPS:
+            continue
+        old = b["options"][b["lock"] or ""]
+        if b["lock"]:
+            for k, v in old.get("delta", {}).items():
+                base[k] = base.get(k, 0) + v
+        if b is not bundle:
+            for k in ATTR:
+                targets[k] = max(targets.get(k) or 0, old.get("req", {}).get("req_" + k) or 0)
+    ranked = []
+    for key, o in offers:
+        cost = units(o.get("price_ex"))
+        req = o.get("req") or {}
+        if (
+            not key
+            or key in unavailable
+            or o.get("stale_reserved")
+            or (funds is not None and cost > funds)
+            or (s.get("level") and (req.get("req_level") or 0) > s["level"])
+        ):
+            continue
+        gaps = []
+        for k in ATTR + RES:
+            floor = targets.get(k) or 0
+            if k in ATTR and req.get("req_" + k):
+                floor = max(floor, req["req_" + k] + o.get("own", {}).get(k, 0))
+            gaps.append(max(0, floor - base.get(k, 0) - o.get("delta", {}).get(k, 0)))
+        if mechanisms({"bundles": [bundle]}, {"ids": [key]}):
+            continue
+        ranked.append((key, sum(gaps), o.get("quality", 0), cost))
+    if not ranked:
+        return []
+    # Keep the absolute best coverage and an economical option with similar coverage.
+    best = min(ranked, key=lambda r: (r[1], -r[2], r[3], r[0]))
+    close = [r for r in ranked if r[1] <= best[1] + 5 and r[2] >= best[2] - 10]
+    cheap = min(close, key=lambda r: (r[3], r[1], -r[2], r[0]))
+    return list(dict.fromkeys((best[0], cheap[0])))
+
+
 def rate(s):
     """One bounded native batch. Preserve ordinary scoring when a slot cannot be represented."""
     import p2f_tree_optimizer as tree
     import p2f_anoint as oils
     import p2f_purchase_attributes as attributes
-    from p2f_purchase_solver import solve, option_score
+    from p2f_purchase_solver import solve, option_score, spent, units
     seed = (s.get("tree_context") or {}).get("seed")
     groups = []
     for i, b in enumerate(s["bundles"]):
@@ -228,7 +290,13 @@ def rate(s):
             fit = o["fit"] = evaluate(s, b, o)
             if slot == "项链" and (oil := oils.existing(o)):
                 fit["oil"] = oil["name"]
-            if key and (s["budget"] is None or o.get("price_ex", 0)*10 <= s["budget"]):
+            if (
+                key
+                and key not in s["paid"]
+                and not o.get("stale_reserved")
+                and (not s.get("level") or (o.get("req", {}).get("req_level") or 0) <= s["level"])
+                and (s["budget"] is None or spent(s) + units(o.get("price_ex")) <= s["budget"])
+            ):
                 offers.append((key, o))
         if not offers:
             continue
@@ -265,6 +333,8 @@ def rate(s):
         if continuity:
             priority[:0] = continuity[:2]
             priority.extend(continuity[2:6])
+        if slot not in ("主手武器", "副手") and prioritize_coverage(s.get("goal")):
+            priority[1:1] = coverage_probes(s, b, offers)
         groups.append((i, list(dict.fromkeys(priority))))
     if not groups or not seed or not s.get("xml"):
         return
