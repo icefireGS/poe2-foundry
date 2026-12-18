@@ -359,7 +359,16 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         pass
     equip_raw = (_post_wegame("GetEquipments", dreq).get("equipments") or [])
     skills_raw = (_post_wegame("GetSkills", dreq).get("skills") or [])
-    talent_raw = (_post_wegame("GetTalentTree", dreq).get("talent_tree") or {})
+    import p2f_snapshot_integrity as integrity
+    try:
+        talent_raw = _post_wegame("GetTalentTree", dreq).get("talent_tree") or {}
+    except (ValueError, OSError, RuntimeError):
+        talent_raw = {}
+    talent_raw, report = integrity.recover(
+        _post_wegame, dreq, role, talent_raw,
+        evidence=(("GetRoleKeyData", "data", key_data), ("GetEquipments", "equipments", equip_raw),
+                  ("GetSkills", "skills", skills_raw)),
+    )
     jewels_raw = _fetch_jewels(dreq, talent_raw)
 
     # 1. 角色概览与核心面板
@@ -486,6 +495,7 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
             "main": main_name,
             "group": len(skill_groups)+1,
             **snapshots.sockets(sk),
+            "independent_gem": bool(sk.get("id")),
             "level": lv,
             "quality": quality,
             "cost": cost,
@@ -493,22 +503,8 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         })
 
     # 4. 天赋树节点映射（直接查 P2F 1.0 本地中文天赋图鉴 + 解析 WeGame specialisations 武器套专精 + skill_overrides 多选升华分支！）
-    base_hashes = [str(h) for h in (talent_raw.get("hashes") or [])]
-    specialisations = talent_raw.get("specialisations") if isinstance(talent_raw.get("specialisations"), dict) else {}
+    hashes, weapon_set_nodes, _ = integrity.allocations(talent_raw)
     skill_overrides = talent_raw.get("skill_overrides") if isinstance(talent_raw.get("skill_overrides"), dict) else {}
-
-    weapon_set_nodes: dict[str, list[str]] = {}
-    spec_extra_ids: list[str] = []
-    for ws_key in ("set1", "set2", "set3"):
-        arr = specialisations.get(ws_key) or []
-        if isinstance(arr, list) and arr:
-            ws_ids = [str(x) for x in arr if str(x).strip()]
-            weapon_set_nodes[ws_key] = ws_ids
-            for x in ws_ids:
-                if x not in base_hashes and x not in spec_extra_ids:
-                    spec_extra_ids.append(x)
-
-    hashes = base_hashes + spec_extra_ids
     passive_map = getattr(db, "passive_nodes", {}) or {} if db is not None else {}
     # 若 db 未传入 passive_nodes，则回退直接读本地 poe2_passive_graph.json 确保 100% 不丢升华节点
     if not passive_map:
@@ -664,6 +660,8 @@ def fetch_and_parse_wegame_character(share_url_or_code: str, db: Any = None, sav
         "skills": [sk for sk in skills_raw if isinstance(sk, dict) and strip_poe_markup(sk.get("baseType") or sk.get("typeLine") or "")],
         "equipment": equip_sorted, "passives": talent_raw, "jewels": jewels_raw, "stats": key_data,
     }
+    parsed["snapshot_integrity"] = report
+    integrity.grants(equipped_list, skill_groups, raw, strip_poe_markup)
     if save_as_mine:
         snapshots.carry_confirmations(old_saved, parsed)
         parsed["character_snapshot"] = snapshots.save(parsed, raw)
@@ -696,6 +694,11 @@ def format_wegame_character_markdown(parsed: dict[str, Any], *, target=False) ->
     lines.append(
         f"- **角色**：{ov.get('name', '?')} | **职业**：{ov.get('class', '?')} Lv.{ov.get('level', '?')} | **赛季**：{ov.get('league', '')} | **同步时间**：{ov.get('fetched_at', '')}"
     )
+    report = parsed.get("snapshot_integrity") or {}
+    if report.get("blocked"):
+        lines.append("- **国服快照待复核，暂停采购和 PoB 比较**：" + "；".join(report["issues"]))
+    elif "recovered_from" in report:
+        lines.append(f"- 天赋已复查恢复：{report['recovered_from']} → {report['count']} 个节点。")
     stat_str = " | ".join(f"{k}:{v}" for k, v in st.items() if str(v).strip())
     if stat_str:
         lines.append(f"- **生存与基础面板**：{stat_str}")
@@ -739,6 +742,8 @@ def format_wegame_character_markdown(parsed: dict[str, Any], *, target=False) ->
         lines.append("\n#### 2. 当前技能与辅助宝石连线")
         for idx, sg in enumerate(sgs, 1):
             lv_s = f"(Lv{sg['level']})" if sg.get("level") else ""
+            if sg.get("granted_by"):
+                lv_s += f"（{sg['granted_by']}授予，不可单独降级）"
             cost_s = f" [{sg['cost']}]" if sg.get("cost") else ""
             sups = sg.get("supports") or []
             sup_s = (" + " + " + ".join(sups)) if sups else ""

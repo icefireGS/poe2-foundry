@@ -70,7 +70,7 @@ def editable(xml, protected=()):
         gem = group.find("Gem")
         if (
             group.get("enabled") == "false"
-            or group.get("source")
+            or group.get("source") or group.get("p2fGrantedBy")
             or group.get("includeInFullDPS") == "true"
             or gem is None
             or gem.get("enabled") == "false"

@@ -329,6 +329,7 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
             if ("咒符" in nm or "护符" in nm or "charm" in nm.lower()) and "药剂" not in nm:
                 charms.append({"slot": sl, "name": nm, "mods": mods})
         import p2f_worn_pob
+        import p2f_snapshot_integrity as integrity
         located, unknown = p2f_worn_pob.purchase_jewels(raw)
         slots.update(located)
         return {
@@ -337,6 +338,7 @@ def _load_my_character_full(db: Any = None, max_age_sec: int = 120) -> dict[str,
             "level": int(ov.get("level") or 0),
             "class_name": str(ov.get("class") or ""),
             "panelStats": st,
+            "snapshot_integrity": integrity.status(raw),
             "skill_groups": raw.get("skill_groups") or [],
             "res": {
                 "fire": res_nums[0] if len(res_nums) > 0 else 0.0,
@@ -1740,6 +1742,11 @@ def run_generate_build_shopping_list(
     items_idx = _load_cn_items_index()
     req_idx = _load_requirements_index()
     my_char = _load_my_character_full(db=db, max_age_sec=120) if compare_my_character else {}
+    import p2f_snapshot_integrity as integrity
+    try:
+        integrity.require(my_char.get("snapshot_integrity") or {})
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     my_slots = my_char.get("slots") or {}
     char_lvl = int(my_char.get("level") or 0)
 

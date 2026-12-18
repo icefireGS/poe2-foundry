@@ -348,6 +348,9 @@ def feedback_routes(s, plans, *, relax=False):
         if baseline and "" in b["options"] and any(k in gaps for k in (*RES[:3], *ATTR, "spirit")):
             route = repair_route(dict(entry,slot=b["slot"]), stats, b["options"][""], baseline, economy=relax)
             cap = None if s["budget"] is None else (s["budget"]-spent(s))/10
+            if relax and cap and sum(gaps.get(k, 0) for k in RES[:3]) >= 90:
+                # Price a multi-piece repair, bounded by the remaining budget.
+                cap = min(cap * 10 / 3, max(cap, (s.get("div") or 0) / 2))
             if relax and route == repair_route(dict(entry,slot=b["slot"]), stats, b["options"][""], baseline):
                 route = None
             if route and len(route["ids"])>2 and (cap is None or cap>0):
@@ -418,9 +421,12 @@ def next_feedback(s, plans, searched):
     """Use a capped PoB-guided alternative when the first cheap page has no safe win."""
     profile = s.get("profile") or {}
     gains = (profile.get("marginal") or {}).get("gains")
-    # Before trying unrelated slots, drop the optional life floor on a cheap
-    # repair page. Keep the original resistance, movement and attribute filters.
-    if s.get("budget") and s.get("div") and 0 < s["budget"] - spent(s) <= 10 * s["div"]:
+    # Severe elemental gaps can require multiple replacements even at high budgets.
+    baseline = next(((p.get("pob") or {}).get("before") for p in plans if (p.get("pob") or {}).get("before")), {})
+    gaps = deficits(baseline, baseline)
+    severe = sum(gaps.get(k, 0) for k in RES[:3]) >= 90
+    if (s.get("budget") and s.get("div") and s["budget"] > spent(s)
+            and (severe or s["budget"] - spent(s) <= 10 * s["div"])):
         attempted = {i for i, k, relaxed in searched if k == "repair" and not relaxed}
         if attempted:
             for i, k, q in feedback_routes(s, plans, relax=True):
@@ -549,6 +555,9 @@ def mechanism_review(s, plan):
                 m[1].strip()
                 for line in (item.get("mods") or [])
                 if (m := re.search(r"(?:Grants Skill|获得技能|赋予技能)[:：]\s*(.+)", str(line)))
+            } | {
+                f"等级 {g['level']} {g['main']}"
+                for g in item.get("granted_skills") or [] if g.get("main") and g.get("level")
             }
 
         if b.get("core") and b["lock"] is None and (not k or new.get("is_transitional")):
@@ -605,7 +614,7 @@ def apply_reservation(xml, choice):
         group = selected(root, i)
         gem = group.find("Gem")
         if (not primary or not names or i == primary or label.casefold() in names or
-                group.get("source") or group.get("includeInFullDPS") == "true" or
+                group.get("source") or group.get("p2fGrantedBy") or group.get("includeInFullDPS") == "true" or
                 gem is None or gem.get("nameSpec") != label or group.get("enabled") == "false"):
             raise ValueError("技能组已变化，请重新复核精魂")
         group.set("enabled", "false")
@@ -631,7 +640,7 @@ def spirit_review(xml, limit=8):
             group = selected(root, i)
         except ValueError:
             continue
-        if group.get("source") or group.get("includeInFullDPS") == "true":
+        if group.get("source") or group.get("p2fGrantedBy") or group.get("includeInFullDPS") == "true":
             continue
         gem = group.find("Gem")
         if gem is None or not gem.get("nameSpec") or gem.get("enabled") == "false":
@@ -807,7 +816,16 @@ def repair_route(entry, stats, worn, before, *, relax=False, economy=False):
     axes.sort(key=lambda row: (row[0] not in gaps, -row[1]))
     from p2f_staged_purchase import spirit
 
+    # If one piece cannot cover the deficit, price complementary suffixes.
+    # This affects search only. Final PoB and per-build requirements stay unchanged.
+    spread = economy and sum(gaps.get(k, 0) for k in RES[:3]) >= 90
+    if spread:
+        axes = [(key, min(32, max(25, math.ceil(need / 2)))) for key, need in axes if key != "chaos"]
+        if own.get("chaos", 0) > 0:
+            axes.insert(0, ("chaos", max(own["chaos"], 12)))
     required = spirit(worn) + gaps.get("spirit", 0)
+    if spread:
+        required = max(spirit(worn), min(35, required))
     if required > 0:
         axes.insert(0, ("spirit", required))
     if entry["slot"] == "鞋子":
@@ -825,6 +843,23 @@ def repair_route(entry, stats, worn, before, *, relax=False, economy=False):
         axes.append(("life", 90))
     selected = {}
     caps = rules.limits(entry)
+    # Preserve sustain before spending all suffixes on elemental resistances.
+    if entry["slot"] in ("左戒", "右戒") and economy:
+        for cn, en in (("魔力", "Mana"), ("生命", "Life")):
+            pattern = rf"转化为{cn}偷取|Leech .* Physical (?:Attack )?Damage as {en}|Damage Leeched as {en}"
+            if not any(re.search(pattern, str(m), re.I) for m in worn.get("mods") or []):
+                continue
+            sid = next((i for i,r in stats.items() if i.startswith("explicit.")
+                        and r["text"].startswith("物理攻击伤害的") and r["text"].endswith(cn + "偷取")), None)
+            if not sid or not rules.fits([*selected, sid], stats, caps):
+                return None
+            selected[sid] = 1
+        if selected and spread:
+            for mod in worn.get("mods") or []:
+                hit = re.search(r"攻击附加\s*(\d+)\s*[-–]\s*(\d+)\s*物理伤害", str(mod))
+                if hit:
+                    axes.insert(0, ("flat_phys", (int(hit[1]) + int(hit[2])) / 2))
+                    break
     for key, need in axes:
         for sid, row in stats.items():
             if not sid.startswith("explicit.") or not row.get("roll"):

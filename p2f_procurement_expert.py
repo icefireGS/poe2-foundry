@@ -1799,6 +1799,7 @@ def _score_worn_item(
     extra_tag = f" / 腰带{charm_slots}咒符位(总{total_charm_slots})" if (is_belt and charm_slots >= 1) else (f" / {int(round(ms_val))}%移速" if (is_boots and ms_val > 0) else "")
     return {
         "tier_tag": "🛡️ 保留现穿",
+        "granted_skills": worn.get("granted_skills") or [],
         "name": str(worn.get("name") or "现穿装备"),
         "price_ex": 0.0,
         "price_display": "0 E",
@@ -3678,6 +3679,14 @@ def run_optimize_budget_purchase(
     items_idx = sl._load_cn_items_index()
     req_idx = sl._load_requirements_index()
     my_char = sl._load_my_character_full(db=db, max_age_sec=120) if compare_my_character or interactive else {}
+    import p2f_snapshot_integrity as integrity
+    import p2f_character_snapshot as snapshots
+    try:
+        integrity.require(my_char.get("snapshot_integrity") or {})
+        if interactive and snapshots.WG_TARGET.get():
+            integrity.require(integrity.status(snapshots.WG_TARGET.get()))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     if interactive and not my_char.get("ok"):
         return {"ok":False,"error":"需要导入当前角色才能锁定现穿和校验穿戴需求。"}
     my_slots = my_char.get("slots") or {}

@@ -950,7 +950,7 @@ def optional_unique(s, bundle):
             or bundle["slot"] not in ("手套", "鞋子", "腰带", "头盔", "胸甲", "左戒", "右戒", "项链")
             or str(worn.get("rarity", "")).lower() not in ("unique", "暗金")):
         return False
-    return not any(re.search(r"获得技能|赋予技能|Grants Skill|额外技能栏|[Jj]ewel [Ss]ocket|珠宝孔", str(line))
+    return not worn.get("granted_skills") and not any(re.search(r"获得技能|赋予技能|Grants Skill|额外技能栏|[Jj]ewel [Ss]ocket|珠宝孔", str(line))
                    for line in worn.get("mods") or ())
 
 
@@ -1971,6 +1971,8 @@ def create(
     floors=None,
     rebuild=False,
 ):
+    import p2f_snapshot_integrity as integrity
+    integrity.require(char.get("snapshot_integrity") or {})
     idx = sl._load_requirements_index()
     tree = sl._compute_ai_tree_attr_adjustment() if char.get("ok") else {}
     base = {**dict.fromkeys(ATTR + RES, 0), **char.get("attrs", {}), **char.get("res", {})}

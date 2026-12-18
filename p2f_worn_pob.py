@@ -197,13 +197,18 @@ def build(data, preferred=""):
     gems = pc.get_pob2_gem_and_skill_index()["gems"]
     groups = []
     unknown = []
-    from p2f_wegame_importer import skill_level
+    from p2f_wegame_importer import skill_level, strip_poe_markup
+    import p2f_snapshot_integrity as integrity
 
     source = data
     if not data.get("raw") and data.get("character_snapshot"):
         import p2f_character_snapshot as snapshots
         source = snapshots.read(data["character_snapshot"]) or data
-    for g in data["skill_groups"]:
+    if source.get("raw") or data.get("snapshot_integrity") or data.get("source_type") == "wegame_cn_share":
+        integrity.require(integrity.status(dict(data, raw=source.get("raw"))))
+    skill_groups = [dict(g) for g in data["skill_groups"]]
+    integrity.grants([dict(o) for o in data["equipped_items"]], skill_groups, source.get("raw") or {}, strip_poe_markup)
+    for g in skill_groups:
         main = g.get("main", "")
         level = skill_level(g.get("level"))
         keys = [main] + list(g.get("support_slots") or g.get("supports") or [])
@@ -215,6 +220,8 @@ def build(data, preferred=""):
         sk = ET.Element(
             "Skill", enabled="true", mainActiveSkill="1", set1="true", set2="false", set3="false"
         )
+        if g.get("granted_by"):
+            sk.set("p2fGrantedBy", g["granted_by"])
         linked = linked_gems(source, g)
         for i, label in enumerate(keys):
             rec = gems.get(names.get(label, label or "").casefold())
@@ -376,7 +383,9 @@ def enrich(sheet, data, preferred=""):
         st = row["stats"]
         from p2f_entry_transition import mismatch
         notes = mismatch(data.get("stats"), st)
-        for gem in (data.get("raw") or {}).get("skills") or []:
+        for i, gem in enumerate((data.get("raw") or {}).get("skills") or []):
+            if i < len(data["skill_groups"]) and data["skill_groups"][i].get("granted_by"):
+                continue
             reqs = [str(value[0]) for r in gem.get("requirements") or [] if r.get("name")=="等级"
                     for value in r.get("values") or [] if value]
             if any(v.isdigit() and int(v)>int(data["overview"]["level"]) for v in reqs):

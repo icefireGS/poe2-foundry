@@ -120,6 +120,16 @@ def upgrade_slots(frame):
     """Reinterpret legacy WeGame gaps without rewriting immutable snapshots."""
     from p2f_wegame_importer import _format_item_props, equipment_metadata, item_quality
 
+    import p2f_snapshot_integrity as integrity
+    from p2f_wegame_importer import strip_poe_markup
+
+    if frame.get("passive_tree") is not None:
+        report = integrity.status(frame)
+        if report.get("blocked"):
+            frame.pop("markdown", None)
+        frame["snapshot_integrity"] = report
+    integrity.grants(frame.get("equipped_items") or [], frame.get("skill_groups") or [],
+                     frame.get("raw") or {}, strip_poe_markup)
     equipment = (frame.get("raw") or {}).get("equipment") or []
     for item in frame.get("equipped_items") or []:
         if not isinstance(item, dict) or "item_quality" in item:
@@ -161,6 +171,7 @@ def save(parsed, raw):
             "equipped_items",
             "passive_tree",
             "jewels",
+            "snapshot_integrity",
             "bonded_mods_active",
             "ignored_bonded_mods",
         )
@@ -350,6 +361,7 @@ def context(frame, role):
         "overview": clean(frame.get("overview", {})),
         "stats": frame.get("stats"),
         "warning": frame.get("refresh_warning"),
+        "snapshot_integrity": frame.get("snapshot_integrity"),
     }
     result["skills"] = frame.get("skill_groups")
     if role in ("gear", "mechanism", "procurement", "weight"):

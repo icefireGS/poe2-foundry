@@ -164,6 +164,10 @@ def solve_live(root, out, key, label, *, transition=False, fallback=False):
     folder = out / key
     board = read(folder / "board.json")
     lo, hi, profiles = inputs(root, key)
+    import p2f_snapshot_integrity as integrity
+
+    for profile in profiles:
+        integrity.require(integrity.status(profile))
     pool = read(folder / ("refined.json" if label == "final" else "pool.json"))
     meta = read(folder / ("refined_meta.json" if label == "final" else "done.json"))
     if full.fingerprint(pool) != meta["archive"]:
@@ -175,6 +179,9 @@ def solve_live(root, out, key, label, *, transition=False, fallback=False):
     archive = folder / (label + "_eligible.json")
     dump(archive, pool)
     locked = {o["slot"] for o in profiles[0]["equipped_items"] if o["rarity"] == "Unique"}
+    # A translated PoB can retain the skill group after removing its source.
+    # Never certify such a swap unless the replacement grant can be verified.
+    locked.update(o["slot"] for o in profiles[0]["equipped_items"] if o.get("granted_skills"))
     optional = set()
     if fallback:
         level = profiles[0]["overview"]["level"]
