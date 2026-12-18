@@ -17,6 +17,7 @@ from typing import Callable
 import p2f_character_snapshot as character_data
 import p2f_bd
 
+import p2f_model_context as model_context
 from agent_demo import (
     CUSTOM_LOGIC_PATH,
     DOC_PATH,
@@ -231,7 +232,7 @@ def run_expert(
     rs = load_runtime_settings()
     if max_steps is None:
         max_steps = rs["expert_max_steps"]
-    context_window = rs["context_window"]
+    context_window = model_context.window(rs, base_url, model, api_key)
     meta = EXPERT_META[expert_key]
     tools = [TOOLS_BY_NAME[n] for n in meta["tools"]]
     prompt = build_expert_prompt(expert_key, concise=concise, for_multi=for_multi)
@@ -251,7 +252,7 @@ def run_expert(
     tool_trace = []
     tool_skills = {}
     last_passive_path = None
-    turn_budget = context_budget(context_window, rs["max_output_tokens"])
+    turn_budget = model_context.budget(context_window, rs["max_output_tokens"], tools)
     # 不设小额 max_tokens（deepseek-v4-pro 等推理模型的思考 token 计入 max_tokens，设小会导致正文为空）
     if on_progress:
         on_progress(f"[{meta['label']}] 正在查库…")
@@ -261,7 +262,8 @@ def run_expert(
             return {"expert": expert_key, "label": meta["label"], "reply": "", "tool_trace": tool_trace, "tool_skills": {}, "passive_path": None, "cancelled": True}
         tc_mode = "required" if (step == 0 and rs["require_tool_first"]) else "auto"
         messages = shrink_messages_to_budget(messages, turn_budget)
-        data = call_chat_api(base_url, api_key, model, messages, tools, tool_choice=tc_mode)
+        data = model_context.request(call_chat_api, base_url, api_key, model, messages, tools,
+                                     tc_mode, context_window, rs["max_output_tokens"])
         if is_cancelled():
             return {"expert": expert_key, "label": meta["label"], "reply": "", "tool_trace": tool_trace, "tool_skills": {}, "passive_path": None, "cancelled": True}
         msg = data["choices"][0]["message"]
@@ -405,13 +407,13 @@ def synthesize_reports(
 ) -> str:
     """主控汇总器：把多位专家的查库报告整合成一份清晰、无冲突、可落地的最终方案。"""
     logic = _read_custom_logic()
-    reports_text = "\n\n".join(
+    reports = list(
         f"### 【{r['label']}】报告（实际调用数据库工具 {len(r.get('tool_trace') or [])} 次）\n{r['reply']}"
         for r in expert_results
         if r.get("reply")
     )
-    # 4 位专家各写一大段时也能撑爆窗口，汇总前统一按 context_window 裁一次
-    reports_text = clip_tool_result(reports_text, label="专家报告")
+    rs = load_runtime_settings()
+    size = model_context.window(rs, base_url, model, api_key)
     latest_q = user_messages[-1]["content"] if user_messages else ""
     brevity_rule = (
         "4. **极致精简**：直接给结论与紧凑清单（每项 1 句话点明关键数值/作用），总字数控制在 500 字以内，不要抄写整张装备卡片，不要写废话和客套。\n"
@@ -428,12 +430,15 @@ def synthesize_reports(
         f"{brevity_rule}"
         + (f"\n参考用户底层逻辑：\n{logic}\n" if logic else "")
     )
+    space = context_budget(size, rs["max_output_tokens"]) - model_context.estimate_tokens(
+        synth_prompt + p2f_bd.PROMPT + latest_q
+    ) - 100
+    reports_text = model_context.pack_reports(reports, space)
     msgs = [
         {"role": "system", "content": synth_prompt + p2f_bd.PROMPT},
         {"role": "user", "content": f"用户问题：{latest_q}\n\n以下是各专家查库报告：\n\n{reports_text}"},
     ]
     import urllib.request
-    rs = load_runtime_settings()
     payload = {"model": model, "messages": msgs, "temperature": rs["temperature"]}
     if rs["max_output_tokens"]:
         payload["max_tokens"] = rs["max_output_tokens"]

@@ -486,6 +486,10 @@ def _load_cn_stats_map() -> dict[str, str]:
             sid = str(ent.get("id") or "")
             txt = str(ent.get("text") or "")
             norm = _norm_stat(txt)
+            # Trade2 reports two identical Spirit labels. Live armour and amulet
+            # listings use 3981240776. Do not let catalogue ordering replace it.
+            if sid == "explicit.stat_2704225257" and smap.get(norm) == "explicit.stat_3981240776":
+                continue
             if norm and (norm not in smap or gid in ("explicit", "pseudo")):
                 smap[norm] = sid
     _CACHE_STATS = smap

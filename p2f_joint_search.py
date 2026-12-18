@@ -305,7 +305,7 @@ def deficits(before, after):
     return {k: math.ceil(v) for k, v in gaps.items() if v > 0}
 
 
-def feedback_routes(s, plans):
+def feedback_routes(s, plans, *, relax=False):
     import p2f_affix_pools as pools
     import p2f_search_planner as planner
 
@@ -347,7 +347,12 @@ def feedback_routes(s, plans):
                 else:
                     own = b["options"][""]
                     old = own.get("own", {}).get(key, own.get("global_stats", {}).get(key, 0))
+                    if key == "spirit":
+                        from p2f_staged_purchase import spirit
+                        old = spirit(own)
                     amount = min(roll, math.ceil(max(0, old) + gap))
+                if relax:
+                    amount = max(1, math.ceil(amount * .55))
                 route = {
                     "ids": (sid,),
                     "name": "实算补查",
@@ -360,9 +365,18 @@ def feedback_routes(s, plans):
                     continue
                 payload = planner.query(b["query"], route, stats, cap)
                 price = opportunity(b, key, s)
-                routes.append((key == "accuracy", price, -gap, -roll, i, key, payload))
+                routes.append((key != "spirit", key == "accuracy", price, -gap, -roll, i, key, payload))
                 break
     return [(i, k, q) for *_, i, k, q in sorted(routes, key=lambda r: r[:-1])]
+
+
+def next_feedback(s, plans, searched):
+    """Try independent legal providers before lowering roll thresholds."""
+    for relax in (False, True):
+        for i, key, query in feedback_routes(s, plans, relax=relax):
+            if (i, key, relax) not in searched:
+                return i, key, query, relax
+    return None
 
 
 def opportunity(b, key, s):
@@ -370,6 +384,9 @@ def opportunity(b, key, s):
     keep = b["options"][""]
 
     def amount(o):
+        if key == "spirit":
+            from p2f_staged_purchase import spirit
+            return spirit(o)
         return o.get("own", {}).get(key, o.get("global_stats", {}).get(key, 0))
 
     return min(
@@ -497,6 +514,25 @@ def mechanisms(s, plan):
     return [r["message"] for r in mechanism_review(s, plan) if r["tier"] != "coverage"]
 
 
+def apply_reservation(xml, choice):
+    """Only replay the exact socket groups that were reviewed."""
+    from xml.etree import ElementTree as ET
+    from p2f_expert_pob import selected
+
+    root = ET.fromstring(xml)
+    primary, names = evidence.selected_skills(xml)
+    groups = choice.get("groups") or [choice["group"]]
+    for i, label in zip(groups, choice["skill"].split("、"), strict=True):
+        group = selected(root, i)
+        gem = group.find("Gem")
+        if (not primary or not names or i == primary or label.casefold() in names or
+                group.get("source") or group.get("includeInFullDPS") == "true" or
+                gem is None or gem.get("nameSpec") != label or group.get("enabled") == "false"):
+            raise ValueError("技能组已变化，请重新复核精魂")
+        group.set("enabled", "false")
+    return ET.tostring(root, encoding="unicode")
+
+
 def spirit_review(xml, limit=8):
     """Counterfactuals only. Never silently deactivate a reservation."""
     from xml.etree import ElementTree as ET
@@ -522,7 +558,10 @@ def spirit_review(xml, limit=8):
         if gem is None or not gem.get("nameSpec") or gem.get("enabled") == "false":
             continue
         label = gem.get("nameSpec")
-        if label.casefold() in names:
+        if label.casefold() in names or any(
+            child.get("enabled") != "false" and "Support" not in child.get("skillId", "")
+            and "SupportGem" not in child.get("gemId", "") for child in group.findall("Gem")[1:]
+        ):
             continue
         previous = group.get("enabled")
         group.set("enabled", "false")
@@ -607,4 +646,6 @@ def spirit_review(xml, limit=8):
                         "remaining": remaining,
                     },
                 )
+    # Prefer the fewest changes and the smallest sufficient release.
+    suggestions.sort(key=lambda r: (r["remaining"] < 0, len(r.get("groups", [0])), abs(r["remaining"])))
     return suggestions[:3]

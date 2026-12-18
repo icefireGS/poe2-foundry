@@ -98,6 +98,8 @@ def audit(folder):
             rows.append(dict(row, 预算D=case["budget"], 方向=case["goal"], 结果=case["status"],
                              花费E=case["spent"], 部位="、".join(case["slots"]),
                              采购DPS提升百分比=gain[0], 采购EHP提升百分比=gain[1],
+                             过路点调整=json.dumps(case.get("transfers") or {}),
+                             分阶段补抗=(case.get("progress") or {}).get("reduced") if case["status"] != "upgrade" else None,
                              警告数=len(case.get("warnings", [])), 警告=json.dumps(case.get("warnings", []), ensure_ascii=False),
                              原因=json.dumps(case.get("reason"), ensure_ascii=False),
                              淘汰统计=json.dumps(case.get("blocked_by"), ensure_ascii=False)))

@@ -8,6 +8,8 @@ from urllib.parse import unquote, urlsplit
 
 import p2f_expert_pob as expert
 import p2f_joint_search as search
+import p2f_staged_purchase as staged
+import p2f_purchase_attributes as attributes
 import p2f_pob_calc as pc
 import procurement_full_benchmark as full
 from p2f_item_value import coverage_probes, prioritize_coverage
@@ -195,6 +197,10 @@ def optimize(xml, target, base, report, strict=True):
 def fitted(xml, s, plan):
     # Retained English PoB items must stay native, including their existing sockets and anoints.
     changed = [(b, k) for b, k in zip(s["bundles"], plan["ids"], strict=True) if k]
+    if plan.get("transfers"):
+        import p2f_tree_optimizer as tree
+        seed = attributes.native_seed(xml)
+        xml = tree.variant(xml, set(seed["node_ids"]), set(), attributes.layout(seed, plan))
     if not changed:
         return xml
     slim = dict(
@@ -316,6 +322,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         own = {k: before[k] - empty[k] for k in before}
         keep = {
             "name": "现穿",
+            "measured_spirit": base["stats"].get("Spirit", 0) - stripped[f"slot{i}"]["stats"].get("Spirit", 0),
             "mods": worn.get(slot, {}).get("mods", []),
             "req": {},
             "quality": 0,
@@ -418,6 +425,11 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     # Retain unprobed options in the full pool, verify the final combinations natively.
     trials = {}
     cases = []
+    guided = dict(s, xml=xml, base=dict(before), tree_context=dict(seed=attributes.native_seed(xml)))
+    attributes.prepare(guided, native=xml)
+    report["travel_moves"] = list(guided.get("attr_pool", {}).get("moves", {}))
+    remaining = base["stats"].get("SpiritUnreserved")
+    extra = {}
     for amount in [0.5, 1, 5, 10, 25]:
         for goal in ["balanced", "offense", "defense"]:
             s.update(goal=goal, budget=units(amount * board["rates"]["divine"]))
@@ -436,11 +448,19 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             full.panel.regular_control(s, plans)
             full.panel.single_upgrades(s, plans)
             search.complementary(s, plans)
+            guided.update(goal=goal, budget=s["budget"])
+            if amount not in extra:
+                extra[amount] = list(staged.candidates(dict(guided, goal="cost"), remaining))
+                if not extra[amount]:
+                    extra[amount] = list(staged.candidates(guided, remaining, partial=True))
+            for plan in extra[amount] + list(staged.candidates(guided, remaining, include_cost=False)):
+                if not any(all(plan.get(k) == q.get(k) for k in ("ids", "runes", "transfers")) for q in plans):
+                    plans.append(plan)
             for plan in plans:
                 ids = [k for k in plan["ids"] if k]
                 if len(ids) != len(set(ids)) or plan["total"] > s["budget"]:
                     raise ValueError("Duplicate item or budget overflow")
-                token = "v" + full.fingerprint([plan["ids"], plan["runes"]])[:14]
+                token = "v" + full.fingerprint([plan["ids"], plan["runes"], plan.get("transfers")])[:14]
                 plan["token"] = token
                 if token not in trials:
                     trials[token] = fitted(xml, s, plan)
@@ -483,6 +503,11 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             if p["deferred"]:
                 failures.append("deferred")
             if failures:
+                step = staged.progress(base, row)
+                if (step and not p["deferred"] and p["total"] > 0 and not search.mechanisms(s, p)
+                        and step["reduced"] > record.get("progress", {}).get("reduced", 0)):
+                    record["progress"] = dict(step, spent=p["total"]/10, after_panel=metrics(row),
+                                              transfers=p.get("transfers"), gain=gain)
                 for key in failures:
                     blocked[key] = blocked.get(key, 0) + 1
                 continue
@@ -532,7 +557,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                     gain=gain,
                     spent=p["total"] / 10,
                     slots=slots,
-                    after=metrics(row),
+                    after=metrics(row), transfers=p.get("transfers"),
                 )
         record["ranked"] = production_choice(record, eligible(base), board["rates"]["divine"])
         if record["status"] != "upgrade":

@@ -315,7 +315,11 @@ def defence_bases():
 
 def locked_xml(s):
     """No target gear or target jewels may leak into the purchased configuration."""
-    root = ET.fromstring(s["xml"])
+    source = s["xml"]
+    if s.get("confirmed_reservation"):
+        from p2f_joint_search import apply_reservation
+        source = apply_reservation(source, s["confirmed_reservation"])
+    root = ET.fromstring(source)
     build = root.find("Build")
     quests.apply(root, s.get("questFlags"))
     build.set("level", str(s["level"]))

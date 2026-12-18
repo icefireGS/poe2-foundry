@@ -141,6 +141,7 @@ DEFAULT_RUNTIME_SETTINGS = {
     # —— 模型 / 请求层（设置中心 → 模型与 API）——
     # context_window：模型真实能吃下的 token 数，用来裁剪历史与工具结果（不是 API 参数，只是本地预算）
     "context_window": 64000,
+    "expert_context_window": 0,
     # max_output_tokens：单次回复上限；0 = 不下发 max_tokens，交给服务商默认值
     "max_output_tokens": 0,
     # request_timeout_sec：单次模型请求的读超时（推理模型 + 长上下文会慢，120s 常常不够）
@@ -213,6 +214,7 @@ def load_runtime_settings() -> dict:
 # 整数型设置各自的合法区间；没列出来的沿用 1~300（返回条数一类参数够用了）
 SETTING_RANGES = {
     "context_window": (2000, 2_000_000),
+    "expert_context_window": (0, 2_000_000),
     "max_output_tokens": (0, 200_000),
     "request_timeout_sec": (10, 1800),
     "single_max_steps": (1, 60),
@@ -292,6 +294,9 @@ def estimate_messages_tokens(messages: list) -> int:
         content = m.get("content") or ""
         if not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False)
+        for field in ("tool_calls", "reasoning_content"):
+            if m.get(field):
+                total += estimate_tokens(json.dumps(m[field], ensure_ascii=False))
         total += estimate_tokens(content) + 4  # 每条消息的 role/分隔符开销
     return total
 
@@ -386,15 +391,21 @@ def shrink_messages_to_budget(messages: list, budget: int, keep_recent: int = 2)
     如果连「只留最近几条」都还超预算，就继续收紧到 1 条、0 条：宁可让模型重新检索，
     也不要把注定 400 的请求发出去。落到 0 条时结果里只剩占位符，模型会自己再查一次。
     """
-    if not messages or estimate_messages_tokens(messages) <= budget:
+    used = estimate_messages_tokens(messages)
+    if not messages or used <= budget:
         return messages
     tool_indexes = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     for keep in (keep_recent, 1, 0):
         for i in (tool_indexes[:-keep] if keep else tool_indexes):
-            if estimate_messages_tokens(messages) <= budget:
+            if used <= budget:
                 return messages
-            messages[i] = {**messages[i], "content": TOOL_STUB}
-        if estimate_messages_tokens(messages) <= budget:
+            old = estimate_messages_tokens([messages[i]])
+            replacement = {**messages[i], "content": TOOL_STUB}
+            saving = old - estimate_messages_tokens([replacement])
+            if saving > 0:
+                messages[i] = replacement
+                used -= saving
+        if used <= budget:
             break
     return messages
 
@@ -2429,8 +2440,9 @@ def run_agent_turn(
     rs = load_runtime_settings()
     if max_steps is None:
         max_steps = rs["single_max_steps"]
-    context_window = rs["context_window"]
-    turn_budget = context_budget(context_window, rs["max_output_tokens"])
+    import p2f_model_context as model_context
+    context_window = model_context.window(rs, base_url, model, api_key)
+    turn_budget = model_context.budget(context_window, rs["max_output_tokens"], TOOLS)
     for _ in range(max_steps):
         # 真实窗口只有 context_window 时，历史必须每步重新裁一次：工具结果一步就能涨几万 token
         system_text = messages[0].get("content", "") if messages else ""
@@ -2439,7 +2451,8 @@ def run_agent_turn(
             reserve_tokens=rs["max_output_tokens"],
         )
         trimmed = shrink_messages_to_budget(trimmed, turn_budget)
-        data = call_chat_api(base_url, api_key, model, trimmed, TOOLS)
+        data = model_context.request(call_chat_api, base_url, api_key, model, trimmed, TOOLS,
+                                     "auto", context_window, rs["max_output_tokens"])
         msg = data["choices"][0]["message"]
         messages.append(msg)
         tool_calls = msg.get("tool_calls")

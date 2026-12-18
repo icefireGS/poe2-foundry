@@ -16,6 +16,7 @@ from pathlib import Path
 import p2f_procurement_expert as pe
 import p2f_purchase_goals as goals
 import p2f_purchase_depth as depth
+import p2f_staged_purchase as staged
 import p2f_joint_search as joint
 import p2f_purchase_preferences as prefs
 import p2f_swap_roles as roles
@@ -779,6 +780,8 @@ def refresh_pool_queries(s):
     if not previous:
         pools.assign(profile, pools.collect(entries, db))
     elif previous.get("version") != 2 or any(
+            "explicit.stat_2704225257" in group.get("stats", {}) and not group.get("special")
+            for group in previous.get("categories", {}).values()) or any(
             pools.category(e) in pools.unique.NAMES
             and previous["slots"].get(e["slot"]) != [pools.category(e)] for e in entries):
         data = pools.collect(entries, db)
@@ -787,12 +790,15 @@ def refresh_pool_queries(s):
             fresh = profile["affix_pools"]
             for cat, group in fresh["categories"].items():
                 old = previous["categories"].get(cat) or {}
-                if previous.get("version") == 2 and old.get("variants"):
+                if (previous.get("version") == 2 and old.get("variants")
+                        and "explicit.stat_2704225257" not in old.get("stats", {})):
                     fresh["categories"][cat] = old
                 elif old.get("expert"):
                     # Carry over only the same class, side and verified trade ID.
                     for row in group["variants"]:
                         prior = old.get("stats", {}).get(row["id"], {})
+                        if not prior and row["id"] == "explicit.stat_3981240776":
+                            prior = old.get("stats", {}).get("explicit.stat_2704225257", {})
                         if prior.get("side") == row["side"]:
                             row["weight"] = prior["weight"]
                             group["stats"][row["id"]]["weight"] = prior["weight"]
@@ -1063,6 +1069,7 @@ def replan(s, failed=None, retry=False, refresh=False):
         s["required_slots"] = []
     # Only keep the market snapshot in the order, never persist transient LP inputs.
     s.update(notice="", proposal=None, blocked=True)
+    s.pop("reservation_candidate", None)
     s.pop("augment_info", None)
     check = s.get("panelCheck") or {}
     if (
@@ -1071,6 +1078,8 @@ def replan(s, failed=None, retry=False, refresh=False):
         and check.get("remaining") is not None
         and str(check.get("observed")) == str(int(check["total"]))
         and check["total"] > 0
+        and (check["remaining"] >= 0 or not (s.get("tree_context") or {}).get("seed"))
+        and not s.get("confirmed_reservation")
         and (s.get("floors") or s.get("goal") in ("cost", "value"))
     ):
         reserved = round(check["total"] - check["remaining"])
@@ -1081,6 +1090,9 @@ def replan(s, failed=None, retry=False, refresh=False):
         attributes.prepare(s)
     except (OSError, ValueError, TypeError, RuntimeError, TimeoutError, KeyError, ET.ParseError):
         s["notice"] += "未取得属性点实算，按已知三维筛选。"
+    for preference_row in s.get("preferences", []):
+        if preference_row.get("id") == "explicit.stat_2704225257" and preference_row.get("slot", "") in ("", "胸甲", "项链"):
+            preference_row["id"] = "explicit.stat_3981240776"
     refresh_pool_queries(s)
     if refresh:
         # Drop stale listings even when a market request fails. Rescue cannot use them either.
@@ -1258,9 +1270,11 @@ def reservation_notice(s, plan=None):
             set(),
             attributes.layout(seed, baseline),
         )
-        suggestions = joint.spirit_review(xml, 2 * depth.budget(s.get("profile")).per_slot + 2)
-        if suggestions:
+        suggestions = joint.spirit_review(xml, max(14, 2 * depth.budget(s.get("profile")).per_slot + 2))
+        if suggestions and not s.get("confirmed_reservation"):
             first = suggestions[0]
+            if first["remaining"] >= 0:
+                s["reservation_candidate"] = first
             scope = "换装后" if plan is not None else "保留现穿与已购装备时"
             s["notice"] += (
                 f"{scope}，PoB 试算停用「{first['skill']}」可释放 {first['released']:g} 精魂，"
@@ -1351,6 +1365,26 @@ def verified_plan(s, p):
         errors = review(plan, batch, f"alt{i - 1}" if i else "after")
         if not errors:
             verified.append(plan)
+    balance = (batch.get("before", {}).get("metrics") or {}).get("SpiritUnreserved")
+    if seed and balance is not None and not (p["changes"] or p["extra"] or p["deferred"]):
+        # Add cost and spirit controls alongside the original candidates, never replace them untested.
+        guided = []
+        try:
+            for alt in staged.candidates(s, balance):
+                if not any(all(alt.get(k) == q.get(k) for k in ("ids", "runes", "transfers", "anoint"))
+                           for q in plans + guided):
+                    guided.append(alt)
+        except ValueError as exc:
+            if "求解超时" not in str(exc):
+                raise
+            s["notice"] += "精魂组合求解超时，保留已复核方案。"
+        if guided:
+            checks = simulate(s, guided[0], guided[1:])
+            if checks.get("before"):
+                for i, alt in enumerate(guided):
+                    if not review(alt, checks, "after" if not i else f"alt{i-1}"):
+                        verified.append(alt)
+                    plans.append(alt)
     if (
         seed
         and batch
@@ -1377,18 +1411,11 @@ def verified_plan(s, p):
 
             if any(improved(plan) and not joint.mechanisms(s, plan) for plan in verified):
                 break
-            route = next(
-                (
-                    (i, key, query)
-                    for i, key, query in joint.feedback_routes(s, plans)
-                    if (i, key) not in searched
-                ),
-                None,
-            )
+            route = joint.next_feedback(s, plans, searched)
             if not route or time.monotonic() >= deadline:
                 break
-            i, key, query = route
-            searched.add((i, key))
+            i, key, query, relaxed = route
+            searched.add((i, key, relaxed))
             b = s["bundles"][i]
             old_keys = set(b["options"])
             if refill(s, [i], query) is False:
@@ -1403,7 +1430,9 @@ def verified_plan(s, p):
                 b, required=True, options={k: o for k, o in b["options"].items() if not k or k in added}
             )
             try:
-                alt = solve(dict(s, bundles=restricted))
+                alt = solve(dict(s, bundles=restricted, _spirit_balance=balance))
+                if not alt and balance is not None:
+                    alt = solve(dict(s, bundles=restricted))
             except ValueError as exc:
                 if "求解超时" not in str(exc):
                     raise
@@ -1448,6 +1477,23 @@ def verified_plan(s, p):
                         verified.append(alt)
                         s["notice"] += "已按 PoB 属性缺口重新求解并复核。"
             break
+    if seed and batch:
+        # Never let a simulation with oversubscribed Spirit displace an affordable wearable plan.
+        ready = [v for v in verified if (v["pob"]["after"].get("metrics", {}).get("SpiritUnreserved") or 0) >= 0
+                 and not v.get("res_gaps")]
+        if ready:
+            verified = ready
+        elif balance is not None and not s.get("floors") and not s.get("jewels_only") and not (p["changes"] or p["extra"]):
+            for alt in staged.candidates(s, balance, partial=True):
+                check = simulate(s, alt)
+                if not check.get("before") or review(alt, check, "after") or joint.mechanisms(s, alt):
+                    continue
+                step = staged.progress(check["before"], check["after"])
+                if step and alt["total"] > spent(s):
+                    alt["progress"] = step
+                    alt["unverified"] = True
+                    verified = [alt]
+                    break
     if not verified:
         s["notice"] += "PoB 复核未通过，已暂停采购。" + "、".join(errors)
         spirit = (batch.get("before", {}).get("metrics") or {}).get("SpiritUnreserved")
@@ -1563,6 +1609,29 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
         transition_search(s, attempted, force=True)
         if len(attempted) > previous:
             p = solve(s)
+    if not p and (s.get("tree_context") or {}).get("seed") and s.get("profile", {}).get("affix_pools"):
+        # No first solution means there is no after-state for verified_plan to inspect.
+        # Probe actual locked items before relaxing anything.
+        locked = {"ids": [b["lock"] or "" for b in s["bundles"]], "runes": [], "points": dict.fromkeys(ATTR, 0)}
+        check = simulate(s, locked)
+        if check.get("after"):
+            effort = depth.budget(s["profile"])
+            end = time.monotonic() + effort.demand_seconds
+            searched = set()
+            for _ in range(effort.feedback_rounds):
+                route = joint.next_feedback(s, [{"pob": check}], searched)
+                if not route or time.monotonic() > end:
+                    break
+                i, key, query, relaxed = route
+                searched.add((i, key, relaxed))
+                if refill(s, [i], query) is False:
+                    break
+                joint.reprice(s)
+                p = solve(s)
+                if p:
+                    break
+            if searched:
+                s["notice"] += f"按锁定装备实测缺口补查 {len(searched)} 次。"
     if not p:
         p = expand_coverage(s)
     if not p:
@@ -1590,7 +1659,12 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
         if missing:
             s["notice"] += "暂无可用挂单：" + "、".join(missing) + "。已保留现有装备，可稍后重算。"
             return
-        p = None if s.get("floors") else solve(s, allow_shortfall=True)
+        if not s.get("floors") and s.get("xml") and (s.get("tree_context") or {}).get("seed"):
+            p = next(staged.candidates(s, (s.get("attr_pool") or {}).get("spirit"), partial=True), None)
+        if not p and not s.get("floors"):
+            p = solve(s, allow_shortfall=True)
+    if not p and ((s.get("panelCheck") or {}).get("remaining") or 0) < 0 and not s.get("confirmed_reservation"):
+        reservation_notice(s)
     if not p:
         # Only now may the solver consider replacing owned equipment.
         refill(s, [i for i, b in enumerate(s["bundles"]) if b["lock"] is not None])
@@ -1620,6 +1694,16 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
     if any(isinstance(row, dict) and row.get("unverified_skill") for row in p["pob"].values()):
         p["unverified"] = True
         s["notice"] += "主技能组未通过 PoB 核验，不能确认输出收益。"
+    if p.get("res_gaps") and p.get("pob") and (s.get("tree_context") or {}).get("seed"):
+        pair = p["pob"]
+        step = staged.progress(pair.get("before", {}), pair.get("after", {}))
+        if step and not joint.mechanisms(s, p):
+            p["progress"] = step
+            gaps = "、".join(f"{label}差{v:g}%" for label, v in zip(("火抗","冰抗","电抗"), step["after"]) if v)
+            s["notice"] += f"分阶段补抗，缺口共减少 {step['reduced']:g} 个百分点。仍有{gaps}，请确认后再采购。"
+        else:
+            s["notice"] += "未验证出无损补抗方案，请核对剩余缺口。"
+        p["unverified"] = True
     check_protection(s, p)
     if p.get("goal_risk") and not (p["changes"] or p["extra"] or p.get("unverified")):
         # One local retry, no market fetch or relaxation of purchase locks.
@@ -1975,6 +2059,8 @@ def view(s):
         "allowOwned": read("scope").get("allow_owned", True),
         "allowFinishing": read("scope").get("allow_finishing", True),
         "ownedNote": s.get("owned_note", ""),
+        "reservationCandidate": s.get("reservation_candidate"),
+        "confirmedReservation": s.get("confirmed_reservation"),
         "nextDepth": read("scope").get("search_depth", "low"),
         "searchDepth": s.get("profile", {}).get("search_depth", "low") if s else "low",
         "allowAnoint": read("scope").get("allow_anoint", True),
@@ -2073,7 +2159,7 @@ def view(s):
     result["oilNote"] = p.get("oil_note", "")
     result["placements"] = p.get("placements", [])
     result["notice"] += p.get("goal_notice", "")
-    if p.get("res_gaps"):
+    if p.get("res_gaps") and not p.get("progress"):
         labels = {"fire": "火", "cold": "冰", "light": "电"}
         gap = "、".join(f"{labels[k]}抗差 {v:g}%" for k, v in p["res_gaps"].items())
         result["notice"] += f"补抗后仍未满 75%，{gap}。"
@@ -2264,7 +2350,19 @@ def action(body):
             save(s, "history-" + s["rev"])
             (DATA / "active.json").unlink()
             return view({})
-        if cmd == "accept" and s["proposal"]:
+        if cmd in ("confirm_reservation", "reset_reservation"):
+            apply_conditions(s, body)
+            if cmd == "confirm_reservation":
+                choice = s.get("reservation_candidate")
+                if not choice or choice["remaining"] < 0 or s.get("confirmed_reservation"):
+                    raise ValueError("请先复核技能保留")
+                joint.apply_reservation(s["xml"], choice)
+                s["confirmed_reservation"] = choice
+            else:
+                s.pop("confirmed_reservation", None)
+            s.pop("attr_pool", None)
+            replan(s, retry=True, refresh=True)
+        elif cmd == "accept" and s["proposal"]:
             p = s["proposal"]
             if p["extra"]:
                 s["budget"] += p["extra"]

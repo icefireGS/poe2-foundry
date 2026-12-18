@@ -7,7 +7,17 @@ import p2f_purchase_evidence as evidence
 ATTR = ("str", "dex", "int")
 
 
-def prepare(s):
+def native_seed(xml):
+    from p2f_tree_optimizer import spec_of
+    spec = spec_of(ET.fromstring(xml))
+    ids = set(spec.get("nodes", "").split(",")) - {""}
+    override = spec.find("Overrides/AttributeOverride")
+    choices = {i: a for a in ATTR for i in (override.get(a + "Nodes", "").split(",")
+               if override is not None else []) if i in ids}
+    return dict(node_ids=sorted(ids), attr_choices=choices)
+
+
+def prepare(s, *, native=None):
     import p2f_tree_optimizer as tree
     import p2f_weapon_sets as ws
 
@@ -17,7 +27,7 @@ def prepare(s):
         return
     ids = set(map(str, seed["node_ids"]))
     choices = {str(k): v for k, v in seed["attr_choices"].items() if str(k) in ids and v in ATTR}
-    base = tree.locked_xml(dict(s, current={"ids": [""] * len(s["bundles"]), "runes": []}))
+    base = native or tree.locked_xml(dict(s, current={"ids": [""] * len(s["bundles"]), "runes": []}))
     xml = tree.variant(base, ids, set(), choices)
     root = ET.fromstring(xml)
     bound = {str(i) for groups in (context.get("weapon_sets", {}), ws.nodes(tree.spec_of(root)))
@@ -73,7 +83,12 @@ def joint(s, model, lp, stats, scores):
             stats[a] += n * trial["diff"][a]
         loss = w * max(0, -trial["dps"]) + (1-w) * max(0, -trial["ehp"])
         scores.append(-(0.1 + 10 * loss) * n)
+    # Net-zero cycles and chained transfers waste travel choices.
     for a, nodes in pool.get("nodes", {}).items():
+        if any(k.endswith(a) for k in moves) and any(k.startswith(a) for k in moves):
+            outgoing = lp.LpVariable("outgoing_" + a, cat="Binary")
+            model += lp.lpSum(n for k, n in moves.items() if k.startswith(a)) <= len(nodes) * outgoing
+            model += lp.lpSum(n for k, n in moves.items() if k.endswith(a)) <= sum(map(len, pool["nodes"].values())) * (1 - outgoing)
         model += lp.lpSum(n for k, n in moves.items() if k.startswith(a)) <= len(nodes)
         model += stats[a] >= pool["skills"][a]
     return moves

@@ -19,6 +19,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import p2f_model_context as model_context
 from agent_demo import (
     CUSTOM_LOGIC_PATH,
     DATA_PATH,
@@ -245,7 +246,7 @@ def run_chat(
     rs = load_runtime_settings()
     if max_steps is None:
         max_steps = rs["single_max_steps"]
-    context_window = rs["context_window"]
+    context_window = model_context.window(rs, base_url, model, api_key)
     messages, _dropped = prepare_messages(
         build_system_prompt(concise=concise) + p2f_bd.PROMPT,
         user_messages,
@@ -255,7 +256,7 @@ def run_chat(
     tool_trace = []
     tool_skills = {}
     last_passive_path = None
-    turn_budget = context_budget(context_window, rs["max_output_tokens"])
+    turn_budget = model_context.budget(context_window, rs["max_output_tokens"], TOOLS)
     for step in range(max_steps):
         if request_id and request_id in CANCELLED_REQUESTS:
             CANCELLED_REQUESTS.discard(request_id)
@@ -263,7 +264,8 @@ def run_chat(
         tc_mode = "required" if (step == 0 and rs["require_tool_first"]) else "auto"
         # 12 步工具循环自己也能把窗口撑爆（一步一条大结果），超了就丢旧工具结果正文、保配对
         messages = shrink_messages_to_budget(messages, turn_budget)
-        data = call_chat_api(base_url, api_key, model, messages, TOOLS, tool_choice=tc_mode)
+        data = model_context.request(call_chat_api, base_url, api_key, model, messages, TOOLS,
+                                     tc_mode, context_window, rs["max_output_tokens"])
         if request_id and request_id in CANCELLED_REQUESTS:
             CANCELLED_REQUESTS.discard(request_id)
             return {"reply": "", "tool_trace": tool_trace, "cancelled": True}
@@ -796,6 +798,7 @@ class Handler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     raw = json.loads(resp.read().decode("utf-8"))
                 ids = sorted({m["id"] for m in (raw.get("data") or []) if isinstance(m, dict) and m.get("id")})
+                model_context.remember(base_url, api_key, raw.get("data") or [])
                 self._send_json({"models": ids})
             except Exception as e:
                 self._send_json({"error": f"拉取模型列表失败: {e}"}, 500)

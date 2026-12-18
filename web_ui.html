@@ -1226,7 +1226,8 @@
           </div>
         </div>
         <div class="set-note">
-          上下文窗口 = <b>这个模型真实能吃下的 token 数</b>（deepseek 128K、常见中转 64K～128K、qwen-plus 1M、o3-mini 200K）。
+          <label>专家窗口（0 自动） <input id="rs-expert_context_window" type="number" min="0" max="2000000" step="1000" placeholder="0" /></label><br>
+          自动按已拉取的模型窗口或已知官方规格分配，未知时沿用上下文窗口。可按服务商上限独立设置，长上下文会增加费用。<br>
           它不改变模型能力，只决定<b>每轮带多少历史、单条工具结果最多留多长</b>：填小更快更省但长对话会被裁掉最早几轮（模型会收到「前文已省略」说明），填超服务商上限会直接 400。
           <br>
           顺带说明：<b>「（工具调用轮次超过上限…）」是本地轮次上限，不是 API 报错</b>，改法在
@@ -1841,7 +1842,7 @@ elUrl.addEventListener("input", onBaseUrlInput);
 // 先渲染一次服务商按钮：即使 /api/config 拉取失败，设置面板里也不会空无一物
 renderProviderChips();
 const RS_KEYS = [
-  "context_window", "max_output_tokens", "request_timeout_sec",
+  "context_window", "expert_context_window", "max_output_tokens", "request_timeout_sec",
   "temperature", "require_tool_first", "single_max_steps", "expert_max_steps",
   "limit_uniques", "limit_mods", "limit_bases", "limit_skills", "limit_rank_top_n",
   "limit_passives", "limit_anoints", "limit_keywords",

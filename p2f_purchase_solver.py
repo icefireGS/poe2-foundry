@@ -252,12 +252,23 @@ def solve(s, rescue=False, allow_shortfall=False):
     model += lp.lpSum(runes) <= lp.lpSum(holes) + replaced
     model += lp.lpSum(runes) >= replaced
     deficits = []
+    if s.get("_spirit_balance") is not None:
+        from p2f_staged_purchase import spirit
+        balance = lp.LpAffineExpression(constant=s["_spirit_balance"])
+        for i, available in choices.items():
+            bundle = s["bundles"][i]
+            if bundle["slot"] in ws.SWAPS:
+                continue
+            opts = bundle["options"]
+            old = spirit(opts[""])
+            balance += lp.lpSum((spirit(opts[key]) - old) * x for key, x in available.items() if key)
+        model += balance >= 0
     for k in RES[:3]:
         if allow_shortfall or s.get("jewels_only"):
             deficit = lp.LpVariable("missing_" + k, 0)
             deficits.append(deficit)
             model += stats[k] + deficit >= 75
-            if s.get("jewels_only"):
+            if s.get("jewels_only") or s.get("_progressive"):
                 model += stats[k] >= min(75, s["base"][k])
         else:
             model += stats[k] >= 75
