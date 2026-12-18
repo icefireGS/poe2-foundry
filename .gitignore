@@ -24,3 +24,4 @@ __pycache__/
 cache/gem_pages/
 .purchase_lib/
 .purchase_data/
+/output/ninja_bench/
