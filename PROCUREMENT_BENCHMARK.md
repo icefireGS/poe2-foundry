@@ -1,6 +1,28 @@
 # 采购可靠性基准
 
-## 多流派全身回放
+## 忍者网角色实测
+
+通过已验证的常用 Chrome 窗口读取 [Conquerors of Wraeclast 榜单](https://poe.ninja/poe2/builds/conquerorsofwraeclast) 和各角色页面展示的完整 PoB 导入码。选取榜单三个热门升华，页面当时显示武器大师 22%、夏乌拉侍僧 13%、Infiltrator 10%。每种升华取一个角色，不能据此推断整个流派的通过率。
+
+每套按下节同一口径强制替换全部可映射稀有装备，使用 334 E/D 快照，1D、5D、25D 各五种目标。首轮只查基础候选，补查保留首轮挂单，并按部位合法词缀池补充两条元素抗性各至少 30，以及一条元素抗性至少 25 搭配一条属性至少 23。此实验只在回放脚本中启用。
+
+| 角色档案 | 部位 | 首轮有解 | 补查有解 | 补查 PoB 通过 | 主要问题 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| [冰霜射击](https://poe.ninja/poe2/builds/conquerorsofwraeclast/character/heygyus-0416/ResurrectEndlessFlame) | 8 | 0/15 | 15/15 | 0/15 | 敏捷少 6 至 9 |
+| [毒气箭](https://poe.ninja/poe2/builds/conquerorsofwraeclast/character/Indauwu-2096/Ninjanorbert) | 6 | 0/15 | 15/15 | 15/15 | 全部 DPS、EHP 同降 |
+| [剔骨](https://poe.ninja/poe2/builds/conquerorsofwraeclast/character/1ott3ry-2965/erdo) | 10 | 0/15 | 15/15 | 0/15 | 智慧少 3 至 11，5D 均衡实算 DPS 为零 |
+
+本地 PoB 在原档就显示属性缺口，冰霜射击差 5 力量、3 敏捷、5 智慧，毒气箭差 36 智慧，剔骨差 23 智慧。需要核对本地计算与角色快照口径，不能直接断言游戏中无法穿戴。冰霜射击 5D 均衡求解器估算敏捷 165，实算 157，需求 163。毒气箭 5D 均衡花费 1029.2E，DPS 下降 36.8%，EHP 下降 56.5%。三套均未证明值得整套换装。下一步优先追踪原档与换装后的属性差异，并在相同挂单上测试部分保留。
+
+```powershell
+$files = @("ice.xml", "gas.xml", "eviscerate.xml")
+python procurement_full_benchmark.py output/ninja_bench/board @files --live
+python procurement_full_benchmark.py output/ninja_bench/board @files
+python procurement_full_benchmark.py output/ninja_bench/board @files --coverage --live
+python procurement_full_benchmark.py output/ninja_bench/board @files --coverage
+```
+
+## 早期多流派全身回放
 
 Chrome 直接访问 poe.ninja 的榜单、角色和 PoB 分享页时遇到人机验证。这一轮用浏览器执行插件的页面提取函数，从公开 pobb.in 页面取得完整 PoB 数据。下列样本用于覆盖不同武器与职业，不代表忍者网热门程度。
 

@@ -52,7 +52,43 @@ def category(e):
     return panel.sl._resolve_slot_info(slot)[0]
 
 
-def capture(xml, folder, board, live, refill=False):
+def coverage_queries(raw, stats):
+    """Probe two distinct suffixes per item, only using local pool IDs."""
+    elements = {"火焰抗性", "冰霜抗性", "闪电抗性"}
+    resist = {
+        v["text"].split()[0]: k
+        for k, v in stats.items()
+        if v["key"] == "resists"
+        and v["text"].strip()
+        and v["text"].split()[0] in elements
+    }
+    attributes = {
+        v["key"]: k
+        for k, v in stats.items()
+        if v["key"] in {"str_stack", "dex_stack", "int_stack"}
+    }
+
+    def group(pool, count, minimum):
+        return {
+            "type": "count",
+            "value": {"min": count},
+            "filters": [
+                {"id": key, "value": {"min": minimum}} for key in sorted(pool.values())
+            ],
+        }
+
+    if len(resist) >= 2:
+        yield dict(raw, query=dict(raw["query"], stats=[group(resist, 2, 30)]))
+    if resist and attributes:
+        yield dict(
+            raw,
+            query=dict(
+                raw["query"], stats=[group(resist, 1, 25), group(attributes, 1, 23)]
+            ),
+        )
+
+
+def capture(xml, folder, board, live, refill=False, coverage=False):
     data, entries, profile = targets(xml)
     level = int(data["overview"]["level"])
     config = panel.sl._load_vault_config()["poe_cn"] if live else {}
@@ -90,6 +126,17 @@ def capture(xml, folder, board, live, refill=False):
         }
         base = pe.priorities.direct(raw, slot, local, {}, (), {})
         requests = [base]
+        if coverage and slot in (
+            "腰带",
+            "左戒",
+            "右戒",
+            "项链",
+            "头盔",
+            "胸甲",
+            "手套",
+            "鞋子",
+        ):
+            requests.extend(coverage_queries(raw, local["item_stats"]))
         if refill and slot in ("腰带", "左戒", "右戒", "头盔"):
             for stat in ("str_stack", "int_stack"):
                 sid = next(
@@ -339,7 +386,14 @@ def main():
     cli.add_argument("xml", nargs="+", type=Path)
     cli.add_argument("--live", action="store_true")
     cli.add_argument(
-        "--refill", action="store_true", help="Extra strength, intelligence and evasion pages for dexterity builds"
+        "--refill",
+        action="store_true",
+        help="Extra strength, intelligence and evasion pages for dexterity builds",
+    )
+    cli.add_argument(
+        "--coverage",
+        action="store_true",
+        help="Add two-resist and attribute-plus-resist pages",
     )
     args = cli.parse_args()
     args.folder.mkdir(parents=True, exist_ok=True)
@@ -360,10 +414,14 @@ def main():
     for path in args.xml:
         print(path.stem, flush=True)
         xml = path.read_text("utf8")
-        captured = capture(xml, args.folder, board, args.live, args.refill)
+        captured = capture(
+            xml, args.folder, board, args.live, args.refill, args.coverage
+        )
         if not args.live:
             evaluate(
-                path.stem + ("-refill" if args.refill else ""),
+                path.stem
+                + ("-refill" if args.refill else "")
+                + ("-coverage" if args.coverage else ""),
                 xml,
                 args.folder,
                 board,

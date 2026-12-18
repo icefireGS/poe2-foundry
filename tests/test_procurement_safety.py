@@ -58,6 +58,22 @@ class ProcurementSafetyTests(unittest.TestCase):
         self.assertFalse(panel.needs.verify({"manualRes": {"fire": 86}}, p))
         self.assertFalse(panel.needs.verify({"jewels_only": True}, p))
 
+    def test_coverage_probe_uses_only_available_suffixes(self):
+        from procurement_full_benchmark import coverage_queries
+
+        raw = {"query": {"filters": {"level": 90}}}
+        stats = {
+            "a": {"key": "resists", "text": "火焰抗性 +35%"},
+            "b": {"key": "resists", "text": "闪电抗性 +35%"},
+            "c": {"key": "dex_stack", "text": "+25 敏捷"},
+        }
+        dual, mixed = coverage_queries(raw, stats)
+        self.assertEqual(dual["query"]["stats"][0]["value"]["min"], 2)
+        self.assertEqual([v["value"]["min"] for v in mixed["query"]["stats"]], [1, 1])
+        self.assertEqual(mixed["query"]["stats"][1]["filters"][0]["id"], "c")
+        self.assertNotIn("stats", raw["query"])
+        self.assertFalse(list(coverage_queries(raw, {"a": stats["a"]})))
+
     def test_high_runs_all_low_routes_before_additions(self):
         def route(key):
             return {"name": key, "ids": [key], "loose": False, "sort": ""}
