@@ -554,7 +554,7 @@ def simulate(s, plan, alternatives=()):
             key: {
                 **{k: result["batch"][key].get(k) for k in ("dps_after", "ehp_after", "main_skill", "unverified_skill")},
                 "attributes": {k: result["batch"][key].get("stats", {}).get(k)
-                               for k in ("Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt")},
+                               for k in ("Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt", "P2FWeaponSet")},
                 "metrics": {
                     k: result["batch"][key].get("stats", {}).get(k)
                     for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield")
@@ -892,7 +892,7 @@ def replan(s, failed=None, retry=False, refresh=False):
             s["floors"]["spirit"] = max(s["floors"].get("spirit", 0), reserved)
     try:
         attributes.prepare(s)
-    except (OSError, ValueError, TypeError, RuntimeError, TimeoutError, KeyError, ET.ParseError) as exc:
+    except (OSError, ValueError, TypeError, RuntimeError, TimeoutError, KeyError, ET.ParseError):
         s["notice"] += "未取得属性点实算，按已知三维筛选。"
     refresh_pool_queries(s)
     if refresh:
@@ -930,7 +930,7 @@ def replan(s, failed=None, retry=False, refresh=False):
     import p2f_item_value
     try:
         p2f_item_value.rate(s)
-    except (OSError, ValueError, KeyError, RuntimeError, TimeoutError, ET.ParseError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, TimeoutError, ET.ParseError):
         s["notice"] += "未完成同条件换装对比，已用本地评分初筛。"
     local = dict(s)
     if (s.get("tree_context") or {}).get("seed") and not s.get("jewels_only"):
@@ -1050,25 +1050,51 @@ def verified_plan(s, p):
     if not batch and len(plans) > 1:
         plans = [p]
         batch = simulate(s, p)
-    verified = []
     primary = any(b["slot"] == "主手武器" and b["entry"].get("weapon") for b in s["bundles"])
-    for i, plan in enumerate(plans):
-        key = f"alt{i - 1}" if i else "after"
+
+    def review(plan, rows, key):
         plan["pob"] = (
-            {"before": batch["before"], "after": batch[key]} if key in batch and "before" in batch else {}
+            {"before": rows["before"], "after": rows[key]} if key in rows and "before" in rows else {}
         )
         errors = needs.verify(s, plan) + attributes.check(s, plan)
-        if batch and not plan["pob"]:
+        if rows and not plan["pob"]:
             errors.append("缺少该组合的 PoB 复核结果")
         if any(isinstance(v, dict) and v.get("unverified_skill") for v in plan["pob"].values()):
             errors.append("PoB 主输出与目标技能组不符，请核对主技能")
-        if plan["pob"] and seed and s.get("goal") in ("balanced","offense","defense"):
+        if plan["pob"] and seed and s.get("goal") in ("balanced", "offense", "defense", "value"):
             before, after = plan["pob"]["before"], plan["pob"]["after"]
             if before.get("main_skill") != after.get("main_skill"):
                 errors.append("换装前后主技能不一致")
-        if errors:
-            continue
-        verified.append(plan)
+            old_set = before.get("attributes", {}).get("P2FWeaponSet")
+            new_set = after.get("attributes", {}).get("P2FWeaponSet")
+            if old_set and new_set and old_set != new_set:
+                errors.append("换装前后主技能的实际武器组不同，无法确认收益")
+        return errors
+
+    verified = []
+    for i, plan in enumerate(plans):
+        errors = review(plan, batch, f"alt{i - 1}" if i else "after")
+        if not errors:
+            verified.append(plan)
+    if not verified and seed:
+        # One retry only. Never persist the measured shortfall as a user requirement.
+        for plan in plans:
+            if plan["changes"] or plan["extra"] or plan["deferred"]:
+                continue
+            measured = plan["pob"].get("after", {}).get("attributes")
+            correction = attributes.retry_state(s, plan, measured)
+            if correction is None:
+                continue
+            alt = solve(correction)
+            if alt and not alt["deferred"]:
+                add_bonus(s, alt)
+                checked = simulate(s, alt)
+                if checked.get("after", {}).get("attributes") and "before" in checked:
+                    errors = review(alt, checked, "after")
+                    if not errors:
+                        verified.append(alt)
+                        s["notice"] += "已按 PoB 属性缺口重新求解并复核。"
+            break
     if not verified:
         s["notice"] += "PoB 复核未通过，已暂停采购。" + "、".join(errors)
         return None
@@ -1107,6 +1133,30 @@ def verified_plan(s, p):
     return plan
 
 
+def expand_coverage(s):
+    """Bounded cross-slot recovery before asking the user to unlock purchases."""
+    if not s.get("profile") or s.get("jewels_only"):
+        return None
+    effort = depth.budget(s["profile"])
+    deadline = time.monotonic() + effort.demand_seconds
+    count = 0
+    for i, query in pe.planner.coverage_routes(s):
+        if count >= 2 * effort.single_slot or time.monotonic() >= deadline:
+            break
+        if refill(s, [i], query) is False:
+            break
+        count += 1
+        if count % effort.per_slot == 0:
+            plan = solve(s)
+            if plan and not plan.get("deferred"):
+                s["notice"] += f"补查双抗、属性与抗性组合 {count} 次，已找到可复核方案。"
+                return plan
+    if count:
+        s["notice"] += f"已补查双抗、属性与抗性组合 {count} 次。"
+        return solve(s)
+    return None
+
+
 def _plan_order(s, failed, retry, refreshed=False):
     retried = set()
     if retry:
@@ -1135,6 +1185,8 @@ def _plan_order(s, failed, retry, refreshed=False):
             refill(s, remaining)
             rate_random_uniques(s)
             p = solve(s)
+    if not p:
+        p = expand_coverage(s)
     if not p:
         # An explicitly requested slot without any offer cannot be fixed by selling other gear.
         missing = [

@@ -349,6 +349,62 @@ def measure(plans, xml, goal, cap, state):
     run()
 
 
+def coverage_queries(raw, stats):
+    """Probe two distinct suffixes per item, only using local pool IDs."""
+    elements = {"火焰抗性", "冰霜抗性", "闪电抗性"}
+    resist = {
+        v["text"].split()[0]: k
+        for k, v in stats.items()
+        if v["key"] == "resists"
+        and v["text"].strip()
+        and v["text"].split()[0] in elements
+    }
+    attributes = {
+        v["key"]: k
+        for k, v in stats.items()
+        if v["key"] in {"str_stack", "dex_stack", "int_stack"}
+    }
+
+    def group(pool, count, minimum):
+        return {
+            "type": "count",
+            "value": {"min": count},
+            "filters": [
+                {"id": key, "value": {"min": minimum}} for key in sorted(pool.values())
+            ],
+        }
+
+    if len(resist) >= 2:
+        yield dict(raw, query=dict(raw["query"], stats=[group(resist, 2, 30)]))
+    if resist and attributes:
+        yield dict(
+            raw,
+            query=dict(
+                raw["query"], stats=[group(resist, 1, 25), group(attributes, 1, 23)]
+            ),
+        )
+
+
+def coverage_routes(s):
+    """Keep the original category, level and budget filters. Only vary automatic rare stats."""
+    routes = []
+    for i, b in enumerate(s["bundles"]):
+        slot, entry, payload = b["slot"], b["entry"], b.get("query")
+        if (b["lock"] is not None or not payload or not payload.get("query")
+                or str(entry.get("rarity", "")).lower() != "rare"
+                or slot not in ("左戒", "右戒", "项链", "腰带", "头盔", "手套", "鞋子", "胸甲")):
+            continue
+        stats = pools.for_item(s["profile"], entry, slot).get("item_stats", {})
+        for stage, query in enumerate(coverage_queries(payload, stats)):
+            routes.append((stage, len(b["options"]), i, query))
+    # Interleave both families so a short deadline still tests attribute coverage.
+    families = [[r for r in sorted(routes) if r[0] == stage] for stage in (0, 1)]
+    for pair in itertools.zip_longest(*families):
+        for route in pair:
+            if route:
+                yield route[2], route[3]
+
+
 def prepare(entries, profile, xml, cap, state=None):
     entries = list(entries)
     standard = {}

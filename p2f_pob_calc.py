@@ -14,7 +14,6 @@ import contextvars
 import functools
 import queue
 import threading
-import base64
 import ctypes
 import hashlib
 import json
@@ -28,7 +27,6 @@ import tempfile
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -282,6 +280,9 @@ def _load_base_cn_to_en() -> dict[str, str]:
                     mp[cn] = en
         except Exception:
             pass
+    # Trade2 also returns 幻影匕首 for the 49/57/40 Phantom Kris listed as 幻影短剑.
+    if mp.get("幻影短剑") == "Phantom Kris":
+        mp.setdefault("幻影匕首", "Phantom Kris")
     _BASE_CN_TO_EN_CACHE = mp
     return mp
 

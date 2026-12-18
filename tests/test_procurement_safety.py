@@ -110,3 +110,136 @@ class ProcurementSafetyTests(unittest.TestCase):
         self.assertEqual(
             [x["listing_id"] for x in result["listings"]], ["base", "a", "b", "c", "d"]
         )
+
+    def test_repair_once_and_recheck_without_persisting(self):
+        state = {
+            "extra": {"dex": 157},
+            "tree_context": {"seed": {"node_ids": [1]}},
+            "bundles": [],
+            "notice": "",
+            "goal": "cost",
+        }
+        first = {
+            "ids": [],
+            "stats": {"dex": 165},
+            "changes": [],
+            "extra": 0,
+            "deferred": [],
+        }
+        second = dict(first, stats={"dex": 180})
+
+        def measured(dex):
+            return {
+                "before": {},
+                "after": {
+                    "attributes": {
+                        "Str": 50,
+                        "Dex": dex,
+                        "Int": 30,
+                        "ReqStr": 40,
+                        "ReqDex": 163,
+                        "ReqInt": 20,
+                    }
+                },
+            }
+
+        for value in (162, 164):
+            with (
+                patch.object(
+                    panel, "simulate", side_effect=[measured(157), measured(value)]
+                ) as sim,
+                patch.object(panel, "solve", return_value=second) as solve,
+                patch.object(panel, "add_bonus"),
+            ):
+                result = panel.verified_plan(state, first)
+                self.assertIs(result, second if value == 164 else None)
+                self.assertEqual(sim.call_count, 2)
+                self.assertEqual(solve.call_count, 1)
+                self.assertEqual(solve.call_args.args[0]["extra"]["dex"], 171)
+                self.assertEqual(state["extra"]["dex"], 157)
+
+    def test_coverage_does_not_touch_locked_items_or_change_filters(self):
+        stats = {
+            "a": {"key": "resists", "text": "火焰抗性 +35%"},
+            "b": {"key": "resists", "text": "闪电抗性 +35%"},
+            "c": {"key": "int_stack", "text": "+26 智慧"},
+        }
+        raw = {"query": {"filters": {"level": 90}, "stats": [{"type": "and"}]}}
+        bundle = {
+            "entry": {"rarity": "rare"},
+            "slot": "左戒",
+            "lock": None,
+            "query": raw,
+            "options": {},
+        }
+        s = {
+            "profile": {"item_stats": stats},
+            "bundles": [
+                dict(bundle, lock="paid"),
+                dict(bundle, lock=""),
+                bundle,
+                dict(bundle, entry={"rarity": "unique"}),
+                dict(bundle, slot="主手武器"),
+            ],
+            "notice": "",
+        }
+        with (
+            patch.object(panel, "refill") as refill,
+            patch.object(panel, "solve", return_value={"ids": ["ok"]}),
+        ):
+            self.assertTrue(panel.expand_coverage(s))
+            self.assertEqual(refill.call_count, 2)
+            for call in refill.call_args_list:
+                self.assertEqual(call.args[1], [2])
+                self.assertEqual(call.args[2]["query"]["filters"], {"level": 90})
+        self.assertEqual(raw["query"]["stats"], [{"type": "and"}])
+
+    def test_alternate_pair_shortfall_cannot_use_main_weapon(self):
+        def hand(slot, intelligence):
+            return {
+                "slot": slot,
+                "options": {"k": {"own": {"str": 0, "dex": 0, "int": intelligence}}},
+            }
+
+        s = {
+            "bundles": [
+                hand("主手武器", 17),
+                hand("武器组2副手", 11),
+                hand("武器组3主手", 50),
+            ]
+        }
+        plan = {"stats": {"str": 273, "dex": 181, "int": 80}, "ids": ["k"] * 3}
+        observed = {
+            "P2FWeaponSet": 2,
+            "Str": 273,
+            "Dex": 181,
+            "Int": 63,
+            "ReqStr": 249,
+            "ReqDex": 177,
+            "ReqInt": 80,
+        }
+        fix = panel.attributes.retry_state(s, plan, observed)
+        self.assertEqual(
+            fix["_measured_pair"], (2, {"str": 249, "dex": 177, "int": 91})
+        )
+        self.assertNotIn("_measured_pair", s)
+
+    def test_coverage_stops_at_first_feasible_batch(self):
+        state = {"profile": {"search_depth": "low"}, "notice": ""}
+        with (
+            patch.object(planner, "coverage_routes", return_value=[(0, {})] * 20),
+            patch.object(panel, "refill") as refill,
+            patch.object(panel, "solve", return_value={"ids": ["ok"]}),
+        ):
+            self.assertTrue(panel.expand_coverage(state))
+            self.assertEqual(refill.call_count, panel.depth.LOW.per_slot)
+
+    def test_gain_requires_same_effective_weapon_set(self):
+        ref = {
+            "main_skill": "Ice Shot",
+            "dps_after": 100,
+            "ehp_after": 200,
+            "stats": {"P2FWeaponSet": 1},
+        }
+        self.assertIsNone(evidence.gain(ref, dict(ref, stats={"P2FWeaponSet": 2})))
+        self.assertEqual(evidence.gain(ref, ref), (0, 0))

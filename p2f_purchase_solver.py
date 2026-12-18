@@ -207,6 +207,12 @@ def solve(s, rescue=False, allow_shortfall=False):
             elif slot in pairs:
                 pairs[slot][a] += lp.lpSum(x * b["options"][key]["own"][a] for key, x in available.items())
 
+    if s.get("_measured_pair"):
+        weapon_set, floors = s["_measured_pair"]
+        left, right = ws.HANDS[weapon_set]
+        for a in ATTR:
+            model += shared[a] + pairs[left][a] + pairs[right][a] >= floors[a]
+
     def require(a, need, own, active, values=stats, socket_attrs=None):
         nonlocal model
         if not need:

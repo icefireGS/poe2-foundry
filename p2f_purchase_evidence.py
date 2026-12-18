@@ -102,6 +102,9 @@ def gain(ref, row):
 
     if not ref.get("main_skill") or ref["main_skill"] != row.get("main_skill"):
         return None
+    old_set, new_set = ((v.get("stats") or v.get("attributes") or {}).get("P2FWeaponSet") for v in (ref, row))
+    if old_set and new_set and old_set != new_set:
+        return None
     fields = ("dps_after", "ehp_after")
     if not all(isinstance(r.get(k), (float, int)) and math.isfinite(r[k]) and r[k] > 0
                for k in fields for r in (ref, row)):

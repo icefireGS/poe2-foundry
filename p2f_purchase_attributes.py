@@ -90,13 +90,51 @@ def layout(seed, plan):
     return {**(seed.get("attr_choices") or {}), **(plan.get("transfers") or {})}
 
 
+def retry_state(s, plan, measured):
+    """Request the measured shortfall from the solver, without crediting hypothetical stats."""
+    if s.get("adaptive") or not measured or not plan.get("stats"):
+        return None
+    # The effective set can differ from Items.weaponSet (automatic switching).
+    # Anchor the new constraint to the measured plan, not to the primary hand.
+    weapon_set = measured.get("P2FWeaponSet")
+    if weapon_set in (2, 3):
+        import p2f_weapon_sets as ws
+        floors = {}
+        for key in ATTR:
+            value, need = measured.get(key.title()), measured.get("Req" + key.title())
+            if value is None or need is None:
+                return None
+            estimate = plan["stats"][key]
+            for b, item in zip(s["bundles"], plan["ids"]):
+                hand = ws.hand_set(b["slot"])
+                if hand in (1, weapon_set):
+                    estimate += (-1 if hand == 1 else 1) * b["options"][item]["own"][key]
+            floors[key] = math.ceil(estimate + need - value)
+        if any(measured["Req"+k.title()] > measured[k.title()] for k in ATTR):
+            return dict(s, _measured_pair=(weapon_set, floors))
+        return None
+    extra = dict(s["extra"])
+    for key in ATTR:
+        value = measured.get(key.title())
+        need = measured.get("Req" + key.title())
+        if value is not None and need is not None and need > value:
+            extra[key] = max(extra.get(key) or 0, math.ceil(plan["stats"][key] + need - value))
+    return dict(s, extra=extra) if extra != s["extra"] else None
+
+
 def check(s, plan):
-    if not s.get("attr_pool"):
+    if not s.get("attr_pool") and not (s.get("tree_context") or {}).get("seed"):
         return []
     stats = plan.get("pob", {}).get("after", {}).get("attributes", {})
     if not all(stats.get(k.title()) is not None and stats.get("Req"+k.title()) is not None for k in ATTR):
         return ["属性调整缺少 PoB 复核"] if plan.get("transfers") else []
+    if not s.get("attr_pool"):
+        return [f"{name}差{math.ceil(gap)}" for k, name in zip(ATTR, "力敏智")
+                if (gap := stats["Req"+k.title()] - stats[k.title()]) > 0]
     from p2f_tree_optimizer import deficits
-    gaps = deficits(dict(s, current=plan), stats)
+    # For a swap skill the PoB values already include that pair. Do not subtract
+    # the primary weapon a second time. The solver checks every other pair.
+    active = stats.get("P2FWeaponSet")
+    gaps = deficits(dict(s, current=plan), stats, weapon_set=active if active in (2, 3) else None)
     return [f"{name}差{math.ceil(gap)}" for k, name in zip(ATTR, "力敏智")
             if (gap := max(gaps[k], stats["Req"+k.title()] - stats[k.title()])) > 0]

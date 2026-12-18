@@ -14,6 +14,7 @@ import p2f_tree_optimizer as tree
 import p2f_weapon_sets as ws
 import p2f_weight_architect as architect
 from p2f_purchase_solver import ATTR, RES, solve, units
+from p2f_search_planner import coverage_queries
 from procurement_benchmark import fingerprint, gaps
 
 pe = panel.pe
@@ -50,42 +51,6 @@ def category(e):
             "箭袋": "armour.quiver",
         }.get(cat)
     return panel.sl._resolve_slot_info(slot)[0]
-
-
-def coverage_queries(raw, stats):
-    """Probe two distinct suffixes per item, only using local pool IDs."""
-    elements = {"火焰抗性", "冰霜抗性", "闪电抗性"}
-    resist = {
-        v["text"].split()[0]: k
-        for k, v in stats.items()
-        if v["key"] == "resists"
-        and v["text"].strip()
-        and v["text"].split()[0] in elements
-    }
-    attributes = {
-        v["key"]: k
-        for k, v in stats.items()
-        if v["key"] in {"str_stack", "dex_stack", "int_stack"}
-    }
-
-    def group(pool, count, minimum):
-        return {
-            "type": "count",
-            "value": {"min": count},
-            "filters": [
-                {"id": key, "value": {"min": minimum}} for key in sorted(pool.values())
-            ],
-        }
-
-    if len(resist) >= 2:
-        yield dict(raw, query=dict(raw["query"], stats=[group(resist, 2, 30)]))
-    if resist and attributes:
-        yield dict(
-            raw,
-            query=dict(
-                raw["query"], stats=[group(resist, 1, 25), group(attributes, 1, 23)]
-            ),
-        )
 
 
 def capture(xml, folder, board, live, refill=False, coverage=False):
@@ -219,12 +184,14 @@ def fitted(xml, state, plan):
     donor_items = donor.find("Items")
     active = ws.container(donor_items)
     src = ws.container(original.find("Items"))
-    for slot in panel.SLOTS:
-        if slot not in state["scope"]:
-            selector = f"Slot[@name='{panel.SLOTS[slot]}']"
-            old = src.find(selector)
-            if old is not None and active.find(selector) is not None:
-                active.find(selector).set("itemId", old.get("itemId", "0"))
+    replaced = {panel.SLOTS[k] for k in state["scope"] if k in panel.SLOTS}
+    saved = {el.get("name"): el for el in src.findall("Slot")}
+    for slot in active.findall("Slot"):
+        name = slot.get("name")
+        if name not in replaced and name in saved:
+            slot.set("itemId", saved[name].get("itemId", "0"))
+    for node in (donor_items, active):
+        node.set("weaponSet", str(ws.active(original.find("Items"))))
     for old in ws.spec(original).findall("Sockets/Socket"):
         node = old.get("nodeId")
         if "珠宝(孔" + node + ")" not in state["scope"]:
@@ -240,6 +207,20 @@ def evaluate(key, xml, folder, board, data, entries, profile, groups):
         xml, [{"id": "base"}, {"id": "empty", "xml": empty}], timeout_sec=35
     )["batch"]
     a = metrics["empty"]["stats"]
+    original_set = metrics["base"]["stats"].get("P2FWeaponSet")
+    if original_set == 1 and a.get("P2FWeaponSet") in (2, 3):
+        # A missing bow can auto-switch the skill to the backup bow. Isolate set one
+        # for this measurement only. All real trials retain the secondary weapons.
+        isolated = ET.fromstring(empty)
+        for slot in ws.container(isolated.find("Items")).findall("Slot"):
+            if ws.canonical(slot.get("name", "")) in ws.SWAPS:
+                slot.set("itemId", "0")
+        probe = evidence.batch(
+            xml, [{"id": "isolated", "xml": ET.tostring(isolated, encoding="unicode")}]
+        )
+        measured = probe["batch"]["isolated"]["stats"]
+        if measured.get("P2FWeaponSet") == 1:
+            a = measured
     base = {k: a[k.title()] for k in ATTR}
     base.update(
         {
@@ -290,11 +271,13 @@ def evaluate(key, xml, folder, board, data, entries, profile, groups):
         "slots": {k: len(v) for k, v in groups.items()},
         "base": base,
         "original_gaps": gaps(metrics["base"]),
+        "weapon_set": original_set,
+        "empty_set": a.get("P2FWeaponSet"),
         "baseline": {k: metrics["base"].get(k) for k in ("dps_after", "ehp_after")},
         "cases": [],
     }
     # Compare five objectives on identical listings. Deduplicate actual PoB scenarios.
-    variants = {}
+    variants, plans = {}, {}
     for amount in (1, 5, 25):
         state["budget"] = units(amount * div)
         for goal in ("cost", "balanced", "offense", "defense", "value"):
@@ -317,6 +300,7 @@ def evaluate(key, xml, folder, board, data, entries, profile, groups):
             row.update(
                 ex=plan["total"] / 10, deferred=len(plan["deferred"]), variant=token
             )
+            plans[token] = plan
             if token not in variants:
                 try:
                     variants[token] = fitted(xml, state, plan)
@@ -326,12 +310,43 @@ def evaluate(key, xml, folder, board, data, entries, profile, groups):
         trial = evidence.batch(
             xml, [{"id": k, "xml": v} for k, v in variants.items()], timeout_sec=65
         )
+        retries = {}
+        for row in report["cases"]:
+            if not row["found"]:
+                continue
+            token = row["variant"]
+            measured = trial.get("batch", {}).get(token, {}).get("stats", {})
+            fix = panel.attributes.retry_state(state, plans[token], measured)
+            if not fix:
+                continue
+            row["initial_gaps"] = gaps({"stats": measured})
+            fix.update(goal=row["goal"], budget=units(row["budget"] * div))
+            alt = solve(fix)
+            if not alt or alt["deferred"]:
+                continue
+            ids = [k for k in alt["ids"] if k]
+            if len(set(ids)) != len(ids) or alt["total"] > fix["budget"]:
+                raise ValueError("Invalid retry")
+            new = "r" + fingerprint([alt["ids"], alt["runes"]])[:12]
+            if new not in retries:
+                try:
+                    retries[new] = fitted(xml, state, alt)
+                except ValueError as exc:
+                    row["retry_error"] = str(exc)
+                    continue
+            row.update(variant=new, ex=alt["total"] / 10, deferred=0)
+        if retries:
+            results = evidence.batch(
+                xml, [{"id": k, "xml": v} for k, v in retries.items()], timeout_sec=65
+            )
+            trial.setdefault("batch", {}).update(results.get("batch", {}))
         for row in report["cases"]:
             if not row["found"]:
                 continue
             after = trial.get("batch", {}).get(row["variant"], {})
             delta = evidence.gain(metrics["base"], after)
             row.update(
+                weapon_set=after.get("stats", {}).get("P2FWeaponSet"),
                 skill=after.get("main_skill"),
                 dps=after.get("dps_after"),
                 ehp=after.get("ehp_after"),
@@ -343,6 +358,7 @@ def evaluate(key, xml, folder, board, data, entries, profile, groups):
                     delta
                     and report["main"]
                     and row["skill"] == report["main"]
+                    and row["weapon_set"] == original_set
                     and not after.get("unverified_skill")
                     and not row["deferred"]
                     and all(n == 0 for n in gaps(after).values())
@@ -356,14 +372,16 @@ def evaluate(key, xml, folder, board, data, entries, profile, groups):
                     notice="",
                     bundles=[dict(b, required=False) for b in state["bundles"]],
                 )
-                keep = dict(
-                    ids=[""] * len(groups), total=0, pob={"after": metrics["base"]}
-                )
-                buy = dict(
-                    ids=["swap"] * len(groups),
-                    total=units(row["ex"]),
-                    pob={"after": after},
-                )
+                keep = {
+                    "ids": [""] * len(groups),
+                    "total": 0,
+                    "pob": {"after": metrics["base"]},
+                }
+                buy = {
+                    "ids": ["swap"] * len(groups),
+                    "total": units(row["ex"]),
+                    "pob": {"after": after},
+                }
                 row["optional_keep"] = (
                     panel.prefer_worn(optional, buy, [buy, keep]) is keep
                 )
