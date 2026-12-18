@@ -342,6 +342,28 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(s["proposal"]["ids"], ["bare", "spirit"])
         self.assertLessEqual(self.fetch.call_count, 10)
 
+    def test_optional_unique_competes_with_worn_rare_but_explicit_lock_wins(self):
+        self.char["slots"]["右戒"] = {"name": "原戒", "rarity": "rare", "mods": ["+124 生命上限",
+                                            "物理攻击伤害的 7.31% 转化为生命偷取", "+24 智慧"]}
+        ring = bundle("右戒", gear("reference", 50))
+        ring["entry"].update(rarity="unique")
+        def search(query, entry, *args, **kwargs):
+            self.assertEqual(entry["rarity"], "rare")
+            self.assertNotIn("name", query["query"])
+            return dict(total=1, listings=[gear("upgrade", 15, quality=99, rarity="rare")])
+        self.fetch.side_effect = search
+        s = self.start(ring)
+        self.assertEqual(s["current"]["ids"], ["upgrade"])
+        self.assertTrue(s["bundles"][0]["options"]["upgrade"]["is_transitional"])
+        self.assertTrue(s["bundles"][0]["options"]["upgrade"]["continuity_probe"])
+        self.fetch.reset_mock()
+        s["bundles"][0]["required"] = True
+        panel.continuity_search(s)
+        self.fetch.assert_not_called()
+        s["bundles"][0].update(required=False, lock="upgrade")
+        panel.continuity_search(s)
+        self.fetch.assert_not_called()
+
     def test_regular_market_control_preserves_locks_and_budget(self):
         s = self.start(bundle("腰带", gear("paid", 20)),
                        bundle("手套", gear("targeted", 60, quality=90, replacement_probe=True),
@@ -389,6 +411,8 @@ class PanelTests(unittest.TestCase):
         after = dict(stats=dict(ManaCost=0, LifeCost=20, SpiritUnreserved=-10))
         self.assertEqual(panel.evidence.tradeoffs(before, after), ["单次生命消耗 0 → 20", "剩余精魂 -10"])
         self.assertFalse(panel.evidence.tradeoffs(before, {}))
+        self.assertEqual(panel.evidence.tradeoffs({"stats": {"ChaosResist": 57}},
+                                                {"stats": {"ChaosResist": 45}}), ["混沌抗性 57% → 45%"])
         base = dict(main_skill="Ice Shot", dps_after=100, ehp_after=100)
         repair = dict(base, dps_after=74, ehp_after=116)
         self.assertFalse(panel.evidence.tradeoffs(base, repair))

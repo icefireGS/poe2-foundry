@@ -53,6 +53,39 @@ def category(e):
     return panel.sl._resolve_slot_info(slot)[0]
 
 
+def market_page(folder, board, live, xml, request, local, e, level):
+    """Cache the sanitized listings for an exact, reproducible query."""
+    slot, cat = e["slot"], category(e)
+    rates = board["rates"]
+    file = folder / (fingerprint([xml, board, request, local.get("stat_weights")]) + ".json")
+    if not file.exists():
+        if not live:
+            raise ValueError("Incomplete capture " + slot)
+        config = panel.sl._load_vault_config()["poe_cn"]
+        if config["league"] != board["league"]:
+            raise ValueError("league changed")
+        time.sleep(1.5)
+        page = pe._fetch_market_page(
+            request,
+            e,
+            config["base_url"].rstrip("/"),
+            board["league"],
+            config["cookie"],
+            rates["divine"],
+            rates,
+            local,
+            {},
+            level,
+        )
+        if page["total"] is None or "预估" in page["price_source"]:
+            raise RuntimeError("Trade2 unavailable " + slot + " " + cat)
+        for item in page["listings"]:
+            for key in ("account", "trade_url", "exact_trade_url", "listing_url"):
+                item.pop(key, None)
+        file.write_text(json.dumps(page["listings"], ensure_ascii=False), "utf8")
+    return json.loads(file.read_bytes())
+
+
 def capture(
     xml,
     folder,
@@ -159,39 +192,7 @@ def capture(
                 requests.append(focused)
         pool = {}
         for request in requests:
-            file = folder / (
-                fingerprint([xml, board, request, local.get("stat_weights")]) + ".json"
-            )
-            if not file.exists():
-                if not live:
-                    raise ValueError("Incomplete capture " + slot)
-                time.sleep(1.5)
-                page = pe._fetch_market_page(
-                    request,
-                    e,
-                    config["base_url"].rstrip("/"),
-                    board["league"],
-                    config["cookie"],
-                    rates["divine"],
-                    rates,
-                    local,
-                    {},
-                    level,
-                )
-                if page["total"] is None or "预估" in page["price_source"]:
-                    raise RuntimeError("Trade2 unavailable " + slot + " " + cat)
-                for item in page["listings"]:
-                    for key in (
-                        "account",
-                        "trade_url",
-                        "exact_trade_url",
-                        "listing_url",
-                    ):
-                        item.pop(key, None)
-                file.write_text(
-                    json.dumps(page["listings"], ensure_ascii=False), "utf8"
-                )
-            for item in json.loads(file.read_bytes()):
+            for item in market_page(folder, board, live, xml, request, local, e, level):
                 if request is focused and item["listing_id"] not in pool:
                     item["replacement_probe"] = True
                 pool[item["listing_id"]] = item

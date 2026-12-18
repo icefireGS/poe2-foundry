@@ -261,6 +261,10 @@ def rate(s):
         regular, focused = probe_order(offers)
         if regular and focused:
             priority[:0] = [regular[0][0], focused[0][0]]
+        continuity = [k for k, o in offers if o.get("continuity_probe")]
+        if continuity:
+            priority[:0] = continuity[:2]
+            priority.extend(continuity[2:6])
         groups.append((i, list(dict.fromkeys(priority))))
     if not groups or not seed or not s.get("xml"):
         return

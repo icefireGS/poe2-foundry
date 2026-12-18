@@ -1,6 +1,23 @@
 # 不同玩家的同流派构筑与采购对照
 
-**结论**　5 组中有 3 组能提高低配角色的 PoB 输出，只有泰坦在提升后同时满足所测的穿戴、三抗和精魂条件。扩充分档挂单后，45 组采购配置都没有在入围组合中找到通过严格验收的付费升级。保留现穿有时合理，另一些案例存在明显的组合筛选问题。
+**最新结论**　五组跨玩家样本中，泰坦 Rampage 找到了通过严格验收的付费升级。1、5、25 D 分别按均衡、输出、防御求解，九次选中同一条 26.5 E 的右戒挂单。其余四组未找到严格升级。下文按轮次记录，首轮只查双方都穿稀有装备的部位。
+
+## 联合复核结果
+
+此前低配泰坦右戒为稀有装备，高配参考使用暗金，两个角色的右戒未进入同类稀有装备对照。新一轮用低配现穿实算命中与点伤收益，在合法的戒指词缀池里查生命、智慧、物理攻击生命偷取与命中值。保留其他装备、珠宝和武器组。另对有移速和护甲作用于元素伤害的鞋子补查相同功能。国服新增 8 次查价，新增 51 条去重挂单，连同前两轮共 954 条。补查价格上限为 5 D，使用同一批候选复跑三个预算档。
+
+| 泰坦 Rampage 对照 | DPS | EHP | 命中率 |
+| --- | ---: | ---: | ---: |
+| 原始角色 | 29,931 | 10,799 | 93% |
+| 仅换右戒 | 32,511 | 10,838 | 100% |
+| 仅调整辅助和天赋 | 36,457 | 10,799 | 93% |
+| 调整辅助、天赋并换右戒 | 39,598 | 10,838 | 100% |
+
+只换戒指时 DPS 增加 8.62%，EHP 增加 0.36%。先调辅助和天赋再换戒指时，戒指额外增加 8.61% DPS。四组均通过所测属性、三抗、精魂条件，混沌抗性保持 0%，有效移速倍率 1.35，单次生命消耗 206，魔力消耗 0。新右戒保留生命偷取，但损失了原戒的魔力再生、混沌增伤和部分物品稀有度，持续战斗和掉落收益未纳入验收。26.5 E 仅为戒指采样报价，辅助宝石获取与改点费用未计入。
+
+盾墙存在一个反例。13.2 E 右戒让 DPS 增加 1.60%、EHP 增加 0.37%，但实算混沌抗性从 57% 降到 45%。本轮增加有效混沌抗性保护，九次均保留现穿。对照记录见本地输出中的 `cases`、`gear_only` 和 `continuity`。
+
+本轮按低配角色的技能确定搜索收益，再对选定的辅助与天赋方案求解装备，最后把入选装备装回原角色单独复核。测试没有覆盖全部武器、暗金、珠宝与天赋组合的联合穷举，也未走浏览器交互或实际购买。结果代表样本中可行的组合，不能证明全市集最优或挂单仍在售。
 
 ## 数据与配对
 
@@ -71,6 +88,8 @@ python procurement_pair_benchmark.py output/pair_run p23.xml p2.xml --live --ban
 python procurement_pair_benchmark.py output/pair_run p23.xml p2.xml --bands
 python procurement_pair_benchmark.py output/pair_run p23.xml p2.xml --bands --replacement --live
 python procurement_pair_benchmark.py output/pair_run p23.xml p2.xml --bands --replacement
+python procurement_pair_benchmark.py output/pair_run p96.xml p10.xml --bands --replacement --joint --live
+python procurement_pair_benchmark.py output/pair_run p96.xml p10.xml --bands --replacement --joint
 python -m unittest tests.test_procurement_pairs
 ```
 

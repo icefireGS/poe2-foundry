@@ -34,6 +34,8 @@ def metrics(row):
         "set": st.get("P2FWeaponSet"),
         "dps": row.get("dps_after"),
         "ehp": row.get("ehp_after"),
+        "chaos": st.get("ChaosResist"),
+        "hit": st.get("HitChance"),
         "movement": st.get("EffectiveMovementSpeedMod"),
         "mana": st.get("ManaCost"),
         "life_cost": st.get("LifeCost"),
@@ -257,7 +259,7 @@ def production_choice(record, can_keep, div):
     )["candidate"]
 
 
-def procurement(xml, base, board, entries, groups, profile, level, report):
+def procurement(xml, base, board, entries, groups, profile, level, report, original=None):
     before = stats(base)
     s = {
         "bundles": [],
@@ -324,9 +326,10 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
             sum(lo < o["price_ex"] <= hi for _, o in offers)
             for lo, hi in ((0, div), (div, 5 * div), (5 * div, 25 * div))
         ]
-        regular, focused = full.pe.planner.probe_order(offers)
+        continuity = [(k, o) for k, o in offers if o.get("continuity_probe")]
+        regular, focused = full.pe.planner.probe_order((k, o) for k, o in offers if not o.get("continuity_probe"))
         report.setdefault("focused", {})[slot] = len(focused)
-        for key, o in regular[:6] + focused[:2]:
+        for key, o in regular[:6] + focused[:2] + continuity[:6]:
             token = "p" + str(len(probes))
             probes[token] = fitted(
                 xml, dict(s, bundles=[bundle]), {"ids": [key], "runes": []}
@@ -407,11 +410,12 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
             cases.append((amount, goal, plans))
     rows = batch(xml, trials)
     report["cases"] = []
+    standalone = {}
     for amount, goal, plans in cases:
         record = {
             "budget": amount,
             "goal": goal,
-            "baseline": {k: base["stats"].get(k) for k in ("EffectiveMovementSpeedMod", "ManaCost", "LifeCost")},
+            "baseline": {k: base["stats"].get(k) for k in ("EffectiveMovementSpeedMod", "ManaCost", "LifeCost", "ChaosResist")},
             "solved": len(plans),
             "valid": 0,
             "spent": 0,
@@ -469,27 +473,69 @@ def procurement(xml, base, board, entries, groups, profile, level, report):
                 slots = [
                     b["slot"] for b, k in zip(s["bundles"], p["ids"], strict=True) if k
                 ]
+                if original:
+                    standalone[p["token"]] = (fitted(original[0], s, p), p["total"])
                 record.update(
-                    status="upgrade",
+                    status="upgrade", token=p["token"],
                     gain=gain,
                     spent=p["total"] / 10,
                     slots=slots,
                     after=metrics(row),
                 )
-        record["ranked"] = production_choice(
-            record, eligible(base), board["rates"]["divine"]
-        )
+        record["ranked"] = production_choice(record, eligible(base), board["rates"]["divine"])
         report["cases"].append(record)
+    if standalone:
+        source, reference = original
+        alone = batch(source, {key: v[0] for key, v in standalone.items()})
+        report["gear_only"] = {
+            key: {
+                "after": metrics(row),
+                "gain": ev.gain(reference, row),
+                "eligible": eligible(row),
+                "risks": ev.tradeoffs(reference, row),
+                "cost": standalone[key][1] / 10,
+            }
+            for key, row in alone.items()
+        }
+
+
+def joint_market(xml, folder, board, live, level):
+    """Discover upgrades for worn rares even where the reference uses a unique."""
+    _, rares, profile = full.targets(xml)
+    marginal = full.pe.priorities.measure(xml)
+    if not marginal:
+        raise RuntimeError("PoB marginal measurements missing")
+    full.pe.priorities.calibrate(profile, marginal)
+    full.pe.affix_pools.assign(profile, full.pe.affix_pools.collect(rares))
+    groups, entries = {}, []
+    for e in rares:
+        slot = e["slot"]
+        local = full.pe.affix_pools.for_item(profile, e, slot)
+        own = full.panel.sl._parse_mods_res_and_attrs(e["mods"])
+        stats_pool = local.get("item_stats", {})
+        routes = full.pe.planner.continuity_routes(e, stats_pool, dict(e, own=own), local)
+        if not routes:
+            continue
+        raw, _, _ = full.panel.sl._build_trade2_query(
+            dict(e, mods=[], base_type=""), "starter", None, {}, {}, max_req_level=level
+        )
+        pool = {}
+        for route in routes:
+            request = full.pe.planner.query(raw, route, stats_pool, board["rates"]["divine"] * 5)
+            for item in full.market_page(folder, board, live, xml, request, local, e, level):
+                pool[item["listing_id"]] = item
+        groups[slot] = list(pool.values())
+        entries.append(e)
+        print("joint", slot, len(pool), flush=True)
+    return entries, groups, profile
 
 
 @pc.warm_search
-def evaluate(low, high, folder, live, bands=False, replacement=False):
+def evaluate(low, high, folder, live, bands=False, replacement=False, joint=False):
     xml, target, a, report = load_pair(low, high)
     _, worn, _ = full.targets(xml)
     scope = {
-        e["slot"]
-        for e in worn
-        if e["slot"] in full.panel.SLOTS and e["slot"] not in ("主手武器", "副手")
+        e["slot"] for e in worn if e["slot"] in full.panel.SLOTS and e["slot"] not in ("主手武器", "副手")
     }
     boardfile = folder / "board.json"
     if live and not boardfile.exists():
@@ -515,9 +561,27 @@ def evaluate(low, high, folder, live, bands=False, replacement=False):
         scope=scope,
         buyer_level=level,
         bands=bands,
-        replacement=({e["slot"]: dict(e, own=full.panel.sl._parse_mods_res_and_attrs(e["mods"]))
-                      for e in worn}, stats(a)) if replacement else None,
+        replacement=(
+            {e["slot"]: dict(e, own=full.panel.sl._parse_mods_res_and_attrs(e["mods"])) for e in worn},
+            stats(a),
+        )
+        if replacement
+        else None,
     )
+    if joint:
+        extra_entries, extra_groups, _ = joint_market(xml, folder, board, live, level)
+        report["continuity"] = {}
+        for e in extra_entries:
+            slot = e["slot"]
+            if slot not in groups:
+                entries.append(e)
+            pool = groups.setdefault(slot, [])
+            old = {o["listing_id"] for o in pool}
+            added = [
+                dict(o, continuity_probe=True) for o in extra_groups[slot] if o["listing_id"] not in old
+            ]
+            pool.extend(added)
+            report["continuity"][slot] = len(added)
     if not entries:
         raise ValueError("No overlapping rare slots")
     control = {}
@@ -525,7 +589,7 @@ def evaluate(low, high, folder, live, bands=False, replacement=False):
     report["relaxed"] = control
     improved, base = optimize(xml, target, a, report)
     report["bd_eligible"] = eligible(base)
-    procurement(improved, base, board, entries, groups, profile, level, report)
+    procurement(improved, base, board, entries, groups, profile, level, report, (xml, a) if joint else None)
     return report
 
 
@@ -540,14 +604,20 @@ def main():
         help="Add high-roll or defence queries in three divine price bands",
     )
     parser.add_argument("--replacement", action="store_true")
+    parser.add_argument("--joint", action="store_true")
     args = parser.parse_args()
     if len(args.pairs) % 2:
         parser.error("expected alternating low and high XML files")
     args.market.mkdir(parents=True, exist_ok=True)
     for low, high in zip(args.pairs[::2], args.pairs[1::2], strict=True):
-        result = evaluate(low, high, args.market, args.live, args.bands, args.replacement)
+        result = evaluate(low, high, args.market, args.live, args.bands, args.replacement, args.joint)
         output = args.market / (
-            low.stem + "-" + high.stem + (".replacement" if args.replacement else "") + (".bands" if args.bands else ".verified")
+            low.stem
+            + "-"
+            + high.stem
+            + (".joint" if args.joint else "")
+            + (".replacement" if args.replacement else "")
+            + (".bands" if args.bands else ".verified")
         )
         output.write_text(json.dumps(result, ensure_ascii=False, indent=2), "utf8")
         print(

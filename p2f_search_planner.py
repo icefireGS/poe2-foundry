@@ -417,6 +417,130 @@ def probe_order(offers):
     return ranked(regular), ranked(focused)
 
 
+def continuity_routes(entry, stats, worn, profile):
+    """Preserve hard-to-replace mechanics while looking for an extra productive roll."""
+    slot = entry["slot"]
+    if (
+        not worn
+        or not stats
+        or slot not in ("鞋子", "左戒", "右戒")
+        or str(entry.get("rarity", "rare")).lower() != "rare"
+        or entry.get("swap_role")
+    ):
+        return []
+    mods = [
+        re.sub(r"^(?:\[[^\]]+\]\s*)+", "", str(m)).strip()
+        for m in worn.get("mods", [])
+        if not str(m).startswith(("[符文]", "Rune:"))
+    ]
+
+    def amount(pattern):
+        return max(
+            (
+                int(next(x for x in m.groups() if x))
+                for line in mods
+                if (m := re.fullmatch(pattern, line, re.IGNORECASE))
+            ),
+            default=0,
+        )
+
+    caps = rules.limits(entry)
+    pool = {r["key"]: sid for sid, r in stats.items() if r.get("key") and sid.startswith("explicit.")}
+    results = []
+
+    def add(pairs, sort=""):
+        values = {}
+        for key, value in pairs:
+            sid = pool.get(key)
+            if not sid or not rules.fits([*values, sid], stats, caps):
+                return
+            values[sid] = value
+        results.append(
+            {
+                "name": "保留功能再提升",
+                "ids": tuple(values),
+                "minimums": values,
+                "score": 3,
+                "caps": caps,
+                "sort": sort,
+                "loose": False,
+            }
+        )
+
+    if slot == "鞋子":
+        speed = amount(r"(?:移动速度提高\s*(\d+)%|(\d+)% increased Movement Speed)")
+        armour = amount(
+            r"\+?(\d+)%\s*(?:的护甲同样作用于元素伤害|of Armour also applies to Elemental Damage)"
+        )
+        if speed and armour and profile.get("stat_weights", {}).get("armour_to_ele", 0) > 0:
+            pair = [("boots_ms", speed), ("armour_to_ele", armour)]
+            add(pair, "ar")
+            add(pair + [("life", 90)])
+        return results
+
+    life = amount(r"\+(\d+)\s*(?:to maximum Life|生命上限)")
+    anchors = [("life", life)] if life else []
+    for cn, en in (("生命", "Life"), ("魔力", "Mana")):
+        if not any(
+            re.fullmatch(
+                rf"(?:Leech [\d.]+% of Physical Attack Damage as {en}|物理攻击伤害的\s*[\d.]+%\s*转化为{cn}偷取)",
+                m,
+                re.IGNORECASE,
+            )
+            for m in mods
+        ):
+            continue
+        sid = next(
+            (
+                i
+                for i, r in stats.items()
+                if i.startswith("explicit.")
+                and r["text"].startswith("物理攻击伤害的")
+                and r["text"].endswith(cn + "偷取")
+            ),
+            None,
+        )
+        if not sid:
+            return []
+        pool[en] = sid
+        anchors.append((en, 1))
+    if len(anchors) <= int(bool(life)):
+        return []
+    attrs = [
+        (key + "_stack", int(worn["own"][key]))
+        for key in ("str", "dex", "int")
+        if (worn.get("own") or {}).get(key, 0) > 0 and key + "_stack" in pool
+    ]
+    gains = (profile.get("marginal") or {}).get("gains", {})
+
+    def value(key):
+        row = stats[pool[key]]
+        if key in gains:
+            return gains[key]["dps"] * min(3, row.get("roll", 0) / (100 if key == "accuracy" else 12.5))
+        return row.get("weight", 0)
+
+    keys = sorted(
+        (k for k in pool if (k.startswith("flat_") or k == "accuracy") and value(k) > 0),
+        key=value,
+        reverse=True,
+    )
+    chaos = int((worn.get("own") or {}).get("chaos", 0))
+    if chaos > 0 and "chaos_res" in pool and keys:
+        key = keys[0]
+        add(
+            anchors
+            + attrs
+            + [("chaos_res", min(chaos, 25)), (key, max(1, int(stats[pool[key]]["roll"] * 0.6)))]
+        )
+    for key in keys[:2]:
+        roll = stats[pool[key]].get("roll") or 1
+        extra = [(key, max(1, int(roll * 0.6)))]
+        add(anchors + attrs + extra)
+    if attrs:
+        add(anchors + attrs)
+    return results
+
+
 def replacement_route(entry, stats, worn, totals, floors, goal):
     """One soft search per rare slot. Other searches can still compensate across slots."""
     slot = entry["slot"]

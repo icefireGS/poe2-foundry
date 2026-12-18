@@ -32,6 +32,49 @@ class PlannerTests(unittest.TestCase):
         self.fetch = Mock(side_effect=pages)
         return planner.explore(BASE, PLAN, self.fetch, 20, "balanced", {"excluded"}, 40)
 
+    def test_current_character_accuracy_and_leech_are_searched_together(self):
+        e = {"slot": "右戒", "rarity": "rare"}
+        profile = {
+            "stat_weights": {"flat_fire": 2.0, "accuracy": 0},
+            "marginal": {"gains": {"accuracy": {"dps": 3.6}, "flat_fire": {"dps": 1}}},
+        }
+        planner.pools.assign(profile, planner.pools.collect([e]))
+        stats = planner.pools.for_item(profile, e)["item_stats"]
+        for leech in (
+            "Leech 7.31% of Physical Attack Damage as Life",
+            "物理攻击伤害的 7.31% 转化为生命偷取",
+        ):
+            worn = {"mods": ["+124 生命上限", leech], "own": {"int": 24}}
+            routes = planner.continuity_routes(e, stats, worn, profile)
+            self.assertEqual(len(routes), 3)
+            first = routes[0]
+            self.assertTrue(planner.rules.fits(first["ids"], stats, first["caps"]))
+            mins = {stats[k]["key"]: v for k, v in first["minimums"].items()}
+            self.assertEqual(mins["life"], 124)
+            self.assertEqual(mins["int_stack"], 24)
+            self.assertGreater(mins["accuracy"], 0)
+            self.assertTrue(any(stats[k]["text"].endswith("生命偷取") for k in first["ids"]))
+            self.assertFalse(any(stats[k]["text"].endswith("魔力偷取") for k in first["ids"]))
+        self.assertFalse(
+            planner.continuity_routes(e, stats, {"mods": ["每击中一名敌人获得 6 点生命"]}, profile)
+        )
+
+    def test_boot_armour_and_speed_require_same_item(self):
+        e = {"slot": "鞋子"}
+        profile = {"stat_weights": {"armour_to_ele": 1}}
+        planner.pools.assign(profile, planner.pools.collect([e]))
+        stats = planner.pools.for_item(profile, e)["item_stats"]
+        worn = {
+            "mods": [
+                "[渎灵]30% increased Movement Speed",
+                "+42% of Armour also applies to Elemental Damage",
+            ]
+        }
+        routes = planner.continuity_routes(e, stats, worn, profile)
+        self.assertEqual(routes[0]["sort"], "ar")
+        self.assertEqual(set(routes[0]["minimums"].values()), {30, 42})
+        self.assertFalse(planner.continuity_routes(dict(e, rarity="unique"), stats, worn, profile))
+
     def test_replacement_search_uses_real_deficit_and_preserves_speed(self):
         stats = {
             "speed": dict(stat("boots_ms", 1, "speed"), roll=35),

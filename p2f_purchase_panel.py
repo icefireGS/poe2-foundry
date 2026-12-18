@@ -564,7 +564,7 @@ def simulate(s, plan, alternatives=()):
                 "metrics": {
                     k: result["batch"][key].get("stats", {}).get(k)
                     for k in ("Spirit", "SpiritUnreserved", "Life", "Armour", "EnergyShield",
-                               "EffectiveMovementSpeedMod", "LifeCost", "ManaCost")
+                               "EffectiveMovementSpeedMod", "LifeCost", "ManaCost", "ChaosResist", "HitChance")
                 },
                 "resTotal": resistance.totals(result["batch"][key].get("stats", {})),
                 "res": [
@@ -871,6 +871,62 @@ def rate_random_uniques(s):
                      defense_score=max(0, keep.get("defense_score", 0) + 4*e))
 
 
+def continuity_search(s, failed=None):
+    """Search worn rare mechanics independently of a reference unique or a different base."""
+    slots = []
+    remaining = None if s["budget"] is None else (s["budget"] - spent(s)) / 10
+    if remaining is not None and remaining <= 0:
+        return
+    for i, b in enumerate(s["bundles"]):
+        slot = b["slot"]
+        if (
+            b["lock"] is not None
+            or slot not in ("鞋子", "左戒", "右戒")
+            or (failed is not None and failed != i)
+            or b["entry"].get("swap_role")
+            or (
+                str(b["entry"].get("rarity", "")).lower() == "unique"
+                and (b["required"] or not b.get("core"))
+            )
+        ):
+            continue
+        worn = b["options"][""]
+        if str(worn.get("rarity", "")).lower() not in ("rare", "稀有"):
+            continue
+        entry = dict(slot=slot, name=slot, base_type="", rarity="rare", mods=[])
+        profile = dict(s["profile"])
+        pe.affix_pools.assign(profile, pe.affix_pools.collect([entry]))
+        local = pe.affix_pools.for_item(profile, entry, slot)
+        stats = local.get("item_stats") or {}
+        if pe.planner.continuity_routes(entry, stats, worn, local):
+            slots.append((i, entry, stats, worn, local))
+    if not slots:
+        return
+    # A reference character may already be accuracy capped. Measure the buyer's actual kit.
+    measured = {}
+    if s.get("xml") and (s.get("tree_context") or {}).get("seed"):
+        import p2f_tree_optimizer as tree
+
+        try:
+            baseline = dict(ids=[b["lock"] or "" for b in s["bundles"]], runes=[])
+            measured = pe.priorities.measure(tree.locked_xml(dict(s, current=baseline)))
+        except (ValueError, KeyError, ET.ParseError, OSError):
+            pass
+    for i, entry, stats, worn, local in slots:
+        b = s["bundles"][i]
+        if measured:
+            local["marginal"] = measured
+        routes = pe.planner.continuity_routes(entry, stats, worn, local)
+        raw, _, _ = sl._build_trade2_query(entry, "starter", None, {}, {}, max_req_level=s["level"])
+        for route in routes[: depth.budget(s.get("profile")).per_slot]:
+            query = pe.planner.query(raw, route, stats, remaining)
+            previous = set(b["options"])
+            if refill(s, [i], query, transition=entry if b.get("core") else None) is False:
+                return
+            for key in b["options"].keys() - previous:
+                b["options"][key]["continuity_probe"] = True
+
+
 def transition_search(s, attempted, force=False):
     """Compare affordable live alternatives before touching locks or proposing extra spend."""
     cap = None if s["budget"] is None else s["budget"] - spent(s)
@@ -1020,6 +1076,8 @@ def replan(s, failed=None, retry=False, refresh=False):
         if retry or s.get("searchedFloors") != s["floors"] or (failed is not None and not solve(s)):
             expand_market(s)
             s["searchedFloors"] = dict(s["floors"])
+    if refresh or failed is not None or not s.get("current"):
+        continuity_search(s, failed)
     attempted = set()
     transition_search(s, attempted)
     rate_random_uniques(s)
@@ -1097,13 +1155,13 @@ def prefer_worn(s, candidate, plans):
 def regular_control(s, plans):
     """Keep a normal-market comparison when new targeted hits displace the whole shortlist."""
     if not plans or not any(
-        key and b["lock"] is None and b["options"][key].get("replacement_probe")
+        key and b["lock"] is None and (b["options"][key].get("replacement_probe") or b["options"][key].get("continuity_probe"))
         for b, key in zip(s["bundles"], plans[0]["ids"])
     ):
         return
     excluded = set(s["excluded"])
     excluded.update(k for b in s["bundles"] for k, o in b["options"].items()
-                    if k and k not in s["paid"] and o.get("replacement_probe"))
+                    if k and k not in s["paid"] and (o.get("replacement_probe") or o.get("continuity_probe")))
     alt = solve(dict(s, excluded=excluded))
     if (alt and not alt["deferred"] and not alt["removed_rune_lines"] and not alt["res_gaps"]
             and all(p["ids"] != alt["ids"] for p in plans)):

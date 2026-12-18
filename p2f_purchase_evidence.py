@@ -121,6 +121,9 @@ def tradeoffs(before, after, *, confirm=False):
         x, y = a.get(key), b.get(key)
         if x is not None and y is not None and sign * (y - x) > 1e-6:
             issues.append(f"{name} {x:g} → {y:g}")
+    old_chaos, new_chaos = a.get("ChaosResist"), b.get("ChaosResist")
+    if old_chaos is not None and new_chaos is not None and new_chaos < old_chaos:
+        issues.append(f"混沌抗性 {old_chaos:g}% → {new_chaos:g}%")
     if b.get("SpiritUnreserved") is not None and b["SpiritUnreserved"] < 0:
         issues.append(f"剩余精魂 {b['SpiritUnreserved']:g}")
     delta = gain(before, after)
