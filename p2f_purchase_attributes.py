@@ -56,7 +56,8 @@ def prepare(s):
     if not moves:
         return
     s["attr_pool"] = dict(nodes=available, moves=moves,
-                          skills={k: skills["Req"+k.title()] for k in ATTR})
+                          skills={k: skills["Req"+k.title()] for k in ATTR},
+                          spirit=stats.get("SpiritUnreserved"))
     s["flex"] = 0
     s["base"].update({k: stats[k.title()] for k in ATTR})
 

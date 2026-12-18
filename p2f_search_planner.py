@@ -504,8 +504,7 @@ def continuity_routes(entry, stats, worn, profile):
             return []
         pool[en] = sid
         anchors.append((en, 1))
-    if len(anchors) <= int(bool(life)):
-        return []
+    has_leech = len(anchors) > int(bool(life))
     attrs = [
         (key + "_stack", int(worn["own"][key]))
         for key in ("str", "dex", "int")
@@ -524,7 +523,40 @@ def continuity_routes(entry, stats, worn, profile):
         key=value,
         reverse=True,
     )
-    chaos = int((worn.get("own") or {}).get("chaos", 0))
+    own = worn.get("own") or {}
+    if not has_leech:
+        # The reference may use a unique ring. Retain a rare buyer's strongest
+        # resistance and search a second damage roll as a cheaper alternative.
+        if not any(re.search(r"Adds .*damage to attacks|攻击附加", m, re.IGNORECASE) for m in mods):
+            return []
+        damage = [k for k in keys if k.startswith("flat_") and stats[pool[k]].get("roll")]
+        if not damage:
+            return []
+        pairs = [(k, max(1, int(stats[pool[k]]["roll"] * 0.7))) for k in damage[:2]]
+        for k, label in (("fire", "火焰"), ("cold", "冰霜"), ("light", "闪电"), ("chaos", "混沌")):
+            sid = next(
+                (
+                    i
+                    for i, r in stats.items()
+                    if i.startswith("explicit.") and r["text"].startswith(label + "抗性") and r.get("roll")
+                ),
+                None,
+            )
+            if sid and own.get(k, 0) > 0:
+                pool[k] = sid
+        defence = [
+            (k, min(int(own[k]), int(stats[pool[k]]["roll"])))
+            for k in ("fire", "cold", "light", "chaos")
+            if k in pool and own.get(k, 0) > 0
+        ]
+        defence.sort(key=lambda x: -x[1])
+        if defence:
+            add(anchors + pairs + defence[:1])
+            add(anchors + pairs[:1] + defence[:2])
+        if len(pairs) == 2:
+            add(anchors + pairs)
+        return results
+    chaos = int(own.get("chaos", 0))
     if chaos > 0 and "chaos_res" in pool and keys:
         key = keys[0]
         add(
@@ -532,6 +564,10 @@ def continuity_routes(entry, stats, worn, profile):
             + attrs
             + [("chaos_res", min(chaos, 25)), (key, max(1, int(stats[pool[key]]["roll"] * 0.6)))]
         )
+        # A little less flat life can be recovered by a second slot. Keep the
+        # functional suffix and chaos floor in the fallback query.
+        add([p for p in anchors if p[0] != "life"] + [("chaos_res", min(chaos,25)),
+             (key,max(1,int(stats[pool[key]]["roll"]*.65)))])
     for key in keys[:2]:
         roll = stats[pool[key]].get("roll") or 1
         extra = [(key, max(1, int(roll * 0.6)))]
@@ -649,6 +685,8 @@ def prepare(entries, profile, xml, cap, state=None):
         if b.get("lock"):
             for k, v in b["options"][b["lock"]].get("delta", {}).items():
                 totals[k] = totals.get(k, 0) + v
+    import p2f_joint_search as joint
+    available = joint.resources(ctx, worn, totals, cap)
     for e in entries:
         slot = e["slot"]
         local = pools.for_item(profile, e, slot)
@@ -657,7 +695,19 @@ def prepare(entries, profile, xml, cap, state=None):
             e, local.get("item_stats"), worn.get(slot), totals, ctx.get("floors", {}), profile.get("goal")
         )
         if extra:
+            if available[2] and not joint.free_holes(slot, worn.get(slot) or {}):
+                reduced = replacement_route(e, local.get("item_stats"), worn.get(slot), available[0],
+                                             ctx.get("floors", {}), profile.get("goal"))
+                if reduced and reduced["minimums"] != extra["minimums"]:
+                    rows.insert(0, dict(reduced, name="需求·符文分摊"))
             rows.insert(0, extra)
+        attr = joint.free_route(e, local.get("item_stats") or {}, worn.get(slot), available)
+        if attr:
+            rows.insert(0,attr)
+        reserve = available[2] + ctx.get("oil_reserve_ex", 0)
+        if rows and cap and 0 < reserve < cap:
+            # Preserve a full-budget query alongside a cheaper basket.
+            rows.append(dict(rows[0], name="需求·预留加工预算", reserve=reserve))
         if rows:
             plans[slot] = (rows, local["item_stats"])
     warning = ""
@@ -702,6 +752,8 @@ def prepare(entries, profile, xml, cap, state=None):
 
 
 def query(base, route, stats, cap, factor=0.55):
+    if cap and route.get("reserve", 0) < cap:
+        cap -= route.get("reserve", 0)
     p = copy.deepcopy(base)
     q = p["query"]
     fs = []
@@ -727,6 +779,10 @@ def query(base, route, stats, cap, factor=0.55):
         trade = q.setdefault("filters", {}).setdefault("trade_filters", {}).setdefault("filters", {})
         if "price" not in trade:
             trade["price"] = {"max": round(cap, 2)}
+        elif route.get("reserve") and trade["price"].get("option") in (None,"exalted"):
+            price=trade["price"]
+            if (price.get("min") or 0) <= cap:
+                price["max"]=min(price.get("max") or cap, round(cap,2))
     return p
 
 

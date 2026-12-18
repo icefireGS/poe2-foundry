@@ -177,9 +177,12 @@ def pob_choice(plans, goal, budget=None):
             value = 1 + net(100*(d-1), 100*(e-1), p["total"], {"goal": goal, "budget": budget}) / 100
         else:
             value = {"offense": d, "defense": e, "balanced": d * e}[goal]
+        # When both axes can improve after cost, keep a balanced search from
+        # preferring a larger one-sided trade-off. A zero-gain keep is not a win.
+        strict = goal == "balanced" and min(d,e) >= 1 and value > 1
         # A requested item counts as a small preference, never bypassing the protection checks.
         value *= 1 + 0.02 * p.get("preference_hits", 0)
-        ranked.append((not tradeoffs(before, after), value, p.get("utility_score", 0), -p["total"], p))
+        ranked.append((not tradeoffs(before, after), strict, value, p.get("utility_score", 0), -p["total"], p))
     return max(ranked, key=lambda v: v[:-1])[-1] if ranked else plans[0]
 
 

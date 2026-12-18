@@ -16,6 +16,7 @@ from pathlib import Path
 import p2f_procurement_expert as pe
 import p2f_purchase_goals as goals
 import p2f_purchase_depth as depth
+import p2f_joint_search as joint
 import p2f_purchase_preferences as prefs
 import p2f_swap_roles as roles
 import p2f_global_needs as needs
@@ -1014,6 +1015,42 @@ def transition_note(s, plan):
     return ""
 
 
+def preview_resources(context, char, xml, cap):
+    """Measure the buyer before search. Never commit a passive or oil from a preview."""
+    if not xml or not char.get("passive_tree"):
+        return
+    import p2f_tree_optimizer as optimizer
+
+    try:
+        worn = context["worn"]
+        state = dict(
+            context,
+            xml=xml,
+            base=dict(context["base"]),
+            level=char.get("level"),
+            wegame_target=context.get("wegame_target"),
+            bundles=[
+                dict(slot=k, options={"": dict(v, name=v.get("name") or k)}) for k, v in worn.items() if v
+            ],
+        )
+        state["tree_context"] = optimizer.snapshot(state, char)
+        seed = state["tree_context"].get("seed")
+        if not seed:
+            return
+        attributes.prepare(state)
+        if state.get("attr_pool"):
+            context.update(attr_pool=state["attr_pool"], base=state["base"])
+        if cap and context.get("allow_anoint", True) and oils.eligible(worn.get("项链")):
+            state["oil_market"] = oils.prices()
+            if state["oil_market"].get("quotes"):
+                candidates = oils.shortlist(state, seed, units(cap))
+                if candidates:
+                    context["oil_reserve_ex"] = candidates[0]["cost"] / 10
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError, ET.ParseError):
+        # Missing measurements must not reduce the original market search.
+        return
+
+
 def replan(s, failed=None, retry=False, refresh=False):
     if retry:
         upgrade_priorities(s)
@@ -1081,6 +1118,7 @@ def replan(s, failed=None, retry=False, refresh=False):
     attempted = set()
     transition_search(s, attempted)
     rate_random_uniques(s)
+    joint.reprice(s)
     import p2f_item_value
     try:
         p2f_item_value.rate(s)
@@ -1249,7 +1287,8 @@ def verified_plan(s, p):
             cheap = solve(dict(s, goal="cost"))
             if cheap and not cheap["deferred"] and not any(r["ids"] == cheap["ids"] for r in plans):
                 plans.append(cheap)
-        for _ in range(depth.budget(s.get("profile")).final_plans - len(plans)):
+        joint.complementary(s, plans)
+        for _ in range(min(depth.budget(s.get("profile")).per_slot, depth.budget(s.get("profile")).final_plans - len(plans))):
             alt = solve(dict(s, _rejected=[r["ids"] for r in plans]))
             if not alt or alt["deferred"]:
                 break
@@ -1285,6 +1324,111 @@ def verified_plan(s, p):
         errors = review(plan, batch, f"alt{i - 1}" if i else "after")
         if not errors:
             verified.append(plan)
+    if (
+        seed
+        and ((batch.get("before", {}).get("metrics") or {}).get("SpiritUnreserved") or 0) < 0
+        and not any(
+            (v["pob"].get("after", {}).get("metrics", {}).get("SpiritUnreserved") or 0) >= 0
+            for v in verified
+        )
+    ):
+        import p2f_tree_optimizer as tree
+
+        try:
+            baseline = {"ids": [b["lock"] or "" for b in s["bundles"]], "runes": []}
+            xml = tree.variant(
+                tree.locked_xml(dict(s, current=baseline)),
+                set(map(str, seed["node_ids"])),
+                set(),
+                attributes.layout(seed, baseline),
+            )
+            suggestions = joint.spirit_review(xml, 2 * depth.budget(s.get("profile")).per_slot + 2)
+            if suggestions:
+                first = suggestions[0]
+                s["notice"] += (
+                    f"PoB 试算停用「{first['skill']}」可释放 {first['released']:g} 精魂，"
+                    f"剩余 {first['remaining']:g}。请核对功能依赖，未自动停用。"
+                )
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError, ET.ParseError):
+            s["notice"] += "未能复核技能保留，未自动关闭技能。"
+    if (
+        seed
+        and batch
+        and s.get("profile", {}).get("affix_pools")
+        and not (p["changes"] or p["extra"] or p["deferred"])
+    ):
+        effort = depth.budget(s["profile"])
+        deadline = time.monotonic() + effort.demand_seconds
+        seen = {tuple(plan["ids"]) for plan in plans}
+        searched = set()
+        for _ in range(effort.feedback_rounds):
+            if time.monotonic() >= deadline:
+                break
+
+            def improved(plan):
+                pob = plan["pob"]
+                change = evidence.gain(pob.get("before", {}), pob.get("after", {}))
+                return (
+                    change
+                    and min(change) >= 0
+                    and max(change) > 0
+                    and not evidence.tradeoffs(pob["before"], pob["after"])
+                )
+
+            if any(improved(plan) and not joint.mechanisms(s, plan) for plan in verified):
+                break
+            route = next(
+                (
+                    (i, key, query)
+                    for i, key, query in joint.feedback_routes(s, plans)
+                    if (i, key) not in searched
+                ),
+                None,
+            )
+            if not route or time.monotonic() >= deadline:
+                break
+            i, key, query = route
+            searched.add((i, key))
+            b = s["bundles"][i]
+            old_keys = set(b["options"])
+            if refill(s, [i], query) is False:
+                break
+            added = b["options"].keys() - old_keys - set(s["excluded"]) - set(s["paid"])
+            if not added or time.monotonic() >= deadline:
+                continue
+            joint.reprice(s)
+            # Require a new hit in this slot, let the integer solver compensate elsewhere.
+            restricted = list(s["bundles"])
+            restricted[i] = dict(
+                b, required=True, options={k: o for k, o in b["options"].items() if not k or k in added}
+            )
+            try:
+                alt = solve(dict(s, bundles=restricted))
+            except ValueError as exc:
+                if "求解超时" not in str(exc):
+                    raise
+                s["notice"] += "补查组合求解超时，保留已复核结果。"
+                break
+            if (
+                not alt
+                or alt["deferred"]
+                or alt["removed_rune_lines"]
+                or alt["res_gaps"]
+                or tuple(alt["ids"]) in seen
+            ):
+                continue
+            if time.monotonic() >= deadline:
+                break
+            seen.add(tuple(alt["ids"]))
+            checked = simulate(s, alt)
+            if "after" not in checked or "before" not in checked:
+                break
+            errors = review(alt, checked, "after")
+            plans.append(alt)
+            if not errors:
+                verified.append(alt)
+        if searched:
+            s["notice"] += f"按 PoB 实测缺口补查 {len(searched)} 次。"
     if not verified and seed:
         # One retry only. Never persist the measured shortfall as a user requirement.
         for plan in plans:
@@ -1312,6 +1456,10 @@ def verified_plan(s, p):
         return None
     if len(verified) < len(plans):
         s["notice"] += f"PoB 已排除 {len(plans) - len(verified)} 套未达标组合。"
+    safe = [v for v in verified if not joint.mechanisms(s,v)]
+    if safe and len(safe) < len(verified):
+        s["notice"] += "已优先保留现有技能、暗金效果和偷取来源。"
+        verified = safe
     plan = verified[0]
     if primary or compare_jewels or len(plans) > 1:
         if primary and not batch:
@@ -1498,6 +1646,11 @@ def _plan_order(s, failed, retry, attempted, refreshed=False):
         if risks:
             p["unverified"] = True
             s["notice"] += "PoB 复核需确认取舍：" + "，".join(risks) + "。"
+    p["mechanisms"] = joint.mechanism_review(s, p)
+    issues = [r["message"] for r in p["mechanisms"]]
+    if issues:
+        s["notice"] += "；".join(issues) + "。"
+        p["unverified"] = True
     uncertain = [b["slot"] for b, key in zip(s["bundles"], p["ids"])
                  if key and b["lock"] is None and b["options"][key].get("random_verified") is False]
     if uncertain:
@@ -1907,6 +2060,7 @@ def view(s):
                       notice=f"旧方案涂油「{p['anoint']['name']}」与目标天赋树重复，请重算剩余装备。已购记录保留。")
         return result
     result["checks"] = p.get("checks", [])
+    result["mechanisms"] = p.get("mechanisms", [])
     result["augmentInfo"] = s.get("augment_info")
     result["finishes"] = p.get("finishes", [])
     result["anoint"] = p.get("anoint")

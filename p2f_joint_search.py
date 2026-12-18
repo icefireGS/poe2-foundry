@@ -1,0 +1,610 @@
+"""Bounded cross-slot search. Only the integer solver can approve a basket."""
+
+import math
+import re
+import time
+
+import p2f_purchase_depth as depth
+import p2f_purchase_evidence as evidence
+import p2f_weapon_sets as ws
+from p2f_purchase_solver import ATTR, RES, RUNE, solve, spent, units
+
+LABELS = dict(zip(RES, ("火焰", "冰霜", "闪电", "混沌")))
+SLOTS = ("头盔", "手套", "胸甲", "鞋子", "项链", "左戒", "右戒", "腰带")
+
+
+def free_holes(slot, worn):
+    if slot not in SLOTS[:4]:
+        return 0
+    if worn.get("socket_kind") in ("jewel", "gem"):
+        return 0
+    if "holes" in worn:
+        return max(0, int(worn["holes"] or 0))
+    sockets = worn.get("sockets")
+    if not isinstance(sockets, (int, list)):
+        return 0
+    count = len(sockets) if isinstance(sockets, list) else sockets
+    used = worn.get("socketed_items") or []
+    if not used and (
+        worn.get("rune_mods") or any(str(m).startswith("[符文]") for m in (worn.get("mods") or []))
+    ):
+        return 0
+    return max(0, count - len(used))
+
+
+def resources(ctx, worn, totals, cap):
+    """Reserve each existing socket/choice at most once. This is a search hint only."""
+    floors = ctx.get("floors") or {}
+    pool = ctx.get("attr_pool") or {}
+    active = {k: v for k, v in worn.items() if v and k not in ws.SWAPS}
+    for b in ctx.get("bundles", []):
+        if b.get("lock") and b["slot"] not in ws.SWAPS:
+            active[b["slot"]] = b["options"][b["lock"]]
+    req = {
+        a: max(
+            (ctx.get("extra") or {}).get(a, 0) or 0,
+            pool.get("skills", {}).get(a, 0),
+            max(
+                ((o.get("req") or o.get("live_reqs") or {}).get("req_" + a) or 0 for o in active.values()),
+                default=0,
+            ),
+        )
+        for a in ATTR
+    }
+    remaining = dict(totals)
+    for k in RES:
+        if k in floors:
+            remaining.setdefault(k, 0)
+    for src, nodes in pool.get("nodes", {}).items():
+        for _ in nodes:
+            targets = [
+                a
+                for a in ATTR
+                if remaining.get(a, 0) < req[a]
+                and src + a in pool.get("moves", {})
+                and min(pool["moves"][src + a]["dps"], pool["moves"][src + a]["ehp"]) >= -0.5
+            ]
+            if not targets or remaining.get(src, 0) < req[src] + 5:
+                break
+            dst = max(targets, key=lambda k: req[k] - remaining.get(k, 0))
+            remaining[src] -= 5
+            remaining[dst] = remaining.get(dst, 0) + 5
+    spare = sum(free_holes(k, o) for k, o in active.items())
+    funds = math.inf if cap is None else max(0, cap)
+    costs = []
+    for _ in range(spare):
+        offers = []
+        for k, code, _, amount, _ in RUNE:
+            price = (ctx.get("rates") or {}).get(code)
+            gap = max(floors.get(k, 0), 75 if k != "chaos" else 0) - remaining.get(k, 75)
+            if price and 0 < price <= funds and gap > 0:
+                offers.append((price / min(gap, amount), price, k, amount))
+        if not offers:
+            break
+        _, price, k, amount = min(offers)
+        funds -= price
+        costs.append(price)
+        remaining[k] = remaining.get(k, 75) + amount
+    req["spirit"] = max(0, -(pool.get("spirit") or 0))
+    return remaining, req, sum(costs)
+
+
+def free_route(entry, stats, worn, resources):
+    available, req, _ = resources
+    if (
+        (entry["slot"] not in SLOTS and "珠宝" not in entry["slot"])
+        or entry.get("weapon")
+        or entry.get("swap_role")
+    ):
+        return
+    if not stats:
+        return
+    if str(entry.get("rarity", "rare")).lower() != "rare":
+        return
+    from p2f_affix_rules import fits, limits
+
+    caps = limits(entry)
+    amounts = {}
+    for a in (*ATTR, "spirit"):
+        gap = req[a] - available.get(a, 0) + ((worn or {}).get("own") or {}).get(a, 0)
+        if not req[a] or gap <= 0:
+            continue
+        sid = next(
+            (
+                i
+                for i, r in stats.items()
+                if i.startswith("explicit.")
+                and r.get("key") == ("spirit" if a == "spirit" else a + "_stack")
+                and r.get("roll")
+            ),
+            None,
+        )
+        if sid and fits([*amounts, sid], stats, caps):
+            amounts[sid] = min(math.ceil(gap), int(stats[sid]["roll"]))
+    if not amounts:
+        return
+    return {
+        "name": "需求·属性缺口",
+        "ids": tuple(amounts),
+        "minimums": amounts,
+        "loose": False,
+        "sort": "",
+        "score": 8,
+        "caps": caps,
+    }
+
+
+def frontier(rows, width):
+    """Pareto layers by damage, survival, cost and individual deficit coverage."""
+    result = []
+    for row in sorted(rows, key=lambda v: (v[2], -v[3], -v[4])):
+        if any(
+            x[3] >= row[3] and x[4] >= row[4] and all(a >= b for a, b in zip(x[5], row[5])) for x in result
+        ):
+            continue
+        result.append(row)
+    return sorted(result, key=lambda r: -r[0])[:width]
+
+
+def complementary(s, plans):
+    if s.get("goal") not in ("balanced", "offense", "defense") or not plans:
+        return
+    effort = depth.budget(s.get("profile"))
+    cap = math.inf if s["budget"] is None else s["budget"] - spent(s)
+    required = {i for i, b in enumerate(s["bundles"]) if b["lock"] is None and b["required"]}
+    if len(required) > effort.changes:
+        return
+    axes = (*ATTR, *RES, *[k for k in s.get("floors", {}) if k not in RES])
+    base = {**s.get("global_base", {}), **s["base"]}
+    for b in s["bundles"]:
+        if b["lock"]:
+            for a in axes:
+                base[a] = base.get(a, 0) + change(b, b["options"][b["lock"]], a)
+    floors = {
+        **dict.fromkeys(RES[:3], 75),
+        "chaos": min(75, base.get("chaos", 0)),
+        **s.get("extra", {}),
+        **s.get("floors", {}),
+    }
+    slack = tuple(base.get(k, 0) - (floors.get(k) or 0) for k in axes)
+    slots = {}
+    for i, b in enumerate(s["bundles"]):
+        if b["lock"] is not None or b["slot"] in ws.SWAPS or b["entry"].get("swap_role"):
+            continue
+        options = []
+        old = b["options"][""].get("global_stats", {})
+        for k, o in b["options"].items():
+            if not k or k in s["paid"] or k in s["excluded"] or o.get("stale_reserved"):
+                continue
+            trial = (o.get("fit") or {}).get("trial")
+            if not trial or units(o.get("price_ex")) > cap or o.get("random_verified") is False:
+                continue
+            d, e, c = trial["dps"], trial["ehp"], units(o.get("price_ex"))
+            impact = tuple(
+                o["delta"].get(a, o.get("global_stats", {}).get(a, 0) - old.get(a, 0)) for a in axes
+            )
+            options.append((evidence.net(d, e, c, s), ((i, k),), c, d, e, impact))
+        if options:
+            slots[i] = frontier(options, effort.beam)
+    if len(slots) < 2 or not required.issubset(slots):
+        return
+    seen = {tuple(p["ids"]) for p in plans}
+    beam = [(0, (), 0, 0, 0, (0,) * len(axes))]
+    candidates = []
+    economical = []
+    for size in range(1, effort.changes + 1):
+        layer = []
+        for _, chosen, c, d, e, impact in beam:
+            for i, rows in slots.items():
+                if chosen and i <= chosen[-1][0]:
+                    continue
+                for _, pair, price, dd, ee, delta in rows:
+                    if c + price > cap or any(k == pair[0][1] for _, k in chosen):
+                        continue
+                    combined = tuple(a + b for a, b in zip(impact, delta))
+                    net = evidence.net(d + dd, e + ee, c + price, s)
+                    # Preserve complementary coverage even if a large budget dilutes price.
+                    shortage = sum(min(0, a + b) for a, b in zip(slack, combined))
+                    score = net + min(0, d + dd, e + ee) * 0.75 + max(-25, shortage * 0.3)
+                    layer.append((score, chosen + pair, c + price, d + dd, e + ee, combined))
+        if not layer:
+            break
+        if size == 2 and s.get("div"):
+            # A higher cap must not crowd out all economical pairs before the cutoff.
+            # Evaluate them with a common balanced price signal in every direction.
+            for band in (1, 5, 10):
+                ceiling = units(s["div"] * band)
+                if not 0 < ceiling <= cap:
+                    continue
+                comparable = [
+                    row
+                    for row in layer
+                    if row[2] <= ceiling and min(row[3:5]) >= 0 and required.issubset(dict(row[1]))
+                ]
+
+                def efficiency(row, ceiling=ceiling):
+                    shortage = sum(min(0, a + b) for a, b in zip(slack, row[5]))
+                    return (row[3] + row[4]) / 2 - 5 * row[2] / ceiling + max(-25, shortage * 0.3)
+
+                economical.extend(sorted(comparable, key=efficiency, reverse=True)[:3])
+        # Preserve both extremes so a trade-off can survive to meet its complement.
+        beam = []
+        used = set()
+        for axis in (3, 4, 0):
+            quota = effort.beam // 5 if axis else effort.beam - len(beam)
+            for row in sorted(layer, key=lambda r: (-r[axis], r[2])):
+                if row[1] not in used:
+                    beam.append(row)
+                    used.add(row[1])
+                    quota -= 1
+                    if not quota:
+                        break
+        if size >= 2:
+            candidates.extend(row for row in beam if required.issubset(dict(row[1])))
+    deadline = time.monotonic() + effort.probe_seconds
+    ordered = sorted(candidates, key=lambda r: (-r[0], r[2]))
+    # Keep one inexpensive two-slot solution in play in each price band.
+    shortlist = []
+    for band in (1, 5, 10):
+        ceiling = units(s.get("div", 0) * band)
+        row = next((r for r in ordered if len(r[1]) == 2 and r[2] <= ceiling and min(r[3:5]) >= 0), None)
+        if row and row not in shortlist:
+            shortlist.append(row)
+    for _, selection, *_ in (shortlist + economical + ordered)[: effort.final_plans * 2 + len(economical)]:
+        if len(plans) >= effort.final_plans or time.monotonic() >= deadline:
+            break
+        keys = dict(selection)
+        ids = tuple(keys.get(i, b["lock"] or "") for i, b in enumerate(s["bundles"]))
+        if ids in seen:
+            continue
+        seen.add(ids)
+        # Keep new listings subject to normal eligibility, preference and lock rules.
+        fixed = [
+            dict(b, required=True, options={"": b["options"][""], k: b["options"][k]})
+            if i in keys
+            else dict(b, lock=b["lock"] or "")
+            for i, (b, k) in enumerate(zip(s["bundles"], ids))
+        ]
+        try:
+            alt = solve(dict(s, bundles=fixed))
+        except ValueError as exc:
+            if "求解超时" not in str(exc):
+                raise
+            break
+        if (
+            alt
+            and tuple(alt["ids"]) == ids
+            and not alt["changes"]
+            and not alt["deferred"]
+            and not alt["removed_rune_lines"]
+            and not alt["res_gaps"]
+        ):
+            plans.append(alt)
+
+
+def deficits(before, after):
+    """Read verified native fields only, including shortages caused by a proposed swap."""
+    metrics = after.get("metrics") or after.get("stats") or {}
+    attrs = after.get("attributes") or metrics
+    old = before.get("metrics") or before.get("stats") or {}
+    gaps = {}
+    for key in ATTR:
+        stat = key.title()
+        if attrs.get(stat) is not None and attrs.get("Req" + stat) is not None:
+            gaps[key] = attrs["Req" + stat] - attrs[stat]
+    for key, label in zip(RES, ("Fire", "Cold", "Lightning", "Chaos")):
+        totals = after.get("resTotal") or []
+        value = totals[RES.index(key)] if len(totals) > RES.index(key) else metrics.get(label + "Resist")
+        if value is not None:
+            gaps[key] = (75 if key != "chaos" else old.get("ChaosResist") or 0) - value
+    gaps["spirit"] = -(metrics.get("SpiritUnreserved") or 0)
+    if metrics.get("HitChance") is not None and metrics["HitChance"] < 100:
+        gaps["accuracy"] = 100 - metrics["HitChance"]
+    if (old.get("EffectiveMovementSpeedMod") or 0) > (metrics.get("EffectiveMovementSpeedMod") or math.inf):
+        gaps["boots_ms"] = 1
+    return {k: math.ceil(v) for k, v in gaps.items() if v > 0}
+
+
+def feedback_routes(s, plans):
+    import p2f_affix_pools as pools
+    import p2f_search_planner as planner
+
+    gaps = {}
+    for p in plans:
+        pob = p.get("pob") or {}
+        for k, v in deficits(pob.get("before", {}), pob.get("after", {})).items():
+            gaps[k] = max(gaps.get(k, 0), v)
+    if not gaps:
+        return []
+    routes = []
+    for i, b in enumerate(s["bundles"]):
+        entry = b["entry"]
+        if (
+            b["lock"] is not None
+            or (b["slot"] not in SLOTS and "珠宝" not in b["slot"])
+            or not b.get("query")
+            or entry.get("swap_role")
+            or entry.get("weapon")
+            or str(entry.get("rarity", "")).lower() != "rare"
+        ):
+            continue
+        local = pools.for_item(s["profile"], entry, b["slot"])
+        stats = local.get("item_stats", {})
+        for key, gap in gaps.items():
+            for sid, row in stats.items():
+                if not sid.startswith("explicit.") or not row.get("roll"):
+                    continue
+                if key in RES:
+                    if not row["text"].startswith(LABELS[key] + "抗性"):
+                        continue
+                elif row["key"] != (key + "_stack" if key in ATTR else key):
+                    continue
+                roll = int(row["roll"])
+                if key in ("boots_ms", "accuracy"):
+                    if key == "boots_ms" and b["slot"] != "鞋子":
+                        continue
+                    amount = round(roll * (0.86 if key == "boots_ms" else 0.6))
+                else:
+                    own = b["options"][""]
+                    old = own.get("own", {}).get(key, own.get("global_stats", {}).get(key, 0))
+                    amount = min(roll, math.ceil(max(0, old) + gap))
+                route = {
+                    "ids": (sid,),
+                    "name": "实算补查",
+                    "loose": False,
+                    "sort": "",
+                    "minimums": {sid: max(1, amount)},
+                }
+                cap = None if s["budget"] is None else (s["budget"] - spent(s)) / 10
+                if cap is not None and cap <= 0:
+                    continue
+                payload = planner.query(b["query"], route, stats, cap)
+                price = opportunity(b, key, s)
+                routes.append((key == "accuracy", price, -gap, -roll, i, key, payload))
+                break
+    return [(i, k, q) for *_, i, k, q in sorted(routes, key=lambda r: r[:-1])]
+
+
+def opportunity(b, key, s):
+    """Lowest observed marginal cost per positive net unit; no fictitious resale credit."""
+    keep = b["options"][""]
+
+    def amount(o):
+        return o.get("own", {}).get(key, o.get("global_stats", {}).get(key, 0))
+
+    return min(
+        (
+            o.get("price_ex", 0) / (amount(o) - amount(keep))
+            for k, o in b["options"].items()
+            if k
+            and k not in s["excluded"]
+            and k not in s["paid"]
+            and not o.get("stale_reserved")
+            and amount(o) > amount(keep)
+            and (s["budget"] is None or spent(s) + units(o.get("price_ex")) <= s["budget"])
+        ),
+        default=math.inf,
+    )
+
+
+def change(b, o, key):
+    return o["delta"].get(
+        key, o.get("global_stats", {}).get(key, 0) - b["options"][""].get("global_stats", {}).get(key, 0)
+    )
+
+
+def reprice(s):
+    """Adjust only discretionary scores. Mandatory constraints stay in the linear model."""
+    remaining = {**s.get("global_base", {}), **s["base"]}
+    floors = dict(s.get("floors") or {})
+    for k in RES:
+        floors[k] = max(floors.get(k, 0), (s.get("chaos") or 0) if k == "chaos" else 75)
+    for a in ATTR:
+        floors[a] = max(
+            (s.get("extra") or {}).get(a, 0) or 0, (s.get("attr_pool") or {}).get("skills", {}).get(a, 0)
+        )
+    for b in s["bundles"]:
+        if b["lock"]:
+            chosen = b["options"][b["lock"]]
+            for k in floors:
+                remaining[k] = remaining.get(k, 0) + change(b, chosen, k)
+        if b["slot"] not in ws.SWAPS:
+            for a in ATTR:
+                floors[a] = max(
+                    floors[a], b["options"][b["lock"] or ""].get("req", {}).get("req_" + a) or 0
+                )
+    for b in s["bundles"]:
+        for o in b["options"].values():
+            o.pop("scarcity", None)
+    for key, target in floors.items():
+        gap = target - remaining.get(key, 0)
+        if gap <= 0:
+            continue
+        providers = [
+            (opportunity(b, key, s), b)
+            for b in s["bundles"]
+            if b["lock"] is None and (b["slot"] in SLOTS or "珠宝" in b["slot"])
+        ]
+        available = [p for p, _ in providers if math.isfinite(p)]
+        if not available:
+            continue
+        best = min(available)
+        for price, b in providers:
+            if not math.isfinite(price):
+                continue
+            for k, o in b["options"].items():
+                if not k:
+                    continue
+                units_saved = min(gap, max(0, change(b, o, key)))
+                unit_cost = o.get("price_ex", 0) / max(1, units_saved)
+                bonus = min(3, 3 * units_saved / gap) * (1 + best) / (1 + max(price, unit_cost))
+                o["scarcity"] = min(6, o.get("scarcity", 0) + bonus)
+
+
+def mechanism_review(s, plan):
+    """Report unproven equivalence rather than assuming a replacement grants a skill."""
+    issues = []
+    for b, k in zip(s["bundles"], plan["ids"]):
+        old = b["options"][b["lock"] or ""]
+        new = b["options"][k]
+
+        def flag(tier, text, slot=b["slot"]):
+            issues.append({"tier": tier, "slot": slot, "message": slot + text})
+
+        def skills(item):
+            return {
+                m[1].strip()
+                for line in (item.get("mods") or [])
+                if (m := re.search(r"(?:Grants Skill|获得技能|赋予技能)[:：]\s*(.+)", str(line)))
+            }
+
+        if b.get("core") and b["lock"] is None and (not k or new.get("is_transitional")):
+            for name in sorted(skills(b["entry"]) - skills(new)):
+                flag("required", f"过渡方案缺少目标技能「{name}」")
+        if b["lock"] == k or (not k and not b["lock"]):
+            continue
+        for name in sorted(skills(old) - skills(new)):
+            flag("required", f"可能失去技能「{name}」")
+        if str(old.get("rarity", "")).lower() in ("unique", "暗金") and old.get("name") != new.get("name"):
+            flag("unknown", "替换已有暗金，需确认专属效果")
+        for label, pattern in (
+            ("分裂", r"投射物.*分裂|Projectiles?.*Fork"),
+            ("连锁", r"投射物.*连锁|Projectiles?.*Chain"),
+            ("穿透", r"投射物.*穿透|Projectiles?.*Pierce"),
+        ):
+            if any(re.search(pattern, str(m), re.IGNORECASE) for m in old.get("mods") or []) and not any(
+                re.search(pattern, str(m), re.IGNORECASE) for m in new.get("mods") or []
+            ):
+                flag("coverage", f"可能失去投射物{label}，单体 DPS 不能衡量清图影响")
+        for cn, en in (("生命", "Life"), ("魔力", "Mana")):
+
+            def leech(item, cn=cn, en=en):
+                return any(
+                    re.search(
+                        rf"转化为{cn}偷取|Leech .* Physical (?:Attack )?Damage as {en}|(?:Physical )?(?:Attack )?Damage Leeched as {en}",
+                        str(m),
+                        re.IGNORECASE,
+                    )
+                    for m in (item.get("mods") or [])
+                )
+
+            if leech(old) and not leech(new):
+                flag("utility", f"失去{cn}偷取")
+    return issues
+
+
+def mechanisms(s, plan):
+    return [r["message"] for r in mechanism_review(s, plan) if r["tier"] != "coverage"]
+
+
+def spirit_review(xml, limit=8):
+    """Counterfactuals only. Never silently deactivate a reservation."""
+    from xml.etree import ElementTree as ET
+
+    from p2f_expert_pob import selected
+
+    index, names = evidence.selected_skills(xml)
+    if not index or not names:
+        return []
+    root = ET.fromstring(xml)
+    scenes = [{"id": "base", "xml": xml}]
+    labels = {}
+    for i in range(1, len(root.findall(".//Skill")) + 1):
+        if i == index:
+            continue
+        try:
+            group = selected(root, i)
+        except ValueError:
+            continue
+        if group.get("source") or group.get("includeInFullDPS") == "true":
+            continue
+        gem = group.find("Gem")
+        if gem is None or not gem.get("nameSpec") or gem.get("enabled") == "false":
+            continue
+        label = gem.get("nameSpec")
+        if label.casefold() in names:
+            continue
+        previous = group.get("enabled")
+        group.set("enabled", "false")
+        scenes.append({"id": str(i), "xml": ET.tostring(root, encoding="unicode")})
+        labels[str(i)] = label
+        if previous is None:
+            group.attrib.pop("enabled")
+        else:
+            group.set("enabled", previous)
+        if len(labels) >= limit:
+            break
+    if not labels:
+        return []
+    result = evidence.batch(xml, scenes, timeout_sec=15)
+    if not result.get("ok"):
+        return []
+    rows = result["batch"]
+    base = rows.get("base", {})
+    before = base.get("stats", {}).get("SpiritUnreserved")
+    if before is None or before >= 0 or base.get("unverified_skill"):
+        return []
+    suggestions = []
+    for k, label in labels.items():
+        row = rows.get(k, {})
+        remaining = row.get("stats", {}).get("SpiritUnreserved")
+        delta = evidence.gain(base, row)
+        if (
+            remaining is None
+            or remaining <= before
+            or not delta
+            or min(delta) < 0
+            or row.get("unverified_skill")
+            or any(not issue.startswith("剩余精魂") for issue in evidence.tradeoffs(base, row))
+        ):
+            continue
+        suggestions.append(
+            {"skill": label, "group": int(k), "released": remaining - before, "remaining": remaining}
+        )
+    suggestions.sort(key=lambda x: -x["released"])
+    if len(suggestions) >= 2 and suggestions[0]["remaining"] < 0:
+        from itertools import combinations
+
+        choices = {}
+        for size in (2, 3):
+            for subset in combinations(suggestions[:4], size):
+                if sum(r["released"] for r in subset) + before < 0:
+                    continue
+                key = str(len(choices))
+                trial = ET.fromstring(xml)
+                for r in subset:
+                    selected(trial, r["group"]).set("enabled", "false")
+                choices[key] = (subset, ET.tostring(trial, encoding="unicode"))
+                if len(choices) >= 4:
+                    break
+            if choices:
+                break
+        if choices:
+            result = evidence.batch(
+                xml, [{"id": k, "xml": v[1]} for k, v in choices.items()], timeout_sec=12
+            )
+            for k, row in (result.get("batch", {}) if result.get("ok") else {}).items():
+                if k not in choices:
+                    continue
+                delta = evidence.gain(base, row)
+                remaining = row.get("stats", {}).get("SpiritUnreserved")
+                if (
+                    remaining is None
+                    or remaining < 0
+                    or not delta
+                    or min(delta) < 0
+                    or row.get("unverified_skill")
+                    or evidence.tradeoffs(base, row)
+                ):
+                    continue
+                subset = choices[k][0]
+                suggestions.insert(
+                    0,
+                    {
+                        "skill": "、".join(r["skill"] for r in subset),
+                        "groups": [r["group"] for r in subset],
+                        "released": remaining - before,
+                        "remaining": remaining,
+                    },
+                )
+    return suggestions[:3]

@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import p2f_expert_pob as expert
+import p2f_joint_search as search
 import p2f_pob_calc as pc
 import procurement_full_benchmark as full
 from p2f_purchase_solver import ATTR, RES, solve, units
@@ -207,8 +208,17 @@ def stats(row):
     }
 
 
-def load_pair(low, high):
-    if source(low) == source(high):
+def load_pair(low, high, supplemental=False):
+    if supplemental:
+        if low.read_bytes() == high.read_bytes():
+            raise ValueError("duplicate snapshot")
+        imports = [ET.parse(p).find("Import") for p in (low, high)]
+        hashes = [x.get("lastCharacterHash") if x is not None else None for x in imports]
+        if hashes[0] and hashes[0] == hashes[1]:
+            raise ValueError("same character")
+        if all(p.with_suffix(".source").exists() for p in (low, high)):
+            raise ValueError("use verified mode for ninja pairs")
+    elif source(low) == source(high):
         raise ValueError("same account")
     xml, target = (p.read_text("utf8") for p in (low, high))
     builds = [ET.fromstring(x).find("Build") for x in (xml, target)]
@@ -226,6 +236,7 @@ def load_pair(low, high):
     if not 0 < (a.get("ehp_after") or 0) < (h.get("ehp_after") or 0):
         raise ValueError("reference must also have higher EHP")
     report = {
+        "cohort": "supplemental" if supplemental else "ninja",
         "low": metrics(a),
         "high": metrics(h),
         "levels": [int(x.get("level")) for x in builds],
@@ -260,6 +271,7 @@ def production_choice(record, can_keep, div):
 
 
 def procurement(xml, base, board, entries, groups, profile, level, report, original=None):
+    worn = {e["slot"]: e for e in full.targets(xml)[1]}
     before = stats(base)
     s = {
         "bundles": [],
@@ -274,6 +286,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         "base": before,
         "extra": {k: base["stats"]["Req" + k.title()] for k in ATTR},
         "rates": board["runes"],
+        "div": board["rates"]["divine"],
         "flex": 0,
         "chaos": max(0, min(75, before["chaos"])),
     }
@@ -296,7 +309,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
         own = {k: before[k] - empty[k] for k in before}
         keep = {
             "name": "现穿",
-            "mods": [],
+            "mods": worn.get(slot, {}).get("mods", []),
             "req": {},
             "quality": 0,
             "own": own,
@@ -388,9 +401,10 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
     # Retain unprobed options in the full pool, verify the final combinations natively.
     trials = {}
     cases = []
-    for amount in [1, 5, 25]:
+    for amount in [0.5, 1, 5, 10, 25]:
         for goal in ["balanced", "offense", "defense"]:
             s.update(goal=goal, budget=units(amount * board["rates"]["divine"]))
+            search.reprice(s)
             plans = []
             for _ in range(3):
                 plan = solve(dict(s, _rejected=[p["ids"] for p in plans]))
@@ -399,6 +413,7 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                 plans.append(plan)
             full.panel.regular_control(s, plans)
             full.panel.single_upgrades(s, plans)
+            search.complementary(s, plans)
             for plan in plans:
                 ids = [k for k in plan["ids"] if k]
                 if len(ids) != len(set(ids)) or plan["total"] > s["budget"]:
@@ -441,9 +456,15 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
             gain = ev.gain(base, row)
             if not gain or not eligible(row) or p["deferred"]:
                 continue
+            issues = search.mechanisms(s, p)
+            if issues:
+                record.setdefault("warnings", []).append(issues)
+                continue
             record["valid"] += 1
             record.setdefault("candidates", []).append(
                 {
+                    "token": p["token"],
+                    "mechanisms": search.mechanism_review(s, p),
                     "gain": gain,
                     "cost": p["total"] / 10,
                     "costs_ok": costs_ok(base, row),
@@ -483,6 +504,9 @@ def procurement(xml, base, board, entries, groups, profile, level, report, origi
                     after=metrics(row),
                 )
         record["ranked"] = production_choice(record, eligible(base), board["rates"]["divine"])
+        if record["status"] != "upgrade":
+            record["reason"] = (search.deficits(base, base) if not eligible(base) else {}) or (
+                "no feasible basket" if not plans else "no verified strict gain")
         report["cases"].append(record)
     if standalone:
         source, reference = original
@@ -531,8 +555,10 @@ def joint_market(xml, folder, board, live, level):
 
 
 @pc.warm_search
-def evaluate(low, high, folder, live, bands=False, replacement=False, joint=False):
-    xml, target, a, report = load_pair(low, high)
+def evaluate(
+    low, high, folder, live, bands=False, replacement=False, joint=False, supplemental=False, archive=None
+):
+    xml, target, a, report = load_pair(low, high, supplemental)
     _, worn, _ = full.targets(xml)
     scope = {
         e["slot"] for e in worn if e["slot"] in full.panel.SLOTS and e["slot"] not in ("主手武器", "副手")
@@ -552,23 +578,40 @@ def evaluate(low, high, folder, live, bands=False, replacement=False, joint=Fals
         )
     board = json.loads(boardfile.read_bytes())
     level = report["levels"][0]
-    _, entries, profile, groups = full.capture(
-        target,
-        folder,
-        board,
-        live,
-        coverage=True,
-        scope=scope,
-        buyer_level=level,
-        bands=bands,
-        replacement=(
-            {e["slot"]: dict(e, own=full.panel.sl._parse_mods_res_and_attrs(e["mods"])) for e in worn},
-            stats(a),
+    if archive:
+        if live:
+            raise ValueError("Archive replay cannot use live queries")
+        market = json.loads(archive.read_bytes())
+        report["archive"] = full.fingerprint(market)
+        _, entries, profile = full.targets(xml)
+        entries = [e for e in entries if e["slot"] in scope and market.get(full.category(e))]
+        groups = {}
+        for e in entries:
+            pool = [dict(o) for o in market[full.category(e)].values()]
+            for item in pool:
+                scores = full.pe._score_worn_item(
+                    dict(item, name=item.get("live_display_name")), e["slot"], offense_profile=profile
+                )
+                item.update({k: scores[k] for k in ("quality", "offense_score", "defense_score")})
+            groups[e["slot"]] = pool
+    else:
+        _, entries, profile, groups = full.capture(
+            target,
+            folder,
+            board,
+            live,
+            coverage=True,
+            scope=scope,
+            buyer_level=level,
+            bands=bands,
+            replacement=(
+                {e["slot"]: dict(e, own=full.panel.sl._parse_mods_res_and_attrs(e["mods"])) for e in worn},
+                stats(a),
+            )
+            if replacement
+            else None,
         )
-        if replacement
-        else None,
-    )
-    if joint:
+    if joint and not archive:
         extra_entries, extra_groups, _ = joint_market(xml, folder, board, live, level)
         report["continuity"] = {}
         for e in extra_entries:
@@ -605,16 +648,34 @@ def main():
     )
     parser.add_argument("--replacement", action="store_true")
     parser.add_argument("--joint", action="store_true")
+    parser.add_argument(
+        "--supplemental",
+        action="store_true",
+        help="Unverified characters, excluded from cross-player totals",
+    )
+    parser.add_argument("--archive", type=Path, help="Replay sanitized listings grouped by trade category")
     args = parser.parse_args()
     if len(args.pairs) % 2:
         parser.error("expected alternating low and high XML files")
     args.market.mkdir(parents=True, exist_ok=True)
     for low, high in zip(args.pairs[::2], args.pairs[1::2], strict=True):
-        result = evaluate(low, high, args.market, args.live, args.bands, args.replacement, args.joint)
+        result = evaluate(
+            low,
+            high,
+            args.market,
+            args.live,
+            args.bands,
+            args.replacement,
+            args.joint,
+            args.supplemental,
+            args.archive,
+        )
         output = args.market / (
             low.stem
             + "-"
             + high.stem
+            + (".archive" if args.archive else "")
+            + (".supplemental" if args.supplemental else "")
             + (".joint" if args.joint else "")
             + (".replacement" if args.replacement else "")
             + (".bands" if args.bands else ".verified")

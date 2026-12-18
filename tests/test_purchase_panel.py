@@ -353,7 +353,8 @@ class PanelTests(unittest.TestCase):
             return dict(total=1, listings=[gear("upgrade", 15, quality=99, rarity="rare")])
         self.fetch.side_effect = search
         s = self.start(ring)
-        self.assertEqual(s["current"]["ids"], ["upgrade"])
+        self.assertEqual(s["proposal"]["ids"], ["upgrade"])
+        self.assertIn("失去生命偷取", s["notice"])
         self.assertTrue(s["bundles"][0]["options"]["upgrade"]["is_transitional"])
         self.assertTrue(s["bundles"][0]["options"]["upgrade"]["continuity_probe"])
         self.fetch.reset_mock()
@@ -363,6 +364,72 @@ class PanelTests(unittest.TestCase):
         s["bundles"][0].update(required=False, lock="upgrade")
         panel.continuity_search(s)
         self.fetch.assert_not_called()
+
+    def test_joint_compensating_swaps_respect_locks(self):
+        s = self.start(
+            bundle("头盔", gear("a", 30)), bundle("手套", gear("b", 40)), bundle("腰带", gear("paid", 20))
+        )
+        s.update(paid={"paid": 200}, goal="balanced")
+        s["bundles"][2]["lock"] = "paid"
+        for b, k, d, e in zip(s["bundles"], ["a", "b"], [14, -5], [-3, 12]):
+            b["options"][k]["fit"] = dict(baseline=0, trial=dict(dps=d, ehp=e))
+        plans = [dict(ids=["", "", "paid"])]
+        panel.joint.complementary(s, plans)
+        self.assertEqual(plans[-1]["ids"], ["a", "b", "paid"])
+        self.assertEqual(plans[-1]["total"], 900)
+        for changes in (dict(budget=899), dict(excluded=["b"])):
+            short = plans[:1]
+            panel.joint.complementary(dict(s, **changes), short)
+            self.assertEqual(len(short), 1)
+
+    def test_verified_feedback_refills_only_missing_stat_and_rechecks(self):
+        s = self.start(bundle("项链", gear("starter", 30)))
+        s.update(xml="<root/>", tree_context={"seed": {"test": True}}, goal="balanced")
+        s["bundles"][0]["entry"]["rarity"] = "rare"
+        s["profile"]["affix_pools"] = {"version": 2}
+        base = dict(
+            main_skill="test", dps_after=100, ehp_after=100, attributes=dict(Int=40, ReqInt=52), metrics={}
+        )
+        candidate = dict(base, dps_after=130, attributes=dict(Int=60, ReqInt=52))
+
+        def simulate(state, plan, others=()):
+            return {
+                "before": base,
+                "after": candidate if "fix" in plan["ids"] else base,
+                **{f"alt{i}": base for i in range(len(others))},
+            }
+
+        def refill(state, indices, payload):
+            self.assertEqual(indices, [0])
+            panel.add_option(state, state["bundles"][0], gear("fix", 20), {})
+
+        with (
+            patch.object(panel, "simulate", side_effect=simulate),
+            patch.object(panel, "refill", side_effect=refill) as market,
+            patch.object(
+                panel.pe.affix_pools,
+                "for_item",
+                return_value={"item_stats": {"explicit.int": dict(text="智慧", key="int_stack", roll=31)}},
+            ),
+        ):
+            plan = panel.verified_plan(s, s["current"])
+        self.assertEqual(plan["ids"], ["fix"])
+        self.assertEqual(plan["pob"]["after"]["dps_after"], 130)
+        market.assert_called_once()
+
+    def test_joint_reprice_after_purchase(self):
+        s = self.start(
+            bundle("手套", gear("a", 30, strength=15), gear("b", 60, strength=15)),
+            bundle("腰带", gear("paid", 20, strength=15)),
+        )
+        s["extra"] = {"str": 65}
+        panel.joint.reprice(s)
+        opts = s["bundles"][0]["options"]
+        self.assertGreater(opts["a"]["scarcity"], opts["b"]["scarcity"])
+        s["bundles"][1]["lock"] = "paid"
+        s["paid"] = {"paid": 200}
+        panel.joint.reprice(s)
+        self.assertNotIn("scarcity", opts["a"])
 
     def test_regular_market_control_preserves_locks_and_budget(self):
         s = self.start(bundle("腰带", gear("paid", 20)),

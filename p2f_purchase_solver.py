@@ -77,7 +77,7 @@ def option_score(s, bundle, option, goal):
         return roles.score(entry["swap_role"], option, s)
     import p2f_item_value
     raw = weapons.score(option, entry.get("weapon"), goal)
-    return p2f_item_value.score(option, raw, goal)
+    return p2f_item_value.score(option, raw, goal) + option.get("scarcity", 0)
 
 
 def solve(s, rescue=False, allow_shortfall=False):
