@@ -85,7 +85,25 @@
 #bd-options {padding:0;margin:0;border:0;min-width:0}
 #bd-options>*+* {margin-top:10px}
 .bd-selects,#bd-scope-slots {display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr))}
-#bd-scope-slots {grid-template-columns:repeat(auto-fit,minmax(124px,1fr));margin-bottom:10px}
+#bd-scope-slots {
+  grid-template-columns:repeat(auto-fit,minmax(clamp(20% - 7px,142px,100%),1fr));
+  margin-bottom:12px;
+}
+#bd-scope-slots label {
+  display:flex;align-items:center;gap:9px;min-height:40px;margin:0;padding:7px 10px;
+  background:var(--bg-deep);border:1px solid var(--border);border-radius:7px;
+  color:var(--text);font-size:13px;cursor:pointer;user-select:none;
+}
+#bd-scope-slots input[type=checkbox] {
+  flex:none;width:16px;height:16px;margin:0;padding:0;cursor:pointer;
+  color-scheme:dark;accent-color:var(--gold-strong);
+}
+#bd-scope-slots label:hover {border-color:var(--gold-border)}
+#bd-scope-slots label:has(:checked) {
+  color:var(--gold-strong);font-weight:600;background:rgba(194,155,97,.14);border-color:var(--gold);
+}
+#bd-scope-slots label:has(:focus-visible) {outline:2px solid var(--gold-strong);outline-offset:2px}
+#bd-scope-slots + div {display:flex;gap:8px;flex-wrap:wrap}
 #bd-pref-list strong {width:100%}
 #bd-pref-list select {width:auto}
 #bd-pref-list input {width:78px}
