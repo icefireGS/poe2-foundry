@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P2F · 加点路线</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;background:#0b1017;color:#f1efe8;font:15px/1.5 "Microsoft YaHei UI",sans-serif;max-width:1480px;padding:22px;--gold:#ffce7a;--green:#6fe4cf;--muted:#9eafbf}
+header,.row,.tools,button{display:flex;align-items:center;gap:10px}header,.row{justify-content:space-between}
+h1{font-size:23px;margin:0}b{color:var(--gold)}small,footer{color:var(--muted);font-size:13px}
+button,input{font:inherit;color:inherit;border:1px solid #344151;border-radius:8px;background:#141e29;padding:7px 12px;cursor:pointer}
+button:hover,button.active{background:#302a21;border-color:#dda74e;color:var(--gold)}
+input{min-width:0;width:215px;cursor:text}#metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px;margin:18px 0 12px}
+article,section,aside{background:#111a25;border:1px solid #283442;border-radius:12px;overflow:hidden}
+article{padding:12px 17px}strong{font:600 25px/1.45 Consolas,monospace}em{font:600 14px Consolas;color:var(--green);margin-left:10px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 350px;gap:12px}section{display:flex;flex-direction:column}
+.tools{padding:10px;flex-wrap:wrap}.tools button{font-size:14px}.tools input{flex:1}
+#map{position:relative;flex:1;min-height:530px;background:radial-gradient(ellipse at center,#142332,#090f17)}
+canvas{position:absolute;width:100%;height:100%;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+aside{padding:14px}#steps{margin-top:12px;display:grid;gap:5px;max-height:550px;overflow:auto}
+#steps button{text-align:left;width:100%;padding:9px;line-height:1.5}
+#steps span{flex:1}#steps i{background:#ffce7a;color:#241e14;border-radius:50%;width:25px;height:25px;display:grid;place-items:center;font:bold 14px Arial}
+#steps small{font-family:Consolas;font-size:15px}#detail{font-size:14px;min-height:112px;margin-top:12px;border-top:1px solid #354050;padding-top:12px;white-space:pre-line}
+#tip{position:absolute;pointer-events:none;background:#09111bf5;border:1px solid #6b8099;border-radius:8px;padding:10px;width:min(290px,95%);white-space:pre-line;font-size:14px}
+.legend{padding:10px 14px;color:#c5d2de;font-size:13px}.aqua{color:var(--green)}footer{margin-top:12px}
+@media(max-width:860px){main{grid-template-columns:1fr}body{padding:10px}header{align-items:start;flex-direction:column}#metrics{grid-template-columns:1fr 1fr}article{padding:7px}strong{font-size:19px}em{margin-left:4px}#map{min-height:410px}#steps{max-height:210px}}
+</style>
+<header><h1><b>P2F</b>　天赋加点路线　<small id="who"></small></h1><small id="date"></small></header>
+<div id="metrics"></div>
+<main><section><div class="tools"><button id="home">路线总览</button><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button>
+<input type="search" id="query" placeholder="查天赋名称、词条或 ID" aria-label="查询节点"><button id="find">定位</button></div>
+<div id="map"><canvas></canvas><div hidden id="tip"></div></div>
+<div class="legend"><span class="aqua">● 已点</span>　<b>● 建议新增</b>　编号为加点顺序　·　拖动平移，滚轮缩放，点击查看属性</div>
+</section>
+<aside><div class="row"><b id="stage"></b><small>加点后格挡</small></div><div id="steps"></div><div id="detail"></div></aside></main>
+<footer id="foot"></footer>
+<script>
+const data=__ROUTE__;
+const $=id=>document.getElementById(id),canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
+const {nodes,steps,stats,skills}=data,owned=new Set(data.owned),ids=Object.keys(nodes);
+const atlas=new Image(),gold='#ffce7a',aqua='#6fe4cf';
+let w,h,z=1,x=0,y=0,active=-1,focus='',drag,overview=true;
+const index=new Map(steps.map((s,i)=>[s.id,i]));
+const label=k=>nodes[k][3].match(/\(([^()]+)\)$/)?.[1]||nodes[k][3];
+const info=k=>label(k)+'  ·  '+k+'\n'+nodes[k][4].join('\n');
+const num=v=>v==null?'—':Math.round(v).toLocaleString('en-US');
+const regions=[];
+steps.forEach((s,i)=>{
+ const last=regions.at(-1);
+ if(last&&steps[last.end].id===s.parent) last.end=i;
+ else regions.push({start:i,end:i});
+});
+$('who').textContent=data.name+'　Lv. '+data.level;
+$('date').textContent='国服快照　'+data.time+'　 /　固定等级 · PoB 实算';
+$('foot').textContent='显示公共天赋区域，连线已简化。升华与武器组保持原配置。'+(data.missing?data.missing+' 个快照 ID 无图谱坐标，未在图中绘制。':'')+' 仅预览，不修改游戏加点。';
+function metrics(i){
+ const base=stats[0],v=stats[i],box=$('metrics');box.replaceChildren();
+ function tile(name,value,delta){
+  const item=document.createElement('article');
+  const head=document.createElement('small'),val=document.createElement('strong'),diff=document.createElement('em');
+  head.textContent=name;val.textContent=value;diff.textContent=delta;
+  item.append(head,document.createElement('br'),val,diff);box.append(item);
+ }
+ function change(a,b){return a&&b!=null?((b>=a?'+':'')+((b/a-1)*100).toFixed(1)+'%'):''}
+ skills.forEach((name,j)=>tile(name+' DPS',num(v.dps[j]),change(base.dps[j],v.dps[j])));
+ tile('有效生命 EHP',num(v.ehp),change(base.ehp,v.ehp));
+ tile('格挡率 / 上限',num(v.block)+'% / '+num(v.cap)+'%',v.over==null?'':v.over?'溢出 '+v.over+'%':'无溢出');
+ $('stage').textContent=active<0?'共 '+steps.length+' 点 · 最终收益':'第 '+i+' 点 · 累计收益';
+}
+function screen(k){return [(nodes[k][0]-x)*z+w/2,(nodes[k][1]-y)*z+h/2]}
+function fit(keys,pad,max){
+ const xs=keys.map(k=>nodes[k][0]),ys=keys.map(k=>nodes[k][1]);
+ const l=Math.min(...xs),r=Math.max(...xs),t=Math.min(...ys),b=Math.max(...ys);
+ x=(l+r)/2;y=(t+b)/2;z=Math.min(max,(w-pad)/Math.max(1,r-l),(h-pad)/Math.max(1,b-t));draw();
+}
+function home(){
+ overview=true;active=-1;focus='';$('tip').hidden=true;
+ fit([...owned,...index.keys()].filter(k=>nodes[k]),104,0.18);
+ metrics(steps.length);
+ for(const b of $('steps').children)b.classList.remove('active');
+ $('detail').textContent='点击步骤查看局部路线和累计收益。\n从青绿色已点节点出发，按金色编号依次分配。\n图中不同区域可以独立加点。';
+}
+function select(i){
+ active=i;overview=false;const s=steps[i];focus=s.id;
+ const r=regions.find(g=>g.start<=i&&g.end>=i);
+ fit([steps[r.start].parent,...steps.slice(r.start,r.end+1).map(q=>q.id)],150,.62);
+ metrics(i+1);
+ const btn=$('steps').children[i];
+ for(const b of $('steps').children)b.classList.toggle('active',b===btn);
+ $('steps').scrollTop=Math.max(0,btn.offsetTop-$('steps').firstChild.offsetTop-155);
+ $('detail').textContent=label(s.parent)+' ('+s.parent+') → '+label(s.id)+' ('+s.id+')\n'+nodes[s.id][4].join(' · ')+'\n'+s.note;
+ $('tip').hidden=true;
+}
+steps.forEach((s,i)=>{
+ const b=document.createElement('button'),n=document.createElement('i'),name=document.createElement('span'),value=document.createElement('small');
+ n.textContent=i+1;name.textContent=label(s.id);value.textContent=num(stats[i+1].block)+'%';
+ b.append(n,name,value);b.onclick=()=>select(i);$('steps').append(b);
+});
+function circle(px,py,r,fill,stroke,width=1){
+ ctx.beginPath();ctx.arc(px,py,r,0,Math.PI*2);ctx.fillStyle=fill;ctx.fill();ctx.strokeStyle=stroke;ctx.lineWidth=width;ctx.stroke();
+}
+function line(a,b,color,width){
+ ctx.beginPath();ctx.moveTo(...screen(a));ctx.lineTo(...screen(b));ctx.lineWidth=width;ctx.strokeStyle=color;ctx.stroke();
+}
+let tags=[];
+function tag(px,py,title,c){
+ ctx.font='bold 14px Microsoft YaHei UI, sans-serif';
+ const width=ctx.measureText(title).width+22;
+ const left=Math.max(3,Math.min(w-width-3,px-width/2));
+ let top=Math.max(3,Math.min(h-31,py-(overview?48:68)));
+ for(let i=0;i<tags.length;i++){
+  if(!tags.some(t=>left<t.right+6&&left+width>t.left-6&&Math.abs(top-t.top)<34))break;
+  top=top>=37?top-34:Math.min(h-31,py+22);
+ }
+ tags.push({left,right:left+width,top});
+ ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(left+width/2,top+14);ctx.lineWidth=1.4;ctx.strokeStyle=c;ctx.stroke();
+ ctx.beginPath();ctx.roundRect(left,top,width,28,8);ctx.fillStyle=c;ctx.fill();
+ ctx.fillStyle='#131a22';ctx.textAlign='center';ctx.fillText(title,left+width/2,top+19);
+}
+function draw(){
+ tags=[];ctx.clearRect(0,0,w,h);
+ const visible=ids.filter(k=>{const [a,b]=screen(k);return a>-100&&a<w+100&&b>-100&&b<h+100});
+ for(const k of visible)for(const j of nodes[k][2]){
+  if(!nodes[j]||k>=j)continue;
+  const lit=owned.has(k)&&owned.has(j);
+  line(k,j,lit?'#3da997':'#243549',lit?2.4:1);
+ }
+ for(const s of steps)line(s.parent,s.id,gold,overview?3:5);
+ for(const k of visible){
+  const [a,b]=screen(k),n=nodes[k],lit=owned.has(k),newPoint=index.has(k);
+  const r=Math.min(n[6]?29:21,Math.max(n[6]?3:1.5,(n[6]?71:56)*z))+(lit||newPoint?1:0);
+  const color=newPoint?gold:lit?aqua:'#405266';
+  circle(a,b,r,r<8?color:'#0c131e',color,lit||newPoint?2:1);
+  if(r>=8&&atlas.naturalWidth&&n[5]){
+   ctx.save();ctx.beginPath();ctx.arc(a,b,r-1,0,Math.PI*2);ctx.clip();
+   ctx.globalAlpha=lit||newPoint?1:.56;ctx.drawImage(atlas,...n[5],a-r,b-r,2*r,2*r);ctx.restore();
+  }
+  if(k===focus)circle(a,b,r+6,'transparent','#fff2c9',2);
+ }
+ if(overview){
+  for(const {start,end} of regions){
+   const [a,b]=screen(steps[start].id);
+   tag(a,b,(start+1)+(start===end?'':'–'+(end+1))+'  '+label(steps[end].id).replace(/ · .*/,'').replace(/ Ⅱ/,''),gold);
+  }
+ }else{
+  for(const [i,s] of steps.entries()){
+   const [a,b]=screen(s.id);
+   circle(a+13,b-15,12,gold,'#16191d',2);
+   ctx.fillStyle='#10151d';ctx.textAlign='center';ctx.font='bold 14px Arial';ctx.fillText(i+1,a+13,b-10);
+  }
+  if(active>=0&&screen(steps[active].parent).every((v,i)=>v>=0&&v<=[w,h][i])){
+   const k=steps[active].parent;
+   tag(...screen(k),'从这里出发',owned.has(k)?aqua:gold);
+  }
+ }
+}
+function zoom(f,a=w/2,b=h/2){
+ const old=z;z=Math.max(.009,Math.min(1.6,z*f));x+=(a-w/2)*(1/old-1/z);y+=(b-h/2)*(1/old-1/z);
+ overview=false;draw();
+}
+function near(a,b){
+ let key='',dist=Infinity;
+ for(const k of ids){
+  const [u,v]=screen(k),d=Math.hypot(u-a,v-b);
+  if(d<dist&&d<Math.max(9,Math.min(32,z*75))){key=k;dist=d}
+ }
+ return key;
+}
+canvas.onwheel=e=>{e.preventDefault();zoom(e.deltaY<0?1.25:.8,e.offsetX,e.offsetY)};
+canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY,x,y];canvas.setPointerCapture(e.pointerId);$('tip').hidden=true};
+canvas.onpointermove=e=>{
+ if(drag){x=drag[2]-(e.clientX-drag[0])/z;y=drag[3]-(e.clientY-drag[1])/z;draw();return}
+ const k=near(e.offsetX,e.offsetY),tip=$('tip');tip.hidden=!k;
+ if(k){tip.textContent=info(k);tip.style.left=Math.max(0,Math.min(w-296,e.offsetX+12))+'px';tip.style.top=Math.max(0,Math.min(h-tip.offsetHeight-6,e.offsetY+18))+'px'}
+};
+canvas.onpointerleave=()=>$('tip').hidden=true;
+canvas.onpointercancel=()=>drag=null;
+canvas.onpointerup=e=>{
+ if(!drag)return;
+ const click=Math.hypot(e.clientX-drag[0],e.clientY-drag[1])<5;drag=null;
+ if(!click)return;
+ const k=near(e.offsetX,e.offsetY);
+ if(index.has(k))select(index.get(k));
+ else if(k){$('detail').textContent=info(k);focus=k;draw()}
+};
+$('home').onclick=home;$('plus').onclick=()=>zoom(1.5);$('minus').onclick=()=>zoom(1/1.5);
+let last='',pos=0;
+$('find').onclick=()=>{
+ const q=$('query').value.trim().toLowerCase();if(!q)return home();
+ const matches=nodes[q]?[q]:[...new Set([...index.keys(),...ids])].filter(k=>[nodes[k][3],...nodes[k][4]].join(' ').toLowerCase().includes(q));
+ if(!matches.length){$('detail').textContent='没有匹配的节点';return}
+ pos=q===last?(pos+1)%matches.length:0;last=q;
+ const k=matches[pos];
+ if(index.has(k))select(index.get(k));
+ else{home();overview=false;focus=k;fit([k],80,.4);$('detail').textContent=info(k)}
+ $('detail').textContent+='\n匹配 '+(pos+1)+' / '+matches.length+'　再次定位查看下一个';
+};
+$('query').onkeydown=e=>{if(e.key==='Enter')$('find').click()};
+new ResizeObserver(()=>{
+ const ratio=devicePixelRatio||1;w=canvas.clientWidth;h=canvas.clientHeight;
+ canvas.width=w*ratio;canvas.height=h*ratio;ctx.setTransform(ratio,0,0,ratio,0,0);
+ if(overview)home();else draw();
+}).observe($('map'));
+atlas.onload=draw;atlas.src='data:image/webp;base64,__ATLAS__';
+</script></html>

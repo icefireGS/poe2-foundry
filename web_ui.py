@@ -479,6 +479,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if path_only in ("/", "/index.html"):
             self._send_body(HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+        elif path_only == "/passive-route":
+            from p2f_route import LATEST
+            if LATEST.is_file():
+                self._send_body(LATEST.read_bytes(), "text/html; charset=utf-8")
+            else:
+                self._send_body("尚无加点路线。请先在 Codex 中让 P2F 生成天赋加点路线。".encode(), "text/plain; charset=utf-8", 404)
         elif path_only in ("/p2f_bd.js", "/p2f_bd.css"):
             mime = "text/javascript" if path_only.endswith(".js") else "text/css"
             self._send_body((ROOT / path_only[1:]).read_bytes(), mime + "; charset=utf-8")
