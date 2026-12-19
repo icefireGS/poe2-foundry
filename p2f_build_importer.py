@@ -11,6 +11,7 @@ import p2f_character_snapshot as character_data
 import base64
 import math
 import json
+import os
 import copy
 import re
 import p2f_resistance as resistance
@@ -4365,4 +4366,5 @@ def install_into_p2f() -> None:
         Handler._p2f_ext_wrapped = True
 
     # 7. 后台静默检查并自动增量更新本地 PoB2 引擎
-    _start_pob2_auto_update_bg()
+    if os.environ.get("P2F_CODEX") != "1":
+        _start_pob2_auto_update_bg()

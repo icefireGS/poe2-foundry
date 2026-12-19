@@ -52,6 +52,10 @@ STAT_KEYS = [
     "EffectiveMovementSpeedMod",
 ]
 
+if os.environ.get("P2F_CODEX") == "1":
+    STAT_KEYS.extend(["LifeLeechRateTotal", "LifeLeechAmountPerHit", "LifeOnHit",
+                      "ManaLeechRateTotal", "ManaLeechAmountPerHit", "ManaOnHit"])
+
 
 def get_local_pob2_version() -> str:
     manifest = POB2_DIR / "manifest.xml"

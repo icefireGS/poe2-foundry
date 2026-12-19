@@ -177,3 +177,21 @@ git diff --stat HEAD...upstream/main
 ```
 
 这些命令只获取和比较变更。需要同步时，单独合并并验证定制功能，随后推送到 Fork 的 `origin/custom`。保留原仓库署名与许可。
+
+## Codex 独立工作台
+
+在 Windows 上完成上面的插件版依赖与数据部署，并确认 `codex --version` 可用。在仓库目录运行以下命令。
+
+```powershell
+python p2f_codex_setup.py
+codex mcp get p2f
+```
+
+脚本会将当前 Python 和此目录的 p2f_codex.py 注册为用户级 stdio MCP 服务 p2f，启动等待 30 秒，单次工具调用最多等待 900 秒。默认在用户的 Documents/Codex/P2F 创建独立工作目录，也可用 `--folder` 指定新目录。脚本保留已有的同名工作文件。移动程序目录后需要重新注册。卸载连接可执行 `codex mcp remove p2f`，不会删除工作文件或采购单。
+
+在 Codex 中打开工作目录并新建会话，要求“用 P2F 检查工作台状态”。已有客户端若没有重新加载 MCP，请重启 Codex。CLI 也可直接运行 `python p2f_codex.py status` 和 `python p2f_codex.py tools`。示例和采购入口见 [工作台说明](codex_workspace/README.md)。
+
+- Codex 负责对话，P2F 负责工具。此入口不启动后台 PoB 自动升级，不额外调用权重模型。可在 Codex 中用权重工具校准本机计算的权重。原离线 mcp_server.py 仍可独立使用。
+- 工具使用本机 P2F 数据目录和设置，个人角色、独立 PoB、国服凭据需要按使用场景配置。角色信息及工具结果会进入当前 Codex 对话。市集查询仅返回物品数据和搜索链接。凭据仍保存在本机 P2F 设置里。
+- 当前角色使用 get_my_cn_character 刷新。参考角色用 import_build_code 导入，跨会话重新指定目标。实算工具 p2f_pob 的 extra_mods 用于增加假设词缀，旧词缀的移除需要另行计入。导入或市场查价失败时检查返回错误，不应把失败当作零挂单。
+- 可选的 `python p2f_codex.py panel` 启动现有本地交互面板，默认端口 8765。登录设置、采购确认、未买到重算仍在面板完成。不同会话共享一个活动订单，避免同时改同一单。

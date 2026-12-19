@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -890,7 +891,7 @@ def get_or_build_weight_profile(
         if evidence:
             fallback["marginal"] = evidence
         prof = None
-        if allow_llm:
+        if allow_llm and os.environ.get("P2F_CODEX") != "1":
             prof = _synthesize_via_llm(
                 build_name, target_items or [], pob_data, fallback,
                 user_preference=user_preference,
